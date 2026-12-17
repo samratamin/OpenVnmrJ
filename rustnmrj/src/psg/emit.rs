@@ -3,7 +3,8 @@
 
 use super::custom;
 use super::{
-    CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, check_probe_power,
+    CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, SteadyStateGradient,
+    check_probe_power,
 };
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
@@ -95,12 +96,24 @@ impl PsgParameters {
             let mut events = Vec::new();
             let (second_width, phase_increment) = match sequence {
                 Sequence::S2pul => {
-                    check_probe_power(power, self.p1, self.pw, self.rof2 + d2 + self.rof1)?;
+                    check_probe_power(
+                        power,
+                        &[(self.p1, self.rof2 + d2 + self.rof1), (self.pw, 0.0)],
+                    )?;
                     (self.pw, None)
                 }
-                Sequence::Cosy { sw1, multiplier } => {
+                Sequence::Cosy {
+                    sw1,
+                    multiplier,
+                    preparation,
+                } => {
                     let width = self.pw * multiplier;
-                    check_probe_power(power, self.pw, width, 2.0 * self.rof1 + d2)?;
+                    let pulses: Vec<_> = preparation
+                        .iter()
+                        .map(|gradient| (self.pw, d1 + gradient.duration + 2.0 * self.rof1))
+                        .chain([(self.pw, 2.0 * self.rof1 + d2), (width, 0.0)])
+                        .collect();
+                    check_probe_power(power, &pulses)?;
                     (width, Some((2 * ((d2 * sw1 + 0.5) as u32 % 2)) as u16))
                 }
                 Sequence::Custom(program) => {
@@ -111,7 +124,7 @@ impl PsgParameters {
             };
             let first = index == 0;
             let last = index + 1 == delays.len();
-            let mut code = Assembler::new();
+            let mut code = Assembler::new(self.observe_on_second);
             self.initialize_scan_variables(&mut code, index as u32, phase_increment);
             if first {
                 self.emit_board_setup(&mut code);
@@ -124,7 +137,9 @@ impl PsgParameters {
             code.mark(Label::PulseSequence);
             match sequence {
                 Sequence::S2pul => self.emit_s2pul(&mut code, d1, d2),
-                Sequence::Cosy { .. } => self.emit_cosy(&mut code, d1, d2, second_width),
+                Sequence::Cosy { preparation, .. } => {
+                    self.emit_cosy(&mut code, d1, d2, second_width, *preparation)
+                }
                 Sequence::Custom(_) => {
                     for event in events {
                         match event {
@@ -143,7 +158,17 @@ impl PsgParameters {
                     }
                 }
             }
-            self.emit_acquire(&mut code, last);
+            self.emit_acquire(
+                &mut code,
+                last,
+                matches!(
+                    sequence,
+                    Sequence::Cosy {
+                        preparation: Some(_),
+                        ..
+                    }
+                ),
+            );
             let acode = code.finish()?;
             total_bytes += acode.len();
             ensure!(
@@ -197,59 +222,86 @@ impl PsgParameters {
         let [lock_high, lock_low] = long(self.lock.frequency);
         code.emit(LOCKFREQ_I, &[lock_low, lock_high]);
         let low_band = self.observe_low_band;
-        let observe = frequency_words(self.observe_hz, 1);
-        let decouple = frequency_words(self.decoupler_hz, 2);
-        code.emit(APBCOUT, &observe);
+        let swap = self.observe_on_second;
+        let (first_frequency, second_frequency, first_power, second_power) = if swap {
+            (
+                self.decoupler_hz,
+                self.observe_hz,
+                self.decoupler_power,
+                self.observe_power,
+            )
+        } else {
+            (
+                self.observe_hz,
+                self.decoupler_hz,
+                self.observe_power,
+                self.decoupler_power,
+            )
+        };
+        let first_high = !low_band && !swap;
+        let second_high = self.standby_high_band || swap;
+        let first_synth = frequency_words(first_frequency, 1);
+        let second_synth = frequency_words(second_frequency, 2);
+        code.emit(APBCOUT, &first_synth);
         if first {
-            code.tune(1, &observe, if low_band { 17 } else { 0 });
+            code.tune(
+                if swap { 2 } else { 1 },
+                &first_synth,
+                if first_high { 0 } else { 17 },
+            );
         }
         code.emit(SETPHASE90_R, &[1, 0, 3, 18]);
         code.emit(PHASESTEP, &[0, 0x0168]);
         code.emit(SETPHASE, &[0, 0]);
-        code.emit(APBCOUT, &[32, 1, 0x1b33, self.observe_power]);
+        code.emit(APBCOUT, &[32, 1, 0x1b33, first_power]);
         code.emit(APBCOUT, &[32, 1, 0x0b96, 0x0fff]);
-        code.emit(APBCOUT, &[32, 3, 0x3b98, 0xd200, 0]);
         code.emit(
             APBCOUT,
-            &[32, 1, 0x1b90, if low_band { 0x2100 } else { 0x1100 }],
+            &[32, 3, 0x3b98, if swap { 0x2a00 } else { 0xd200 }, 0],
+        );
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1b90, if first_high { 0x1100 } else { 0x2100 }],
         );
         code.emit(APBCOUT, &[32, 1, 0x1b9b, if first { 0 } else { 0x8800 }]);
-        code.emit(APBCOUT, &[32, 1, 0x1b91, if low_band { 0 } else { 0x8000 }]);
-        code.emit(APBCOUT, &[32, 1, 0x1b92, 0xa000]);
-        code.emit(APBCOUT, &decouple);
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1b91, if first_high { 0x8000 } else { 0 }],
+        );
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1b92, if swap { 0x6000 } else { 0xa000 }],
+        );
+        code.emit(APBCOUT, &second_synth);
         if first {
-            code.tune(2, &decouple, if self.standby_high_band { 0 } else { 17 });
+            code.tune(
+                if swap { 1 } else { 2 },
+                &second_synth,
+                if second_high { 0 } else { 17 },
+            );
         }
         code.emit(SETPHASE90_R, &[2, 1, 3, 18]);
         code.emit(PHASESTEP, &[1, 0x0168]);
         code.emit(SETPHASE, &[1, 0]);
-        code.emit(APBCOUT, &[32, 1, 0x1b32, self.decoupler_power]);
+        code.emit(APBCOUT, &[32, 1, 0x1b32, second_power]);
         code.emit(APBCOUT, &[32, 1, 0x0ba6, 0x0fff]);
-        code.emit(APBCOUT, &[32, 3, 0x3ba8, 0x2a00, 0]);
         code.emit(
             APBCOUT,
-            &[
-                32,
-                1,
-                0x1ba0,
-                if self.standby_high_band {
-                    0x1200
-                } else {
-                    0x2200
-                },
-            ],
+            &[32, 3, 0x3ba8, if swap { 0xd200 } else { 0x2a00 }, 0],
+        );
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1ba0, if second_high { 0x1200 } else { 0x2200 }],
         );
         code.emit(APBCOUT, &[32, 1, 0x1bab, if first { 0 } else { 0x8800 }]);
         code.emit(
             APBCOUT,
-            &[
-                32,
-                1,
-                0x1ba1,
-                if self.standby_high_band { 0x8000 } else { 0 },
-            ],
+            &[32, 1, 0x1ba1, if second_high { 0x8000 } else { 0 }],
         );
-        code.emit(APBCOUT, &[32, 1, 0x1ba2, 0x6000]);
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1ba2, if swap { 0xa000 } else { 0x6000 }],
+        );
         code.emit(APBCOUT, &[32, 1, 0x1b48, 0xdd00]);
         code.emit(
             APBCOUT,
@@ -287,14 +339,28 @@ impl PsgParameters {
             APBCOUT,
             &[32, 1, 0x1b4e, if low_band { 0x1000 } else { 0x0300 }],
         );
-        code.emit(APBCOUT, &[32, 1, 0x1b49, if low_band { 0x0100 } else { 0 }]);
+        code.emit(
+            APBCOUT,
+            &[
+                32,
+                1,
+                0x1b49,
+                if swap {
+                    0x5000
+                } else if low_band {
+                    0x0100
+                } else {
+                    0
+                },
+            ],
+        );
         code.emit(
             APBCOUT,
             &[
                 32,
                 1,
                 0x1b36,
-                if low_band {
+                if low_band || swap {
                     0x0700
                 } else if self.standby_high_band {
                     0x0600
@@ -384,7 +450,7 @@ impl PsgParameters {
         code.mark(Label::ReadNoise);
         code.jump(JMP_NE, &[67, 18], Label::StartFid);
         code.emit(RT2OP, &[20, 19, 67]);
-        code.emit(UNMASKHSL, &[0, 1]);
+        code.emit(UNMASKHSL, &[0, code.receiver_gate()]);
         code.emit(UNMASKHSL, &[16, 0]);
         code.emit(RT2OP, &[20, 18, 63]);
         code.emit(INITSCAN, &[48, 18, 10, 19, 66, 18, 63, 65, 53]);
@@ -451,7 +517,14 @@ impl PsgParameters {
         code.hard_pulse(self.pw, 6, self.rof1, self.rof2);
     }
 
-    fn emit_cosy(&self, code: &mut Assembler, d1: f64, d2: f64, mixing_pulse: f64) {
+    fn emit_cosy(
+        &self,
+        code: &mut Assembler,
+        d1: f64,
+        d2: f64,
+        mixing_pulse: f64,
+        preparation: Option<SteadyStateGradient>,
+    ) {
         // The VNMR COSY phase cycle uses the current transient index, and
         // v10 adds 180 degrees to the first pulse and receiver on odd t1 steps.
         const OPH: u16 = 6;
@@ -484,6 +557,11 @@ impl PsgParameters {
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
         code.delay(50e-6);
+        if let Some(gradient) = preparation {
+            code.z_gradient_pulse(gradient);
+            code.hard_pulse(self.pw, 18, self.rof1, self.rof1);
+            code.z_gradient_pulse(gradient);
+        }
         code.delay(d1);
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
@@ -494,8 +572,8 @@ impl PsgParameters {
         code.emit(UNMASKHSL, &[0, 64]);
     }
 
-    fn emit_acquire(&self, code: &mut Assembler, last: bool) {
-        code.emit(UNMASKHSL, &[0, 1]);
+    fn emit_acquire(&self, code: &mut Assembler, last: bool, reset_gradient: bool) {
+        code.emit(UNMASKHSL, &[0, code.receiver_gate()]);
         code.emit(UNMASKHSL, &[16, 0]);
         code.emit(SETPHASE90_R, &[1, 0, 3, 18]);
         code.emit(SETPHASE90_R, &[2, 1, 3, 18]);
@@ -506,6 +584,9 @@ impl PsgParameters {
         code.acquire(self.points, self.dwell);
         code.emit(MASKHSL, &[16, 0]);
         code.emit(DISABLEOVRLDERR, &[49, 55, 53]);
+        if reset_gradient {
+            code.z_gradient_level(0);
+        }
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
         code.emit(EVENT1_DELAY, &[0, 0x04b0]);
@@ -524,14 +605,16 @@ impl PsgParameters {
 }
 struct Assembler {
     words: Vec<u16>,
+    observe_on_second: bool,
     labels: [usize; Label::PulseSequence as usize + 1],
     patches: Vec<(usize, usize, Label)>,
 }
 
 impl Assembler {
-    fn new() -> Self {
+    fn new(observe_on_second: bool) -> Self {
         Self {
             words: vec![ACODE_BUFFER],
+            observe_on_second,
             labels: [0; Label::PulseSequence as usize + 1],
             patches: Vec::new(),
         }
@@ -578,6 +661,18 @@ impl Assembler {
         self.emit(kind, &timer[..count]);
     }
 
+    fn z_gradient_pulse(&mut self, gradient: SteadyStateGradient) {
+        self.z_gradient_level(gradient.level);
+        self.delay(gradient.duration);
+        self.z_gradient_level(0);
+    }
+
+    fn z_gradient_level(&mut self, level: i16) {
+        // INOVA Highland z amplifier address and DAC strobe from tgradient().
+        self.emit(APBCOUT, &[72, 1, 0x0c8a, 0x0490]);
+        self.emit(APBCOUT, &[232, 1, 0x0c88, level as u16]);
+    }
+
     fn pad(&mut self, seconds: f64) {
         let (kind, timer, count) = timer_words(seconds);
         let mut operands = vec![2, kind];
@@ -585,19 +680,25 @@ impl Assembler {
         self.emit(PAD_DELAY, &operands);
     }
 
+    fn receiver_gate(&self) -> u16 {
+        if self.observe_on_second { 0x20 } else { 1 }
+    }
+
     fn hard_pulse(&mut self, width: f64, phase_register: u16, before: f64, after: f64) {
         if width < MINIMUM_DELAY {
             return;
         }
-        self.emit(SETPHASE90_R, &[1, 0, 3, phase_register]);
+        let channel = u16::from(self.observe_on_second);
+        let transmitter_gate = if self.observe_on_second { 0x40 } else { 2 };
+        self.emit(SETPHASE90_R, &[channel + 1, channel, 3, phase_register]);
         self.emit(MASKHSL, &[16, 0]);
-        self.emit(MASKHSL, &[0, 1]);
+        self.emit(MASKHSL, &[0, self.receiver_gate()]);
         self.delay(before);
-        self.emit(MASKHSL, &[0, 2]);
+        self.emit(MASKHSL, &[0, transmitter_gate]);
         self.delay(width);
-        self.emit(UNMASKHSL, &[0, 2]);
+        self.emit(UNMASKHSL, &[0, transmitter_gate]);
         self.delay(after);
-        self.emit(UNMASKHSL, &[0, 1]);
+        self.emit(UNMASKHSL, &[0, self.receiver_gate()]);
     }
 
     fn acquire(&mut self, points: u32, dwell: f64) {

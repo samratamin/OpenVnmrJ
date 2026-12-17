@@ -54,16 +54,31 @@ struct LockCalibration {
 
 enum Sequence {
     S2pul,
-    Cosy { sw1: f64, multiplier: f64 },
+    Cosy {
+        sw1: f64,
+        multiplier: f64,
+        preparation: Option<SteadyStateGradient>,
+    },
     Custom(custom::Program),
 }
 
+#[derive(Clone, Copy)]
+struct SteadyStateGradient {
+    level: i16,
+    duration: f64,
+}
+
 impl Sequence {
-    fn read(params: &Parameters, runtime: &Path) -> Result<Self> {
+    fn read(
+        params: &Parameters,
+        runtime: &Path,
+        system: &Parameters,
+        globals: &Parameters,
+    ) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
             Some("COSY" | "cosy") => {
-                for flag in ["sspul", "satmode", "wet", "cpmgflg"] {
+                for flag in ["satmode", "wet", "cpmgflg"] {
                     ensure!(
                         params
                             .text(flag)
@@ -75,9 +90,37 @@ impl Sequence {
                     params.values("phase").is_none_or(|values| values == ["1"]),
                     "Native COSY uses the original absolute-value acquisition mode with phase=1"
                 );
+                let preparation = match params.text("sspul") {
+                    Some("y" | "Y") => {
+                        ensure!(
+                            params.text("PFGflg") == Some("y"),
+                            "Native COSY steady state requires the z-gradient preparation"
+                        );
+                        for flag in ["gradientshaping", "gradientdisable"] {
+                            ensure!(
+                                globals
+                                    .text(flag)
+                                    .or_else(|| system.text(flag))
+                                    .is_none_or(|value| value == "n"),
+                                "Native COSY uses enabled rectangular gradients"
+                            );
+                        }
+                        ensure!(
+                            params.number("gradalt").unwrap_or(1.0) == 1.0,
+                            "Native COSY requires a constant preparation gradient polarity"
+                        );
+                        Some(SteadyStateGradient {
+                            level: bounded(params, "hsglvl", -32767.0, 32767.0)? as i16,
+                            duration: bounded(params, "hsgt", 0.201e-6, 8190.0)?,
+                        })
+                    }
+                    Some("n" | "N") | None => None,
+                    _ => bail!("Unknown COSY steady-state setting"),
+                };
                 Ok(Self::Cosy {
                     sw1: bounded(params, "sw1", 1.0, 5_000_000.0)?,
                     multiplier: bounded(params, "cmult", 0.0, 2.0)?,
+                    preparation,
                 })
             }
             Some(name) => Ok(Self::Custom(custom::Program::open(name, runtime)?)),
@@ -154,6 +197,7 @@ struct PsgParameters {
     observe_hz: f64,
     decoupler_hz: f64,
     observe_low_band: bool,
+    observe_on_second: bool,
     standby_high_band: bool,
     observe_power: u16,
     decoupler_power: u16,
@@ -179,7 +223,6 @@ pub(crate) fn compile(
     globals: &Path,
     calibration: &[(&str, f64)],
 ) -> Result<CompiledPulse> {
-    let sequence = Sequence::read(params, runtime)?;
     let conpar = Parameters::open(&runtime.join("conpar"))
         .context("Read the console's INOVA system parameters")?;
     let mut globals = Parameters::open(globals).context("Read the INOVA lock and shim settings")?;
@@ -188,6 +231,7 @@ pub(crate) fn compile(
     }
     let table = fs::read_to_string(runtime.join("nuctables/lockfreqtab"))
         .context("Read the INOVA lock-frequency table")?;
+    let sequence = Sequence::read(params, runtime, &conpar, &globals)?;
     let delays = array_delays(params, &sequence)?;
     let recipe = PsgParameters::read(params, &conpar, &globals, &table, delays.len() as u32)?;
     recipe.compile(&sequence, params, &delays)
@@ -313,8 +357,8 @@ impl PsgParameters {
             "Native INOVA s2pul currently supports the default observe-channel mapping"
         );
         ensure!(
-            params.text("dn") == Some("H1"),
-            "Native INOVA s2pul requires the calibrated H1 standby channel"
+            matches!(params.text("dn"), Some("H1" | "C13")),
+            "Native INOVA requires H1 or C13 on the standby channel"
         );
         ensure!(
             !globals.is_active("loc"),
@@ -324,6 +368,10 @@ impl PsgParameters {
             globals.text("dsp").is_none_or(|dsp| dsp == "n"),
             "Host DSP is pending in native INOVA PSG"
         );
+        // A serial CM MAS controller owns its rotor. The C PSG disables
+        // console-side liquids spin regulation on a MAS profile.
+        let external_mas =
+            globals.text("spintype").or_else(|| system.text("spintype")) == Some("mas");
         for flags in [globals.text("interLocks"), params.text("interLocks")]
             .into_iter()
             .flatten()
@@ -332,7 +380,9 @@ impl PsgParameters {
                 flags
                     .bytes()
                     .enumerate()
-                    .all(|(index, flag)| matches!(index, 0 | 2) || matches!(flag, b'n' | b'N')),
+                    .all(|(index, flag)| matches!(index, 0 | 2)
+                        || (index == 1 && external_mas)
+                        || matches!(flag, b'n' | b'N')),
                 "Configured spinner and pneumatic interlocks are pending in native INOVA PSG"
             );
         }
@@ -348,8 +398,8 @@ impl PsgParameters {
             );
         }
         ensure!(
-            !params.is_active("spin"),
-            "Spinner control is pending in native INOVA PSG"
+            external_mas || !params.is_active("spin"),
+            "Automatic spinner control requires a serial MAS profile or an inactive experiment spin setting"
         );
         ensure!(
             !params.is_active("d0"),
@@ -391,7 +441,9 @@ impl PsgParameters {
         let field = bounded(system, "h1freq", 200.0, 950.0)?;
         let iff = bounded(system, "iffreq", 1.0, 40.0)?;
         let (observe_low_band, observe) = match (params.text("tn"), params.text("rfband")) {
-            (Some("H1"), Some("hh")) => (false, bounded(params, "sfrq", field - 3.0, field + 3.0)?),
+            (Some("H1"), Some("hh" | "cc")) => {
+                (false, bounded(params, "sfrq", field - 3.0, field + 3.0)?)
+            }
             (Some("C13"), Some("lh")) => {
                 let carbon = field * 0.25145;
                 (true, bounded(params, "sfrq", carbon - 3.0, carbon + 3.0)?)
@@ -400,6 +452,18 @@ impl PsgParameters {
         };
         let decoupler = bounded(params, "dfrq", 1.0, 950.0)?;
         let standby_high_band = (field - 3.0..=field + 3.0).contains(&decoupler);
+        let observe_on_second = params.text("dn") == Some("C13");
+        if observe_on_second {
+            ensure!(
+                params.text("tn") == Some("H1") && params.text("rfband") == Some("cc"),
+                "The supported C13 standby configuration uses H1 observation and automatic RF-band selection"
+            );
+            let carbon = field * 0.25145;
+            ensure!(
+                (carbon - 3.0..=carbon + 3.0).contains(&decoupler),
+                "dfrq does not match the calibrated C13 standby band"
+            );
+        }
         ensure!(
             standby_high_band || (!observe_low_band && decoupler <= 150.0),
             "Unsupported standby RF band for dfrq={decoupler}"
@@ -463,6 +527,7 @@ impl PsgParameters {
             observe_hz: (observe + iff) * 1e6,
             decoupler_hz: (decoupler + iff) * 1e6,
             observe_low_band,
+            observe_on_second,
             standby_high_band,
             observe_power: (observe_power + 16) << 9,
             decoupler_power: (decoupler_power + 16) << 9,
@@ -541,10 +606,10 @@ impl LockCalibration {
 
 // Probe model from miscfuncs.c. An RF event adds energy, and energy
 // decays exponentially during both RF events and intervening delays.
-fn check_probe_power(power: u16, first: f64, second: f64, between: f64) -> Result<()> {
+fn check_probe_power(power: u16, pulses: &[(f64, f64)]) -> Result<()> {
     let watts = 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
     let mut energy = 0.0;
-    for (pulse, recovery) in [(first, between), (second, 0.0)] {
+    for &(pulse, recovery) in pulses {
         if pulse < MINIMUM_DELAY {
             continue;
         }
@@ -762,11 +827,46 @@ mod tests {
     }
 
     #[test]
+    fn saved_mas_spin_stays_under_the_external_controller() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let directory = root.join("13C-direct.par");
+        let mut params = Parameters::open(&directory.join("procpar")).unwrap();
+        let mut globals = Parameters::open(&root.join("global")).unwrap();
+        let system = Parameters::open(&root.join("conpar")).unwrap();
+        let lock_table = fs::read_to_string(root.join("nuctables/lockfreqtab")).unwrap();
+        let plain = PsgParameters::read(&params, &system, &globals, &lock_table, 1)
+            .unwrap()
+            .compile(
+                &Sequence::S2pul,
+                &params,
+                &array_delays(&params, &Sequence::S2pul).unwrap(),
+            )
+            .unwrap();
+        params.set("spin", "6000".into());
+        assert!(PsgParameters::read(&params, &system, &globals, &lock_table, 1).is_err());
+        globals.set("spintype", "mas".into());
+        let mas = PsgParameters::read(&params, &system, &globals, &lock_table, 1)
+            .unwrap()
+            .compile(
+                &Sequence::S2pul,
+                &params,
+                &array_delays(&params, &Sequence::S2pul).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(plain.acodes, mas.acodes);
+    }
+
+    #[test]
     fn cosy_matches_the_reference_across_the_indirect_dimension() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
-        let directory = root.join("COSY.par");
+        for name in ["COSY.par", "COSY-gradient.par"] {
+            compare_cosy(&root, &root.join(name));
+        }
+    }
+
+    fn compare_cosy(root: &Path, directory: &Path) {
         let parameters = Parameters::open(&directory.join("procpar")).unwrap();
-        let pulse = compile(&parameters, &root, &root.join("global"), &[]).unwrap();
+        let pulse = compile(&parameters, root, &root.join("global"), &[]).unwrap();
         let expected = fs::read(directory.join("run.Code")).unwrap();
         let mut offset = 0;
         assert_eq!(pulse.acodes.len(), 3);

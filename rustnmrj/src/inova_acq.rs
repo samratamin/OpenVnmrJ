@@ -1273,29 +1273,34 @@ mod tests {
     #[test]
     fn saved_cosy_compiles_acquires_and_processes_without_a_bundle() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
-        let fixture = root.join("COSY.par");
-        let program = Program::from_experiment(
-            &fixture.join("procpar"),
-            &root,
-            &root.join("global"),
-            BTreeMap::new(),
-        )
-        .unwrap();
-        let expected = Program::open(&fixture).unwrap();
-        let (_destination, dataset) = acquire_reference(program, expected);
-        assert_eq!(dataset.header.trace_count(), 3);
-        assert_eq!(dataset.params.number("ni"), Some(3.0));
-        for index in 0..3 {
-            assert_eq!(
-                dataset.trace(index).unwrap().points[0].re,
-                42.0 + index as f32
-            );
+        for name in ["COSY.par", "COSY-gradient.par"] {
+            let fixture = root.join(name);
+            let program = Program::from_experiment(
+                &fixture.join("procpar"),
+                &root,
+                &root.join("global"),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let expected = Program::open(&fixture).unwrap();
+            let (_destination, dataset) = acquire_reference(program, expected);
+            assert_eq!(dataset.header.trace_count(), 3);
+            assert_eq!(dataset.params.number("ni"), Some(3.0));
+            for index in 0..3 {
+                assert_eq!(
+                    dataset.trace(index).unwrap().points[0].re,
+                    42.0 + index as f32
+                );
+            }
+            let spectrum = crate::two_d::transform(
+                &dataset,
+                &dataset.params,
+                &crate::two_d::Options::default(),
+            )
+            .unwrap();
+            assert!(spectrum.f1.count >= 3);
+            assert!(spectrum.f2.count >= 64);
         }
-        let spectrum =
-            crate::two_d::transform(&dataset, &dataset.params, &crate::two_d::Options::default())
-                .unwrap();
-        assert!(spectrum.f1.count >= 3);
-        assert!(spectrum.f2.count >= 64);
     }
 
     #[test]

@@ -20,3 +20,10 @@ standby routing for a one-pulse carbon experiment. `hostecho.par` records the
 same C compiler's output for the custom source in `psglib/hostecho.c`.
 `vt-oxford` records an active 30.1 °C target with a 45-second regulation
 timeout and hard VT interlock on the Oxford configuration.
+
+
+`COSY-gradient.par` enables the shipped steady-state z-gradient preparation,
+automatic RF-band selection, and C13 standby. Its C reference substitutes
+the stock Chempack steady-state routine while keeping the other unused
+optional functions stubbed. The paired reference and simulator fixtures check the gradient reset
+after each acquisition.

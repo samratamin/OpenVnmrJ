@@ -245,8 +245,10 @@ increment correction, and saves the FIDs with the matching `arraydim`.
 Use `ft2d` or `wft2d` on the completed archive.
 
 This path covers absolute-value COSY at `phase=1` on the supported two-channel
-INOVA AP-bus configuration with saturation, steady state, WET, CPMG, and
-explicit arrays disabled.
+INOVA AP-bus configuration. It supports the standard `sspul='y'`
+rectangular z-gradient preparation and the `rfband='cc'` H1 configuration
+with C13 in standby. Saturation, WET, CPMG, shaped gradients and explicit
+COSY arrays are still pending.
 
 
 ### Custom VNMR pulse source and CM MAS
@@ -266,5 +268,7 @@ within the controller's reported module limit and checks its setpoint.
 `sethw('masOn',0)` starts the rotor and `sethw('masOff',0)` issues the stop
 command. `readhw('spin','spinset')` reports measured and requested speed.
 The hardware log records both readings. The CM controller can be exercised
-independently of a pulse sequence. Automated MAS and pulse-sequence
-coordination still needs qualification.
+independently of a pulse sequence. With the site's `spintype='mas'` setting,
+the pulse compiler leaves spinning to the CM controller as the original PSG
+does. Automatic coordination of MAS start and stop with an experiment remains
+pending.
