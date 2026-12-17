@@ -281,6 +281,7 @@ mod upload {
 
     const HEADER_BYTES: usize = 48;
     const FID_COMPLETE: u32 = 11;
+    const BLOCK_COMPLETE: u32 = 12;
     const WARNING: u32 = 14;
     const MAX_SAMPLES: u32 = 8 * 1024 * 1024;
 
@@ -297,7 +298,7 @@ mod upload {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let stream = File::open(input)
             .with_context(|| format!("Open captured upload stream {}", input.display()))?;
-        let upload = receive(BufReader::new(stream), staged.as_file_mut(), &layout)?;
+        let upload = receive(BufReader::new(stream), staged.as_file_mut(), &layout, false)?;
         ensure!(upload.early_end.is_none(), "{}", upload.failure_message());
         staged.as_file().sync_all()?;
         fs::create_dir(output)
@@ -402,6 +403,7 @@ mod upload {
         mut input: impl Read,
         mut output: impl Write,
         layout: &Layout,
+        cumulative_blocks: bool,
     ) -> Result<Upload> {
         ensure!(
             layout.samples.is_multiple_of(2),
@@ -479,13 +481,24 @@ mod upload {
                 noise = noise_offsets(&data, layout.width);
             } else {
                 ensure!(
-                    done == FID_COMPLETE,
-                    "Unsupported INOVA FID {index} done code {done}, error {error}"
-                );
-                ensure!(
                     index == next && samples == layout.samples && transients <= i32::MAX as u32,
                     "INOVA FID {index} does not match expected element {next} and size {}",
                     layout.samples
+                );
+                if done == BLOCK_COMPLETE && cumulative_blocks {
+                    // A non-interleaved C PSG run without bsclear sends a
+                    // cumulative update. The final packet replaces it.
+                    let copied =
+                        io::copy(&mut (&mut input).take(u64::from(size)), &mut io::sink())?;
+                    ensure!(
+                        copied == u64::from(size),
+                        "Truncated INOVA block-size update for FID {index}"
+                    );
+                    continue;
+                }
+                ensure!(
+                    done == FID_COMPLETE,
+                    "Unsupported INOVA FID {index} done code {done}, error {error}"
                 );
                 for word in [0, flags, index as u16, 0] {
                     output.write_all(&word.to_be_bytes())?;
@@ -561,7 +574,13 @@ mod upload {
                 count: 1,
                 width: 2,
             };
-            receive(packets.as_slice(), File::create(&path).unwrap(), &layout).unwrap();
+            receive(
+                packets.as_slice(),
+                File::create(&path).unwrap(),
+                &layout,
+                false,
+            )
+            .unwrap();
             let dataset = Dataset::open(&path).unwrap();
             let trace = dataset.trace(0).unwrap();
             assert_eq!(trace.transients, 8);
@@ -571,7 +590,7 @@ mod upload {
             assert_eq!(f32::from_be_bytes(stored[52..56].try_into().unwrap()), -3.0);
             assert_eq!(f32::from_be_bytes(stored[56..60].try_into().unwrap()), 6.0);
             assert!(
-                receive(&packets[..packets.len() - 1], io::sink(), &layout)
+                receive(&packets[..packets.len() - 1], io::sink(), &layout, false)
                     .unwrap_err()
                     .to_string()
                     .contains("Truncated INOVA FID")

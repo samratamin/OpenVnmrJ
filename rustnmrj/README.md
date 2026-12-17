@@ -118,8 +118,9 @@ including the completed elements of a stopped run. **Open Latest FID** retrieves
 that archive. **Text Output** shows progress and the persistent log path.
 
 The native path supports one receiver, full-FID transfers, and fresh,
-non-interleaved C PSG runs without host DSP decimation. Resume, intermediate
-block accumulation, sample handling, and live qualification remain pending.
+non-interleaved C PSG runs without host DSP decimation. It accepts ordinary
+cumulative block-size updates. Resume, block-size clearing, sample handling,
+and live qualification remain pending.
 The INOVA simulator exercises the three firmware channels, compiled buffer
 downloads, FID return, busy and rejected starts, and abort acknowledgement.
 

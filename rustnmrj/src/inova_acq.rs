@@ -23,6 +23,9 @@ const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACQ_IDLE: i16 = 10;
 const ACODE_BUFFER: u16 = 21_839;
 const RTVAR_BUFFER: u32 = 0x00aa_aaaa;
+// From INOVA C PSG's lc_index.h (including the two-word table header).
+const PSG_RTVAR_WORDS: usize = 93;
+const CLEAR_BLOCKS_WORD: usize = 92;
 const ACODE_STATUS: u32 = 123_454_321;
 const DOWNLOAD_COMPLETE: u32 = 6_543_210;
 const DOWNLOAD_ABORTED: u32 = 9_876_543;
@@ -186,6 +189,14 @@ impl Program {
             word(&rtpars, 8, Endian::Big)? == layout.samples(),
             "The compiled INOVA and procpar point counts differ"
         );
+        ensure!(
+            rtpars.len() / 4 >= PSG_RTVAR_WORDS,
+            "Incomplete INOVA real-time parameter table"
+        );
+        ensure!(
+            word(&rtpars, CLEAR_BLOCKS_WORD * 4, Endian::Big)? == 0,
+            "INOVA block-size clearing requires a different accumulation mode"
+        );
         let tables = optional_asset(&code.with_extension("Tables"))?
             .map(|data| decode_tables(&data, endian))
             .transpose()?
@@ -340,7 +351,7 @@ impl Program {
             abort_deadline: abort_sent.then(|| Instant::now() + ABORT_ACK_TIMEOUT),
             log,
         };
-        let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout);
+        let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout, true);
         let upload = match upload {
             Ok(upload) => upload,
             Err(error) => {
@@ -779,9 +790,9 @@ mod tests {
         stream.write_all(&frame).unwrap();
     }
 
-    fn send_fid(stream: &mut TcpStream, index: u32, samples: [i16; 4]) {
+    fn send_fid(stream: &mut TcpStream, index: u32, done: u32, samples: [i16; 4]) {
         stream.write_all(b"UPLINK").unwrap();
-        for word in [index, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
+        for word in [index, 0, 8, 8, 4, 8, 0, 0, 0, done, 0, 0_u32] {
             stream.write_all(&word.to_be_bytes()).unwrap();
         }
         for sample in samples {
@@ -812,7 +823,9 @@ mod tests {
         encode_record(&mut code, &[0, 4, 1, 0, 7], 128, block_length);
         code.extend([0; 20]);
         fs::write(folder.join("simulator.Code"), code).unwrap();
-        let variables = [2, RTVAR_BUFFER, 4, 8]
+        let mut rtvar_words = vec![0_u32; PSG_RTVAR_WORDS];
+        rtvar_words[..4].copy_from_slice(&[(PSG_RTVAR_WORDS - 2) as u32, RTVAR_BUFFER, 4, 8]);
+        let variables = rtvar_words
             .into_iter()
             .flat_map(u32::to_be_bytes)
             .collect::<Vec<_>>();
@@ -869,7 +882,7 @@ mod tests {
         let fields: Vec<_> = text(&dynamic).split_whitespace().collect();
         assert_eq!(&fields[..2], ["downLoad", "Dynamic"]);
         let label = fields[2].strip_suffix("rtv").unwrap();
-        assert_eq!(&fields[3..], ["16", "1", "0"]);
+        assert_eq!(&fields[3..], [&(PSG_RTVAR_WORDS * 4).to_string(), "1", "0"]);
         if scenario == Scenario::Reject {
             reply(&mut down_out, "2B 0");
             assert_eq!(text(&fixed::<200>(&mut down_in)), "endExp none none 0 1 0");
@@ -878,7 +891,7 @@ mod tests {
             return;
         }
         reply(&mut down_out, "OK 64");
-        let rtpars = fixed::<16>(&mut down_in);
+        let rtpars = fixed::<{ PSG_RTVAR_WORDS * 4 }>(&mut down_in);
         assert_eq!(word(&rtpars, 4, Endian::Big).unwrap(), RTVAR_BUFFER);
         assert_eq!(word(&rtpars, 8, Endian::Big).unwrap(), 4);
         assert_eq!(
@@ -909,7 +922,8 @@ mod tests {
         let terminal = fixed::<12>(&mut down_in);
         assert_eq!(&terminal[..4], &ACODE_STATUS.to_be_bytes());
         assert_eq!(&terminal[4..8], &DOWNLOAD_COMPLETE.to_be_bytes());
-        send_fid(&mut fid_out, 1, [-6, 7, 8, 9]);
+        send_fid(&mut fid_out, 1, 12, [-3, 0, 1, 2]);
+        send_fid(&mut fid_out, 1, 11, [-6, 7, 8, 9]);
         if scenario == Scenario::Abort {
             after_first.send(()).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
@@ -918,7 +932,7 @@ mod tests {
             stop[36..40].copy_from_slice(&16_u32.to_be_bytes());
             fid_out.write_all(&stop).unwrap();
         } else {
-            send_fid(&mut fid_out, 2, [9, 8, 7, -6]);
+            send_fid(&mut fid_out, 2, 11, [9, 8, 7, -6]);
         }
     }
 
