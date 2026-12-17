@@ -157,9 +157,13 @@ For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
 `.pat.*` files alongside `procpar`. The controller set must match discovery.
 The prepared experiment must fit its resident named buffers and use one DDR
-receiver with fresh, non-interleaved acquisition. `aa` waits for a terminal
+receiver with fresh, non-interleaved acquisition. Use
+`rustnmrj --inspect-ddr-bundle DIRECTORY` for offline validation. `aa` waits for a terminal
 firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
+The RTPS simulator compares all six controller payloads from the original
+400-MR `s2pul` and COSY programs and passes the returned COSY FIDs to the
+Rust 2D transform.
 
 ### Mercury-VX and Mercuryplus
 
@@ -168,7 +172,8 @@ firmware acquisition protocol. Use **Test console heartbeat** to verify the
 broker. For a simulator acquisition, supply the original Mercury PSG
 `.Code`, `.RTpars`, `procpar`, and optional `.Tables` and `.RF` files using
 `go('bundle directory')` or **Select Compiled PSG Bundle**. The loader checks
-the Mercury interpreter revision and real-time table before downloading. The
+the Mercury interpreter revision and real-time table before downloading.
+`rustnmrj --inspect-mercury-bundle DIRECTORY` validates the assets offline. The
 earliest Mercury/Acqproc systems require a separate transport.
 
 ### Hardware qualification

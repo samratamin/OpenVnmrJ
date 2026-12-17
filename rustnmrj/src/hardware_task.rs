@@ -52,7 +52,7 @@ impl App {
         let (send, response) = mpsc::channel();
         thread::spawn(move || {
             let stage = Instant::now();
-            let mut log = new_log();
+            let mut log = new_log(family);
             let description = request.description();
             if let Ok((file, _)) = &mut log {
                 let _ = writeln!(
@@ -163,11 +163,15 @@ impl App {
     }
 }
 
-fn new_log() -> Result<(fs::File, PathBuf)> {
+fn new_log(family: ConsoleFamily) -> Result<(fs::File, PathBuf)> {
     let directory = crate::instrument::native_acquisition_directory()?.join("logs");
     fs::create_dir_all(&directory)?;
     tempfile::Builder::new()
-        .prefix("hardware-")
+        .prefix(if family.is_dds() {
+            "dds-hardware-"
+        } else {
+            "inova-hardware-"
+        })
         .suffix(".log")
         .tempfile_in(&directory)?
         .keep()

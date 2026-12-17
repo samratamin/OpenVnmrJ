@@ -556,6 +556,15 @@ impl App {
             };
             let folder = instrument::native_acquisition_directory()?;
             let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
+                let changed = self
+                    .recipe
+                    .keys()
+                    .find(|name| psg::editable_parameter(name));
+                ensure!(
+                    changed.is_none(),
+                    "The compiled bundle predates the current {} assignment. Load a bundle compiled with the intended settings.",
+                    changed.map_or("acquisition", String::as_str)
+                );
                 self.compiled_program = Some(bundle.clone());
                 native_acquisition::Source::Bundle(bundle)
             } else {

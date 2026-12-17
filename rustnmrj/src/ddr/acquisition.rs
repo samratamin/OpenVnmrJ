@@ -200,12 +200,25 @@ impl Program {
         );
         let common =
             common.context("Missing original .init.InitAcqObject low-core and table file")?;
+        let low_core = common
+            .first()
+            .filter(|record| record.kind == 1 && record.number == 0)
+            .context("Invalid DDR low-core header")?;
+        // Acqparams in nvpsg/lc.h precedes the autodata block. Check
+        // np, nt, ct, and dpf before treating procpar as the acquisition plan.
+        let fields = low_core
+            .bytes
+            .get(COMBO_BYTES..)
+            .filter(|data| data.len() >= 13 * 4)
+            .context("Truncated DDR low-core acquisition parameters")?;
         ensure!(
-            common
-                .first()
-                .is_some_and(|record| record.kind == 1 && record.number == 0),
-            "Invalid DDR low-core header"
+            word(fields, 0) == points
+                && word(fields, 4) == scans
+                && word(fields, 8) == 0
+                && word(fields, 48) == width,
+            "DDR compiled low-core np, nt, ct or dp disagrees with the saved acquisition"
         );
+
         let mut controllers = BTreeMap::new();
         for (node, mut files) in by_node {
             files.sort_by_key(|(priority, _)| *priority);
@@ -484,12 +497,18 @@ impl Transfer {
                         command: DOWNLOAD,
                         total_bytes: record.bytes.len() as u32,
                         offset: (fragment * MAX_FRAGMENT) as u32,
+                        // nvsendproc sends f0 through xferPatterns, and
+                        // numbers the .ps records from one in xferAcodes.
                         sequence: if record.kind == 2 {
-                            record.number + 1
+                            record.number.max(1)
                         } else {
                             1
                         },
-                        ack_interval: if record.kind == 2 { 50 } else { 1 },
+                        ack_interval: if record.kind == 2 && record.number > 0 {
+                            50
+                        } else {
+                            1
+                        },
                         crc,
                         node_id: node.into(),
                         label: label.clone(),
@@ -988,11 +1007,11 @@ mod tests {
             .unwrap();
         }
         fs::write(root.join("procpar"), procpar).unwrap();
-        fs::write(
-            root.join("run.init.InitAcqObject"),
-            record(1, 0, &[0x5a; 32]),
-        )
-        .unwrap();
+        let mut low_core = [0_u8; 416];
+        for (offset, value) in [(0, 4_u32), (4, 8), (48, 4)] {
+            low_core[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fs::write(root.join("run.init.InitAcqObject"), record(1, 0, &low_core)).unwrap();
         for node in ["master1", "rf1", "ddr1"] {
             fs::write(root.join(format!("run.init.{node}")), record(2, 0, &[0; 4])).unwrap();
             fs::write(
@@ -1003,11 +1022,25 @@ mod tests {
         }
     }
 
-    fn send_fid(writer: &Writer<DataUpload>, element: u32, done: u32) {
-        let status: Vec<_> = [element, 0, 8, 8, 4, 16, 0, 0, 0, done, 0_u32, 0]
-            .into_iter()
-            .flat_map(u32::to_be_bytes)
-            .collect();
+    fn send_fid(writer: &Writer<DataUpload>, element: u32, points: u32, done: u32) {
+        let total_bytes = points * 4;
+        let status: Vec<_> = [
+            element,
+            0,
+            8,
+            8,
+            points,
+            total_bytes,
+            0,
+            0,
+            0,
+            done,
+            0_u32,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
         writer
             .write(
                 DataUpload {
@@ -1022,11 +1055,12 @@ mod tests {
             )
             .unwrap();
         if done == 11 {
-            let values: Vec<_> = [42.0_f32 + (element - 1) as f32, 1.5, -1.0, -0.25]
+            let mut values: Vec<_> = [42.0_f32 + (element - 1) as f32, 1.5, -1.0, -0.25]
                 .into_iter()
                 .flat_map(f32::to_be_bytes)
                 .collect();
-            for offset in [0, 8] {
+            values.resize(total_bytes as usize, 0);
+            for (offset, data) in [(0, &values[..8]), (8, &values[8..])] {
                 writer
                     .write(
                         DataUpload {
@@ -1034,9 +1068,9 @@ mod tests {
                             kind: 2,
                             offset,
                             element,
-                            total_bytes: 16,
+                            total_bytes,
                             crc: crc32(&values),
-                            data: values[offset as usize..offset as usize + 8].to_vec(),
+                            data: data.to_vec(),
                             ..DataUpload::default()
                         },
                         None,
@@ -1048,14 +1082,55 @@ mod tests {
 
     #[test]
     fn ddr_download_and_float_fids_over_rtps() {
-        for (domain, family, abort) in [
-            (117, ConsoleFamily::Mr, false),
-            (118, ConsoleFamily::Ddr, true),
+        for (domain, family, abort, cosy) in [
+            (117, ConsoleFamily::Mr, false, false),
+            (118, ConsoleFamily::Ddr, true, false),
+            (119, ConsoleFamily::Mr, false, true),
         ] {
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
-            let source = tempfile::tempdir().unwrap();
-            fixture(source.path());
-            let program = Program::open(source.path()).unwrap();
+            let synthetic = tempfile::tempdir().unwrap();
+            let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/ddr")
+                .join(if cosy {
+                    "400mr-cosy.par"
+                } else {
+                    "400mr-s2pul.par"
+                });
+            let (source, nodes, points, elements) = if family == ConsoleFamily::Mr {
+                let (points, elements) = if cosy { (128, 3) } else { (1024, 1) };
+                (
+                    original.as_path(),
+                    &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
+                    points,
+                    elements,
+                )
+            } else {
+                fixture(synthetic.path());
+                (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
+            };
+            let program = Program::open(source).unwrap();
+            let mut expected = BTreeMap::new();
+            for &node in nodes {
+                let init = fs::read(source.join(format!("run.init.{node}"))).unwrap();
+                let acquisition = fs::read(source.join(format!("run.ps.{node}"))).unwrap();
+                let low_core = fs::read(source.join("run.init.InitAcqObject")).unwrap();
+                expected.insert((node.to_owned(), "lc0".to_owned()), low_core);
+                expected.insert((node.to_owned(), "f0".to_owned()), init);
+                let mut offset = 0;
+                for index in 1..=elements {
+                    let size =
+                        u32::from_be_bytes(acquisition[offset + 4..offset + 8].try_into().unwrap())
+                            as usize
+                            + 24;
+                    let end = offset + size;
+                    expected.insert(
+                        (node.to_owned(), format!("f{index}")),
+                        acquisition[offset..end].to_vec(),
+                    );
+                    offset = end;
+                }
+                assert_eq!(offset, acquisition.len());
+            }
             let destination = tempfile::tempdir().unwrap();
             let canceled = Arc::new(AtomicBool::new(false));
             let request_abort = canceled.clone();
@@ -1069,7 +1144,6 @@ mod tests {
                     .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
                     .unwrap()
             };
-            let nodes = ["master1", "rf1", "ddr1"];
             let mut downloads: Vec<Reader<CodeDownload>> = nodes
                 .iter()
                 .map(|node| {
@@ -1163,6 +1237,18 @@ mod tests {
                                 1 => {
                                     assert!(recipients.contains(node));
                                     let label = message.label;
+                                    let suffix = &label["rn000000000000".len()..];
+                                    let (sequence, ack_interval) = match suffix {
+                                        "lc0" | "f0" => (1, 1),
+                                        "f1" => (1, 50),
+                                        "f2" => (2, 50),
+                                        "f3" => (3, 50),
+                                        _ => panic!("Unexpected firmware buffer {label}"),
+                                    };
+                                    assert_eq!(
+                                        (message.sequence, message.ack_interval),
+                                        (sequence, ack_interval)
+                                    );
                                     let records = chunks.entry((node.into(), label)).or_default();
                                     assert_eq!(message.offset as usize, records.len());
                                     records.extend(message.data);
@@ -1208,32 +1294,29 @@ mod tests {
                                     .unwrap();
                             }
                             3 => {
-                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (3, 0, 0));
-                                assert_eq!(chunks.len(), 12);
-                                for node in nodes {
-                                    for (name, length) in
-                                        [("lc0", 56), ("f0", 28), ("f1", 34_024), ("f2", 52)]
-                                    {
-                                        assert_eq!(
-                                            chunks[&(node.into(), format!("{}{name}", cmd.msgstr))]
-                                                .len(),
-                                            length
-                                        );
-                                    }
+                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
+                                assert_eq!(chunks.len(), expected.len());
+                                for ((node, name), bytes) in &expected {
+                                    assert_eq!(
+                                        chunks[&(node.clone(), format!("{}{name}", cmd.msgstr))],
+                                        *bytes
+                                    );
                                 }
                                 running = true;
                             }
                             4 => {
                                 assert!(running && sent && abort);
-                                send_fid(&data, 2, 16);
+                                send_fid(&data, 2, points, 16);
                             }
                             other => panic!("Unexpected monitor command {other}"),
                         }
                     }
                     if ready && running && complete.len() == nodes.len() && !sent {
-                        send_fid(&data, 1, 11);
+                        send_fid(&data, 1, points, 11);
                         if !abort {
-                            send_fid(&data, 2, 11);
+                            for element in 2..=elements as u32 {
+                                send_fid(&data, element, points, 11);
+                            }
                         }
                         sent = true;
                     }
@@ -1267,12 +1350,38 @@ mod tests {
             );
             peer.join().unwrap();
             let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
-            assert_eq!(dataset.header.trace_count(), if abort { 1 } else { 2 });
+            assert_eq!(
+                dataset.header.trace_count(),
+                if abort { 1 } else { elements as u64 }
+            );
             assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
-            if !abort {
-                assert_eq!(dataset.trace(1).unwrap().points[0].re, 43.0);
+            if cosy {
+                assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
+                let spectrum = crate::two_d::transform(
+                    &dataset,
+                    &dataset.params,
+                    &crate::two_d::Options::default(),
+                )
+                .unwrap();
+                assert!(spectrum.f1.count >= 3);
+                assert!(spectrum.f2.count >= 64);
             }
         }
+    }
+
+    #[test]
+    fn ddr_refuses_a_bundle_with_edited_acquisition_metadata() {
+        let folder = tempfile::tempdir().unwrap();
+        fixture(folder.path());
+        let path = folder.path().join("procpar");
+        let mut params = fs::read_to_string(&path).unwrap();
+        params = params.replacen("\n1 8\n", "\n1 16\n", 1);
+        fs::write(path, params).unwrap();
+        let error = match Program::open(folder.path()) {
+            Ok(_) => panic!("DDR accepted procpar edited after compilation"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("disagrees"));
     }
 
     #[test]
