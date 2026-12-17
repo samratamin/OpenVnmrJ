@@ -8,7 +8,9 @@ pub(super) struct Program(Vec<Statement>);
 
 enum Statement {
     Local(String, Expr),
-    Status,
+    Status {
+        acquire: bool,
+    },
     Delay(Expr),
     Pulse {
         width: Expr,
@@ -27,7 +29,9 @@ enum Expr {
 }
 
 pub(super) enum Event<'a> {
-    Status,
+    Status {
+        acquire: bool,
+    },
     Delay(f64),
     Pulse {
         width: f64,
@@ -104,7 +108,9 @@ impl Program {
                             "Expected increasing VNMR status blocks A, B, C"
                         );
                         last_status = Some(status);
-                        Statement::Status
+                        Statement::Status {
+                            acquire: status == "C",
+                        }
                     }
                     "delay" | "hsdelay" => Statement::Delay(parser.expression(0, 0)?),
                     "pulse" | "rgpulse" | "shaped_pulse" => {
@@ -181,7 +187,7 @@ impl Program {
                         "Repeated custom local {name}"
                     );
                 }
-                Statement::Status => events.push(Event::Status),
+                Statement::Status { acquire } => events.push(Event::Status { acquire: *acquire }),
                 Statement::Delay(expr) => {
                     let seconds = evaluate(expr)?;
                     validate_time(seconds, 8190.0, "delay")?;
@@ -436,7 +442,7 @@ pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
     let mut intervals = Vec::new();
     for event in events {
         match *event {
-            Event::Status => {}
+            Event::Status { .. } => {}
             Event::Delay(seconds) => intervals.push((seconds, false)),
             Event::Pulse {
                 width,
@@ -477,4 +483,27 @@ pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
         heat(one_cycle / cooled_fraction)?;
     }
     Ok(())
+}
+
+pub(super) fn decoupler_timing(events: &[Event<'_>]) -> Result<(f64, f64)> {
+    let status = events
+        .iter()
+        .position(|event| matches!(event, Event::Status { acquire: true }))
+        .context("Custom INOVA acquisition decoupling requires status(C)")?;
+    let time = |events: &[Event<'_>]| {
+        events
+            .iter()
+            .map(|event| match event {
+                Event::Status { .. } => 0.0,
+                Event::Delay(seconds) => *seconds,
+                Event::Pulse {
+                    width,
+                    before,
+                    after,
+                    ..
+                } => width + before + after,
+            })
+            .sum::<f64>()
+    };
+    Ok((time(&events[..status]), time(&events[status + 1..])))
 }

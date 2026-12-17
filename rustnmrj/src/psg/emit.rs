@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, SteadyStateGradient,
-    check_cw_power, check_probe_power,
+    CompiledPulse, Decoupling, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence,
+    SteadyStateGradient, check_cw_power, check_probe_power,
 };
-use super::{custom, waveform::Waveforms};
+use super::{
+    custom,
+    waveform::{DECOUPLER_BOARD, Waveforms},
+};
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
 
@@ -90,23 +93,9 @@ impl PsgParameters {
         delays: &[(f64, f64)],
         runtime: &std::path::Path,
     ) -> Result<CompiledPulse> {
-        if self.cw_decoupling {
-            let minimum_recovery = delays
-                .iter()
-                .map(|(d1, d2)| d1 + d2)
-                .fold(f64::INFINITY, f64::min);
-            check_cw_power(
-                (self.decoupler_power >> 9) - 16,
-                self.rof1
-                    + self.pw
-                    + self.rof2
-                    + self.acquisition_delay
-                    + f64::from(self.points) * self.dwell / 2.0,
-                minimum_recovery,
-                (u64::from(self.transients) + u64::from(self.steady_scans))
-                    * u64::from(self.elements),
-            )?;
-        }
+        let decoupling_enabled = !matches!(self.decoupling, Decoupling::Off);
+        let mut shortest_recovery = f64::INFINITY;
+        let mut longest_transmit: f64 = 0.0;
         let mut waveforms = Waveforms::new(runtime);
         let mut acodes = Vec::new();
         let mut total_bytes = 0;
@@ -141,6 +130,14 @@ impl PsgParameters {
                     (0.0, None)
                 }
             };
+            if decoupling_enabled {
+                let (off, on) = match sequence {
+                    Sequence::Custom(_) => custom::decoupler_timing(&events)?,
+                    _ => (d1 + d2, self.rof1 + self.pw + self.rof2),
+                };
+                shortest_recovery = shortest_recovery.min(off);
+                longest_transmit = longest_transmit.max(on);
+            }
             let first = index == 0;
             let last = index + 1 == delays.len();
             let mut code = Assembler::new(self.observe_on_second);
@@ -155,16 +152,15 @@ impl PsgParameters {
             self.emit_scan_start(&mut code);
             code.mark(Label::PulseSequence);
             match sequence {
-                Sequence::S2pul => self.emit_s2pul(&mut code, d1, d2),
+                Sequence::S2pul => self.emit_s2pul(&mut code, &mut waveforms, d1, d2)?,
                 Sequence::Cosy { preparation, .. } => {
                     self.emit_cosy(&mut code, d1, d2, second_width, *preparation)
                 }
                 Sequence::Custom(_) => {
                     for event in events {
                         match event {
-                            custom::Event::Status => {
-                                code.emit(UNMASKHSL, &[0, 2]);
-                                code.emit(UNMASKHSL, &[0, 64]);
+                            custom::Event::Status { acquire } => {
+                                self.emit_status(&mut code, &mut waveforms, acquire)?;
                             }
                             custom::Event::Delay(seconds) => code.delay(seconds),
                             custom::Event::Pulse {
@@ -207,6 +203,17 @@ impl PsgParameters {
                 "Pulse sequence exceeds the INOVA program size limit"
             );
             acodes.push(acode);
+        }
+        if decoupling_enabled {
+            check_cw_power(
+                (self.decoupler_power >> 9) - 16,
+                longest_transmit
+                    + self.acquisition_delay
+                    + f64::from(self.points) * self.dwell / 2.0,
+                shortest_recovery,
+                (u64::from(self.transients) + u64::from(self.steady_scans))
+                    * u64::from(self.elements),
+            )?;
         }
         Ok(CompiledPulse {
             acodes,
@@ -317,10 +324,14 @@ impl PsgParameters {
         code.emit(SETPHASE, &[1, 0]);
         code.emit(APBCOUT, &[32, 1, 0x1b32, second_power]);
         code.emit(APBCOUT, &[32, 1, 0x0ba6, 0x0fff]);
-        code.emit(
-            APBCOUT,
-            &[32, 3, 0x3ba8, if swap { 0xd200 } else { 0x2a00 }, 0],
-        );
+        let modulation = match self.decoupling {
+            Decoupling::Programmed { frequency, .. } => {
+                ((frequency * 1_048_576.0 / 5_000_000.0 + 0.5) as u16).swap_bytes()
+            }
+            _ if swap => 0xd200,
+            _ => 0x2a00,
+        };
+        code.emit(APBCOUT, &[32, 3, 0x3ba8, modulation, 0]);
         code.emit(
             APBCOUT,
             &[32, 1, 0x1ba0, if second_high { 0x1200 } else { 0x2200 }],
@@ -536,25 +547,50 @@ impl PsgParameters {
         code.jump(JUMP, &[], Label::PulseSequence);
     }
 
-    fn emit_s2pul(&self, code: &mut Assembler, d1: f64, d2: f64) {
-        code.emit(UNMASKHSL, &[0, 2]);
-        code.emit(UNMASKHSL, &[0, 64]);
+    fn emit_s2pul(
+        &self,
+        code: &mut Assembler,
+        waveforms: &mut Waveforms<'_>,
+        d1: f64,
+        d2: f64,
+    ) -> Result<()> {
+        self.emit_status(code, waveforms, false)?;
         code.delay(d1);
-        code.emit(UNMASKHSL, &[0, 2]);
-        code.emit(UNMASKHSL, &[0, 64]);
+        self.emit_status(code, waveforms, false)?;
         code.hard_pulse(self.p1, 18, self.rof1, self.rof2);
         code.delay(d2);
-        code.emit(UNMASKHSL, &[0, 2]);
-        // Status C starts proton CW decoupling before the observe pulse.
-        code.emit(
-            if self.cw_decoupling {
-                MASKHSL
-            } else {
-                UNMASKHSL
-            },
-            &[0, 64],
-        );
+        self.emit_status(code, waveforms, true)?;
         code.hard_pulse(self.pw, 6, self.rof1, self.rof2);
+        Ok(())
+    }
+
+    fn emit_status(
+        &self,
+        code: &mut Assembler,
+        waveforms: &mut Waveforms<'_>,
+        acquire: bool,
+    ) -> Result<()> {
+        code.emit(UNMASKHSL, &[0, 2]);
+        if !acquire || matches!(self.decoupling, Decoupling::Off) {
+            code.emit(UNMASKHSL, &[0, 64]);
+            return Ok(());
+        }
+        if let Decoupling::Programmed {
+            name,
+            frequency,
+            resolution,
+        } = &self.decoupling
+        {
+            waveforms.start_decoupling(name, *frequency, *resolution)?;
+            // prg_dec_on addresses the first instruction block and arms
+            // looping before enabling the waveform and transmitter gates.
+            code.emit(APBCOUT, &[32, 1, DECOUPLER_BOARD, 0]);
+            code.emit(APBCOUT, &[32, 1, DECOUPLER_BOARD + 2, 0x27]);
+            code.delay(0.25e-6);
+            code.emit(MASKHSL, &[0, 128]);
+        }
+        code.emit(MASKHSL, &[0, 64]);
+        Ok(())
     }
 
     fn emit_cosy(
@@ -626,6 +662,12 @@ impl PsgParameters {
         code.emit(DISABLEOVRLDERR, &[49, 55, 53]);
         if reset_gradient {
             code.z_gradient_level(0);
+        }
+        if matches!(self.decoupling, Decoupling::Programmed { .. }) {
+            // The firmware stops the looping waveform before the normal
+            // post-acquisition transmitter shutdown.
+            code.emit(UNMASKHSL, &[0, 128]);
+            code.emit(APBCOUT, &[32, 1, DECOUPLER_BOARD + 2, 0xa0]);
         }
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);

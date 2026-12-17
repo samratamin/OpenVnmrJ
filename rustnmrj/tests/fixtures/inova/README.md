@@ -1,5 +1,11 @@
 # INOVA PSG reference data
 
+`13C-programmed.par` uses the original `s2pul.c` with `dm='nny'`, `dmm='p'`,
+and the checked-in OpenVnmrJ `waltz16.DEC` pattern. `hostshape-decoupled.par`
+uses the same decoupler settings with `psglib/hostshape.c` and
+`HostShape.RF` on the observe channel. The simulator compares A-codes,
+tables, real-time parameters, and the waveform load bytes from both boards.
+
 The `run.Code`, `run.RTpars`, and `run.Tables` files came from the OpenVnmrJ C PSG and shipped `s2pul.c`. The Linux reference build used `PSG_LC` and `NESSIE`, with experiment queue submission disabled. The base `procpar` derives from the shipped `src/common/parlib/s2pul.par` and uses 1,024 real points, eight scans, and a 10 kHz sweep. Console and lock parameters are test calibration values. The program is used as a simulator oracle.
 
 Each variant starts with the base configuration. The Rust test lists the parameter changes for the variant and compares the console payloads byte for byte. The C `.Code` format includes a host-side record header and padding outside the firmware payload. `.Tables` starts with a host-side offset table. Tests compare the decoded payloads.

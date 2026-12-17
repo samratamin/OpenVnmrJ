@@ -188,6 +188,16 @@ impl TemperatureControl {
     }
 }
 
+enum Decoupling {
+    Off,
+    Continuous,
+    Programmed {
+        name: String,
+        frequency: f64,
+        resolution: f64,
+    },
+}
+
 struct PsgParameters {
     points: u32,
     sample_bytes: u32,
@@ -203,7 +213,7 @@ struct PsgParameters {
     standby_high_band: bool,
     observe_power: u16,
     decoupler_power: u16,
-    cw_decoupling: bool,
+    decoupling: Decoupling,
     gain: u16,
     receiver_gain_bits: u16,
     receiver_filter: u16,
@@ -389,7 +399,7 @@ impl PsgParameters {
                 "Configured spinner and pneumatic interlocks are pending in native INOVA PSG"
             );
         }
-        for (name, expected) in [("cp", "y"), ("dmm", "c"), ("homo", "n"), ("il", "n")] {
+        for (name, expected) in [("cp", "y"), ("homo", "n"), ("il", "n")] {
             require_text(params, name, expected)?;
         }
         for name in ["hs", "alock", "wshim", "hdwshim", "load", "xm"] {
@@ -415,10 +425,6 @@ impl PsgParameters {
                 && (matches!(params.text("seqfil"), Some("COSY" | "cosy"))
                     || params.number("ni").unwrap_or(1.0) <= 1.0),
             "This INOVA sequence configuration uses unsupported indirect dimensions or DSP decimation"
-        );
-        ensure!(
-            params.number("dmf") == Some(200.0),
-            "Native s2pul supports the 200 Hz decoupler standby configuration"
         );
         for name in ["tpwrm", "tpwrf", "dpwrm", "dpwrf"] {
             ensure!(
@@ -534,25 +540,33 @@ impl PsgParameters {
                 );
             }
         }
-        let cw_decoupling = match params
-            .text("dm")
-            .unwrap_or("n")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            flags if flags.bytes().all(|flag| flag == b'n') => false,
-            "nny"
-                if params.text("seqfil") == Some("s2pul")
-                    && observe_low_band
-                    && standby_high_band
-                    && params.text("dn") == Some("H1") =>
-            {
-                true
-            }
+        let flags = params.text("dm").unwrap_or("n").to_ascii_lowercase();
+        let modulation = params.text("dmm").unwrap_or_default().to_ascii_lowercase();
+        let compatible = !matches!(params.text("seqfil"), Some("COSY" | "cosy"))
+            && observe_low_band
+            && standby_high_band
+            && params.text("dn") == Some("H1");
+        let decoupling = match (flags.as_str(), modulation.as_str()) {
+            (flags, "c") if flags.bytes().all(|flag| flag == b'n') => Decoupling::Off,
+            ("nny", "c") if compatible => Decoupling::Continuous,
+            ("nny", "p" | "ccp") if compatible => Decoupling::Programmed {
+                name: params
+                    .text("dseq")
+                    .context("Missing INOVA decoupling waveform dseq")?
+                    .into(),
+                frequency: bounded(params, "dmf", 1.0, 99_900.0)?,
+                resolution: bounded(params, "dres", 0.7, 90.0)?,
+            },
             _ => bail!(
-                "Native INOVA CW decoupling supports C13 s2pul with dn='H1', dm='nny' and dmm='c'"
+                "Native INOVA acquisition decoupling requires C13 observe, dn='H1', dm='nny', and dmm='c' or programmed 'p'"
             ),
         };
+        if !matches!(decoupling, Decoupling::Programmed { .. }) {
+            ensure!(
+                params.number("dmf") == Some(200.0),
+                "Native INOVA uses a 200 Hz modulator setting outside programmed acquisition decoupling"
+            );
+        }
         let [p1, pw, rof1, rof2] = [pulse("p1")?, pulse("pw")?, pulse("rof1")?, pulse("rof2")?];
         Ok(Self {
             points,
@@ -569,7 +583,7 @@ impl PsgParameters {
             standby_high_band,
             observe_power: (observe_power + 16) << 9,
             decoupler_power: (decoupler_power + 16) << 9,
-            cw_decoupling,
+            decoupling,
             gain,
             receiver_gain_bits: receiver_gain_bits(gain),
             receiver_filter: (fb / (bandwidth.0 / 256.0) - 1.0).round() as u16,

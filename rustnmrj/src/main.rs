@@ -186,6 +186,26 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if first.as_deref().and_then(std::ffi::OsStr::to_str) == Some("--inspect-mr-experiment") {
+        let result = (|| {
+            let (Some(experiment), Some(reference)) = (args.next(), args.next()) else {
+                anyhow::bail!("Usage: rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION");
+            };
+            let mut procpar = PathBuf::from(experiment);
+            if procpar.is_dir() {
+                procpar.push("procpar");
+            }
+            ddr::inspect_mr_experiment(&procpar, &PathBuf::from(reference))
+        })();
+        match result {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--probe-dds")) {
         let result = args
             .next()
@@ -569,31 +589,45 @@ impl App {
                 native_acquisition::Source::Bundle(bundle)
             } else {
                 ensure!(
-                    console == ConsoleFamily::Inova,
+                    matches!(console, ConsoleFamily::Inova | ConsoleFamily::Mr),
                     "{} requires matching console PSG assets in this build. Use go('bundle directory').",
                     console.label()
                 );
-                native_acquisition::Source::Experiment {
-                    procpar: self
-                        .current_procpar()
-                        .context("Open a VNMR experiment or parameter set before go")?,
-                    runtime: self.profile.runtime.clone(),
-                    globals: self.profile.inova_globals_file()?,
-                    edits: self
-                        .recipe
-                        .iter()
-                        .filter_map(|(key, value)| match value {
-                            Value::Real(number) if psg::editable_parameter(key) => {
-                                Some((key.clone(), *number))
-                            }
-                            _ => None,
-                        })
-                        .chain(
-                            self.hardware_lock_calibration
-                                .iter()
-                                .map(|(name, value)| (name.clone(), *value)),
-                        )
-                        .collect(),
+                let procpar = self
+                    .current_procpar()
+                    .context("Open a VNMR experiment or parameter set before go")?;
+                let mut edits: BTreeMap<_, _> = self
+                    .recipe
+                    .iter()
+                    .filter_map(|(key, value)| match value {
+                        Value::Real(number) if psg::editable_parameter(key) => {
+                            Some((key.clone(), *number))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if console == ConsoleFamily::Mr {
+                    ensure!(
+                        !self.profile.mr_s2pul_reference.as_os_str().is_empty(),
+                        "Set the 400-MR s2pul calibration directory in Instrument Configuration before go"
+                    );
+                    native_acquisition::Source::MrExperiment {
+                        procpar,
+                        reference: self.profile.mr_s2pul_reference.clone(),
+                        edits,
+                    }
+                } else {
+                    edits.extend(
+                        self.hardware_lock_calibration
+                            .iter()
+                            .map(|(name, value)| (name.clone(), *value)),
+                    );
+                    native_acquisition::Source::Experiment {
+                        procpar,
+                        runtime: self.profile.runtime.clone(),
+                        globals: self.profile.inova_globals_file()?,
+                        edits,
+                    }
                 }
             };
             self.acquisition_output.clear();
@@ -1173,6 +1207,17 @@ impl App {
                                 .hint_text("IPv4 address of the console")
                                 .desired_width(290.0),
                         );
+                        ui.end_row();
+                    }
+                    if self.draft.console == ConsoleFamily::Mr {
+                        ui.label("s2pul calibration directory");
+                        let mut reference = self.draft.mr_s2pul_reference.to_string_lossy().into_owned();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut reference).desired_width(290.0))
+                            .changed()
+                        {
+                            self.draft.mr_s2pul_reference = reference.into();
+                        }
                         ui.end_row();
                     }
                     if self.draft.console == ConsoleFamily::Inova {

@@ -11,3 +11,11 @@ fragmented download and save one complete FID before abort.
 in absolute-value acquisition mode at three indirect increments. The
 simulator compares each controller buffer with the original compiled bytes
 and returns three FIDs for Rust's native 2D processing.
+
+`400mr-s2pul-mixed.par` and `400mr-s2pul-long.par` were compiled by the same
+offline NVPSG. The mixed experiment uses `d1=0.43`, `d2=0.016`, `nt=24`,
+`p1=10`, `pw=14`, `rof1=8`, and `rof2=12`. The long-delay experiment uses
+`d1=1.2`, `d2=0.9`, `nt=19`, `p1=4.1`, and `bs=0`. The Rust timing compiler
+uses the base fixture's static calibration. Tests compare the resulting
+startup, per-scan, and low-core buffers for all six controllers with the
+originals before an RTPS simulator test downloads the mixed sequence.

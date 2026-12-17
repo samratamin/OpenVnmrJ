@@ -24,6 +24,9 @@ use std::{
 };
 use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 
+#[path = "timing.rs"]
+mod timing;
+
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
 type Writer<T> = rustdds::with_key::DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
 
@@ -248,20 +251,6 @@ impl Program {
             );
             controllers.insert(node, records);
         }
-        let per_scan = ["at", "d1", "d2", "pad"]
-            .into_iter()
-            .map(|name| {
-                params
-                    .values(name)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.parse::<f64>().ok())
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .fold(0.0, f64::max)
-            })
-            .sum::<f64>();
-        let timeout =
-            Duration::from_secs_f64((f64::from(scans) * per_scan + 120.0).clamp(120.0, 86_400.0));
         // S_DDR, S_DATA, S_OLD_COMPLEX and, for dp='y', IEEE-754 S_FLOAT.
         let receiver_mode = 0x00c1 | if width == 4 { 8 } else { 0 };
         Ok(Self {
@@ -270,7 +259,7 @@ impl Program {
             width,
             elements,
             receiver_mode,
-            timeout,
+            timeout: acquisition_timeout(&params, scans),
             controllers,
         })
     }
@@ -278,6 +267,22 @@ impl Program {
     fn data_bytes(&self) -> u32 {
         self.points * self.width
     }
+}
+
+fn acquisition_timeout(params: &Parameters, scans: u32) -> Duration {
+    let per_scan = ["at", "d1", "d2", "pad"]
+        .into_iter()
+        .map(|name| {
+            params
+                .values(name)
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .fold(0.0, f64::max)
+        })
+        .sum::<f64>();
+    Duration::from_secs_f64((f64::from(scans) * per_scan + 120.0).clamp(120.0, 86_400.0))
 }
 
 #[derive(Default)]
@@ -556,19 +561,27 @@ struct Acquisition<'a> {
 }
 
 pub(crate) fn inspect(folder: &Path) -> Result<String> {
-    let program = Program::open(folder)?;
+    Ok(describe(&Program::open(folder)?))
+}
+
+pub(crate) fn inspect_mr_experiment(procpar: &Path, reference: &Path) -> Result<String> {
+    let program = Program::from_mr_experiment(procpar, reference, &BTreeMap::new())?;
+    Ok(describe(&program))
+}
+
+fn describe(program: &Program) -> String {
     let nodes = program
         .controllers
         .iter()
         .map(|(node, records)| format!("{node}: {} buffers", records.len()))
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(format!(
+    format!(
         "{} FID(s), {} points per FID, {}-bit samples\n{nodes}",
         program.elements,
         program.points,
         program.width * 8
-    ))
+    )
 }
 
 pub(crate) fn run(
@@ -589,6 +602,28 @@ pub(crate) fn run(
         observe,
     };
     acquisition.run(participant(0, interface)?, family)
+}
+
+pub(crate) fn run_mr_experiment(
+    interface: Ipv4Addr,
+    procpar: &Path,
+    reference: &Path,
+    edits: &BTreeMap<String, f64>,
+    folder: &Path,
+    cancel: &AtomicBool,
+    log: &impl Fn(String),
+    observe: &impl Fn(Snapshot),
+) -> Result<Outcome> {
+    let program = Program::from_mr_experiment(procpar, reference, edits)?;
+    log(format!("Compiled 400-MR s2pul\n{}", describe(&program)));
+    Acquisition {
+        program: &program,
+        folder,
+        cancel,
+        log,
+        observe,
+    }
+    .run(participant(0, interface)?, ConsoleFamily::Mr)
 }
 
 impl Acquisition<'_> {
@@ -1082,20 +1117,18 @@ mod tests {
 
     #[test]
     fn ddr_download_and_float_fids_over_rtps() {
-        for (domain, family, abort, cosy) in [
-            (117, ConsoleFamily::Mr, false, false),
-            (118, ConsoleFamily::Ddr, true, false),
-            (119, ConsoleFamily::Mr, false, true),
+        for (domain, family, abort, fixture_name) in [
+            (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
+            (118, ConsoleFamily::Ddr, true, ""),
+            (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
         ] {
+            let cosy = fixture_name == "400mr-cosy.par";
+            let rust_psg = fixture_name == "400mr-s2pul-mixed.par";
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
-            let original = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/ddr")
-                .join(if cosy {
-                    "400mr-cosy.par"
-                } else {
-                    "400mr-s2pul.par"
-                });
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+            let original = fixtures.join(fixture_name);
             let (source, nodes, points, elements) = if family == ConsoleFamily::Mr {
                 let (points, elements) = if cosy { (128, 3) } else { (1024, 1) };
                 (
@@ -1108,7 +1141,6 @@ mod tests {
                 fixture(synthetic.path());
                 (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
             };
-            let program = Program::open(source).unwrap();
             let mut expected = BTreeMap::new();
             for &node in nodes {
                 let init = fs::read(source.join(format!("run.init.{node}"))).unwrap();
@@ -1332,14 +1364,44 @@ mod tests {
                     request_abort.store(true, Ordering::Release);
                 }
             };
-            let acquisition = Acquisition {
-                program: &program,
-                folder: destination.path(),
-                cancel: &canceled,
-                log: &log,
-                observe: &|_| {},
+            let result = if rust_psg {
+                use crate::inova::acquisition::{Event, Job, Source};
+                let job = Job::start(
+                    Ipv4Addr::LOCALHOST,
+                    family,
+                    Source::MrExperiment {
+                        procpar: fixtures.join("400mr-s2pul.par/procpar"),
+                        reference: fixtures.join("400mr-s2pul.par"),
+                        edits: BTreeMap::from([
+                            ("d1".into(), 0.43),
+                            ("d2".into(), 0.016),
+                            ("nt".into(), 24.0),
+                            ("pw".into(), 14.0),
+                            ("p1".into(), 10.0),
+                            ("rof1".into(), 8.0),
+                            ("rof2".into(), 12.0),
+                        ]),
+                    },
+                    destination.path().into(),
+                );
+                loop {
+                    match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
+                        Event::Complete(result) => break result,
+                        Event::Progress(text) => log(text),
+                        Event::Status(_) => {}
+                    }
+                }
+            } else {
+                let program = Program::open(source).unwrap();
+                Acquisition {
+                    program: &program,
+                    folder: destination.path(),
+                    cancel: &canceled,
+                    log: &log,
+                    observe: &|_| {},
+                }
+                .run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family)
             };
-            let result = acquisition.run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family);
             let _ = done.send(());
             let result = result.unwrap();
             assert!(!result.failed, "{}", result.message);
@@ -1355,6 +1417,21 @@ mod tests {
                 if abort { 1 } else { elements as u64 }
             );
             assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+            if rust_psg {
+                assert_eq!(dataset.params.number("nt"), Some(24.0));
+                assert_eq!(dataset.params.number("p1"), Some(10.0));
+                let log = fs::read_dir(destination.path().join("logs"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert!(
+                    fs::read_to_string(log)
+                        .unwrap()
+                        .contains("Compiled 400-MR s2pul")
+                );
+            }
             if cosy {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
                 let spectrum = crate::two_d::transform(

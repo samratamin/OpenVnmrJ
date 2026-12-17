@@ -153,6 +153,19 @@ and detected failure stage. The equivalent CLI is
 `rustnmrj --probe-dds HOST_INTERFACE_IPV4`. Native DDS uses domain 0 and the
 firmware's existing monitor, controller-download, and FID-upload topics.
 
+For a supported 400-MR `s2pul` experiment, set **s2pul calibration directory**
+once in Instrument Configuration. Open the saved parameter set or FID and
+type `go`. Rust compiles `d1`, `d2`, `p1`, `pw`, `rof1`, `rof2`, `nt`, and `bs`
+from the experiment and command-line assignments. This path uses an original
+six-controller H1 `s2pul` reference for the site-specific RF, receiver, and
+startup settings. It checks those settings against the saved experiment
+before any download. The supported profile uses one 1024-point float FID
+with no decoupling, interleaving, or steady-state scans. To try it in the
+simulator, use `tests/fixtures/ddr/400mr-s2pul.par` as the calibration and
+open `tests/fixtures/ddr/400mr-s2pul-mixed.par` as the experiment. Validate
+the inputs without connecting with
+`rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION`.
+
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
 `.pat.*` files alongside `procpar`. The controller set must match discovery.
@@ -161,9 +174,10 @@ receiver with fresh, non-interleaved acquisition. Use
 `rustnmrj --inspect-ddr-bundle DIRECTORY` for offline validation. `aa` waits for a terminal
 firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
-The RTPS simulator compares all six controller payloads from the original
-400-MR `s2pul` and COSY programs and passes the returned COSY FIDs to the
-Rust 2D transform.
+The RTPS simulator compares all six controller payloads with the original
+400-MR `s2pul` and COSY programs. It also verifies the Rust-generated `s2pul`
+buffers for a second set of pulse widths, delays, and transient counts, and
+passes the returned COSY FIDs to the Rust 2D transform.
 
 ### Mercury-VX and Mercuryplus
 
@@ -232,9 +246,9 @@ site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
-native compilation for 400-MR/DDR and Mercury, further solids sequences,
-automated sample handling, tuning, additional board configurations, and
-qualification on a physical instrument.
+the rest of the 400-MR compiler, native compilation for DDR and Mercury,
+further solids sequences, automated sample handling, tuning, additional
+board configurations, and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
 
@@ -305,9 +319,12 @@ usual INOVA acquisition around supported instructions. The current subset
 covers `status`, `delay`, `hsdelay`, `pulse`, `rgpulse`, `shaped_pulse`,
 numeric `getval` expressions, scalar `double` assignments, fixed phases and
 `oph`. Shaped pulses use a named `.RF` file from the user or installation
-`shapelib` and the first physical waveform generator. The C PSG fixtures
-include `hostecho`, `hostshape`, and carbon `s2pul` with proton CW
-decoupling (`dm='nny'`, `dmm='c'`).
+`shapelib` and the first physical waveform generator. For supported carbon
+experiments, `status(C)` starts proton decoupling with `dm='nny'`. Use
+`dmm='c'` for CW or `dmm='p'` or `'ccp'` with a named `.DEC` pattern,
+`dmf`, and `dres` for programmed decoupling. The C PSG fixtures include
+`hostecho`, `hostshape`, carbon `s2pul` with CW and WALTZ-16, and
+carbon `hostshape` using both waveform generators in one scan.
 
 For an INOVA with a serial-connected CM MAS controller, set **CM MAS serial
 port** in Instrument Configuration. `sethw('spin',6000)` sets a speed

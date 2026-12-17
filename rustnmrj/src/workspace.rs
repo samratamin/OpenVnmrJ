@@ -1017,13 +1017,17 @@ impl App {
     }
 
     fn acquisition_actions(&mut self, ui: &mut Ui) {
-        let inova = self.profile.console == ConsoleFamily::Inova;
+        let can_compile = matches!(
+            self.profile.console,
+            ConsoleFamily::Inova | ConsoleFamily::Mr
+        );
         let native = self.profile.console.uses_tcp_broker() || self.profile.console.is_dds();
         let idle = self.acquisition_task.is_none() && self.inova_job.is_none();
         let reference_ready = cfg!(feature = "reference-runtime") && self.report.ready;
         let can_start = idle
             && if native {
-                self.compiled_program.is_some() || (inova && self.current_parameters().is_some())
+                self.compiled_program.is_some()
+                    || (can_compile && self.current_parameters().is_some())
             } else {
                 reference_ready && self.template.is_some()
             };

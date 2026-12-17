@@ -55,6 +55,11 @@ pub(crate) enum Source {
         globals: PathBuf,
         edits: BTreeMap<String, f64>,
     },
+    MrExperiment {
+        procpar: PathBuf,
+        reference: PathBuf,
+        edits: BTreeMap<String, f64>,
+    },
     Bundle(PathBuf),
 }
 
@@ -100,6 +105,9 @@ impl Job {
                 log(format!("{family} log {}", path.display()));
                 let result = (|| {
                     crate::instrument::require_native_simulator(address)?;
+                    let observe = |snapshot| {
+                        let _ = send.send(Event::Status(snapshot));
+                    };
                     let program = match source {
                         Source::Experiment {
                             procpar,
@@ -115,6 +123,24 @@ impl Job {
                             ));
                             Program::from_experiment(&procpar, &runtime, &globals, edits)
                         }
+                        Source::MrExperiment {
+                            procpar,
+                            reference,
+                            edits,
+                        } => {
+                            log(format!("Rust 400-MR PSG compiling {}", procpar.display()));
+                            log(format!("400-MR s2pul calibration {}", reference.display()));
+                            return crate::ddr::run_mr_experiment(
+                                address,
+                                &procpar,
+                                &reference,
+                                &edits,
+                                &folder,
+                                &cancellation,
+                                &log,
+                                &observe,
+                            );
+                        }
                         Source::Bundle(bundle) => {
                             log(format!("PSG bundle {}", bundle.display()));
                             if console.is_dds() {
@@ -125,9 +151,7 @@ impl Job {
                                     &folder,
                                     &cancellation,
                                     &log,
-                                    &|snapshot| {
-                                        let _ = send.send(Event::Status(snapshot));
-                                    },
+                                    &observe,
                                 );
                             }
                             Program::open_for(&bundle, console)
@@ -144,9 +168,7 @@ impl Job {
                         &folder,
                         &cancellation,
                         &log,
-                        &|snapshot| {
-                            let _ = send.send(Event::Status(snapshot));
-                        },
+                        &observe,
                     )
                 })();
                 let mut file = &record;
@@ -1405,6 +1427,8 @@ mod tests {
             ("hostshape.par", "hostshape", "H1"),
             ("13C-direct.par", "s2pul", "C13"),
             ("13C-cw.par", "s2pul", "C13"),
+            ("13C-programmed.par", "s2pul", "C13"),
+            ("hostshape-decoupled.par", "hostshape", "C13"),
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
