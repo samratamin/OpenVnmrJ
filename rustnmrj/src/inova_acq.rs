@@ -55,11 +55,7 @@ pub(crate) enum Source {
         globals: PathBuf,
         edits: BTreeMap<String, f64>,
     },
-    MrExperiment {
-        procpar: PathBuf,
-        reference: PathBuf,
-        edits: BTreeMap<String, f64>,
-    },
+    MrExperiment(crate::ddr::MrExperiment),
     Bundle(PathBuf),
 }
 
@@ -123,18 +119,18 @@ impl Job {
                             ));
                             Program::from_experiment(&procpar, &runtime, &globals, edits)
                         }
-                        Source::MrExperiment {
-                            procpar,
-                            reference,
-                            edits,
-                        } => {
-                            log(format!("Rust 400-MR PSG compiling {}", procpar.display()));
-                            log(format!("400-MR s2pul calibration {}", reference.display()));
+                        Source::MrExperiment(experiment) => {
+                            log(format!(
+                                "Rust 400-MR PSG compiling {}",
+                                experiment.procpar.display()
+                            ));
+                            log(format!(
+                                "400-MR s2pul calibration {}",
+                                experiment.reference.display()
+                            ));
                             return crate::ddr::run_mr_experiment(
                                 address,
-                                &procpar,
-                                &reference,
-                                &edits,
+                                &experiment,
                                 &folder,
                                 &cancellation,
                                 &log,

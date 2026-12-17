@@ -2,6 +2,11 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
+use super::{
+    MINIMUM_DELAY,
+    waveform::{TRIGGER_DELAY, TRIGGER_RECOVERY, TRIGGER_SETUP},
+};
+
 const MAX_SOURCE: u64 = 64 * 1024;
 
 pub(super) struct Program(Vec<Statement>);
@@ -449,7 +454,7 @@ pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
                 before,
                 after,
                 ..
-            } if width >= super::MINIMUM_DELAY => {
+            } if width >= MINIMUM_DELAY => {
                 intervals.extend([(before, false), (width, true), (after, false)]);
             }
             Event::Pulse { .. } => {}
@@ -490,20 +495,38 @@ pub(super) fn decoupler_timing(events: &[Event<'_>]) -> Result<(f64, f64)> {
         .iter()
         .position(|event| matches!(event, Event::Status { acquire: true }))
         .context("Custom INOVA acquisition decoupling requires status(C)")?;
-    let time = |events: &[Event<'_>]| {
+    let delay = |seconds: f64| {
+        if seconds >= MINIMUM_DELAY {
+            seconds
+        } else {
+            0.0
+        }
+    };
+    let time = |events: &[Event<'_>], decoupler_on| {
         events
             .iter()
-            .map(|event| match event {
-                Event::Status { .. } => 0.0,
-                Event::Delay(seconds) => *seconds,
+            .map(|event| match *event {
+                Event::Delay(seconds) => delay(seconds),
                 Event::Pulse {
                     width,
                     before,
                     after,
+                    shape,
                     ..
-                } => width + before + after,
+                } if width >= MINIMUM_DELAY => {
+                    let setup = if shape.is_some() && decoupler_on {
+                        TRIGGER_SETUP + TRIGGER_DELAY + TRIGGER_RECOVERY
+                    } else {
+                        0.0
+                    };
+                    width + delay(before) + delay(after) + setup
+                }
+                _ => 0.0,
             })
             .sum::<f64>()
     };
-    Ok((time(&events[..status]), time(&events[status + 1..])))
+    Ok((
+        time(&events[..status], false),
+        time(&events[status + 1..], true),
+    ))
 }

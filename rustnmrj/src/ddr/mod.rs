@@ -1,7 +1,8 @@
 // Native workstation endpoint for the DDR firmware family, including 400-MR.
 mod acquisition;
 pub(crate) use acquisition::{
-    inspect as inspect_bundle, inspect_mr_experiment, run as acquire, run_mr_experiment,
+    MrExperiment, inspect as inspect_bundle, inspect_mr_experiment, run as acquire,
+    run_mr_experiment,
 };
 mod wire;
 pub(crate) use wire::ConsoleStatus;

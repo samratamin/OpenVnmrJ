@@ -6,6 +6,9 @@ const MAX_FILE: u64 = 1024 * 1024;
 const RF_BOARD: u16 = 0x0c10;
 const LAST_PATTERN_WORD: u16 = 0xfff0;
 const FILE_END: u32 = 0xa5b6c7d8;
+pub(super) const TRIGGER_SETUP: f64 = 0.75e-6;
+pub(super) const TRIGGER_DELAY: f64 = 0.45e-6;
+pub(super) const TRIGGER_RECOVERY: f64 = 0.5e-6;
 
 pub(super) struct Waveforms<'a> {
     runtime: &'a Path,

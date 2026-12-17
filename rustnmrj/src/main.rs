@@ -611,11 +611,11 @@ impl App {
                         !self.profile.mr_s2pul_reference.as_os_str().is_empty(),
                         "Set the 400-MR s2pul calibration directory in Instrument Configuration before go"
                     );
-                    native_acquisition::Source::MrExperiment {
+                    native_acquisition::Source::MrExperiment(ddr::MrExperiment {
                         procpar,
                         reference: self.profile.mr_s2pul_reference.clone(),
                         edits,
-                    }
+                    })
                 } else {
                     edits.extend(
                         self.hardware_lock_calibration

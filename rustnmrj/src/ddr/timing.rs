@@ -397,8 +397,11 @@ impl Record {
             "Unaligned 400-MR controller words"
         );
         let mut words: Vec<u32> = payload
-            .chunks_exact(4)
-            .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_be_bytes)
             .collect();
         edit(&mut words)?;
         self.bytes.truncate(COMBO_BYTES);

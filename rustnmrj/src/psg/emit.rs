@@ -7,7 +7,7 @@ use super::{
 };
 use super::{
     custom,
-    waveform::{DECOUPLER_BOARD, Waveforms},
+    waveform::{DECOUPLER_BOARD, TRIGGER_DELAY, TRIGGER_RECOVERY, TRIGGER_SETUP, Waveforms},
 };
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
@@ -787,18 +787,18 @@ impl Assembler {
         // INOVA genshaped_pulse: start the waveform generator, blank the
         // receiver, and trigger the programmed instruction block via HSL.
         self.emit(APBCOUT, &[32, 1, 0x0c14, address]);
-        self.delay(0.75e-6);
+        self.delay(TRIGGER_SETUP);
         self.emit(SETPHASE90_R, &[1, 0, 3, phase]);
         self.emit(MASKHSL, &[16, 0]);
         self.emit(MASKHSL, &[0, self.receiver_gate()]);
         self.delay(before);
         self.emit(MASKHSL, &[0, 4]);
-        self.delay(0.45e-6);
+        self.delay(TRIGGER_DELAY);
         self.delay(width);
         self.emit(UNMASKHSL, &[0, 4]);
         self.delay(after);
         self.emit(UNMASKHSL, &[0, self.receiver_gate()]);
-        self.delay(0.5e-6);
+        self.delay(TRIGGER_RECOVERY);
     }
 
     fn acquire(&mut self, points: u32, dwell: f64) {

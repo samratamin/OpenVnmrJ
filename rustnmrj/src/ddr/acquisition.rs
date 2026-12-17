@@ -17,7 +17,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -606,15 +606,17 @@ pub(crate) fn run(
 
 pub(crate) fn run_mr_experiment(
     interface: Ipv4Addr,
-    procpar: &Path,
-    reference: &Path,
-    edits: &BTreeMap<String, f64>,
+    experiment: &MrExperiment,
     folder: &Path,
     cancel: &AtomicBool,
     log: &impl Fn(String),
     observe: &impl Fn(Snapshot),
 ) -> Result<Outcome> {
-    let program = Program::from_mr_experiment(procpar, reference, edits)?;
+    let program = Program::from_mr_experiment(
+        &experiment.procpar,
+        &experiment.reference,
+        &experiment.edits,
+    )?;
     log(format!("Compiled 400-MR s2pul\n{}", describe(&program)));
     Acquisition {
         program: &program,
@@ -624,6 +626,12 @@ pub(crate) fn run_mr_experiment(
         observe,
     }
     .run(participant(0, interface)?, ConsoleFamily::Mr)
+}
+
+pub(crate) struct MrExperiment {
+    pub procpar: PathBuf,
+    pub reference: PathBuf,
+    pub edits: BTreeMap<String, f64>,
 }
 
 impl Acquisition<'_> {
@@ -1369,7 +1377,7 @@ mod tests {
                 let job = Job::start(
                     Ipv4Addr::LOCALHOST,
                     family,
-                    Source::MrExperiment {
+                    Source::MrExperiment(MrExperiment {
                         procpar: fixtures.join("400mr-s2pul.par/procpar"),
                         reference: fixtures.join("400mr-s2pul.par"),
                         edits: BTreeMap::from([
@@ -1381,7 +1389,7 @@ mod tests {
                             ("rof1".into(), 8.0),
                             ("rof2".into(), 12.0),
                         ]),
-                    },
+                    }),
                     destination.path().into(),
                 );
                 loop {
