@@ -381,13 +381,24 @@ impl App {
                     ui.colored_label(color, status)
                         .on_hover_text(&self.report.details);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        for (short, description) in [
-                            ("Temp", "Variable temperature"),
-                            ("Spin", "Sample spinning"),
-                            ("Lock", "Field-frequency lock"),
+                        let status = self.recent_hardware();
+                        for (short, reading) in [
+                            (
+                                "Temp",
+                                status.map(|value| {
+                                    crate::inova::control::Snapshot::temp_label(value.temp)
+                                }),
+                            ),
+                            ("Spin", status.map(|value| format!("{} Hz", value.spin_hz))),
+                            ("Lock", status.map(|value| value.lock_state().into())),
                         ] {
-                            ui.label(RichText::new(format!("{short}  —")).color(MUTED))
-                                .on_hover_text(format!("{description} telemetry unavailable"));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{short}  {}",
+                                    reading.as_deref().unwrap_or("—")
+                                ))
+                                .color(MUTED),
+                            );
                             ui.separator();
                         }
                     });

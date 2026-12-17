@@ -5,3 +5,11 @@ The `run.Code`, `run.RTpars`, and `run.Tables` files came from the OpenVnmrJ C P
 Each variant starts with the base configuration. The Rust test lists the parameter changes for the variant and compares the console payloads byte for byte. The C `.Code` format includes a host-side record header and padding outside the firmware payload. `.Tables` starts with a host-side offset table. Tests compare the decoded payloads.
 
 `d2-array.par` and `d2-array` compare the first and second code sets of a saved two-element delay array, including the original per-FID initialization and experiment-completion signal.
+
+
+`COSY.par` starts from the same calibrated INOVA parameters and runs the stock
+`COSY.c` absolute-value pulse sequence at three indirect increments. In the
+test-only C build, optional Chempack helpers for purge, saturation, steady
+state and CPMG were replaced by abort stubs. Those branches were disabled in
+the saved parameters. The reference compares all three A-code blocks,
+including the odd-increment phase change, and both firmware data tables.

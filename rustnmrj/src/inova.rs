@@ -1,3 +1,6 @@
+#[path = "inova_control.rs"]
+pub(crate) mod control;
+
 #[path = "inova_acq.rs"]
 pub(crate) mod acquisition;
 

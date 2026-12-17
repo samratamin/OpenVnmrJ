@@ -1,7 +1,9 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, check_probe_power};
+use super::{
+    CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, check_probe_power,
+};
 use anyhow::{Result, ensure};
 
 const ACODE_BUFFER: u16 = 21839;
@@ -31,6 +33,8 @@ const INIT_STM: u16 = 90;
 const INIT_FIFO: u16 = 91;
 const INIT_ADC: u16 = 92;
 const INTERP_REV_CHK: u16 = 93;
+const APTABLE: u16 = 114;
+const APTASSIGN: u16 = 115;
 const RTOP: u16 = 200;
 const RT2OP: u16 = 201;
 const RT3OP: u16 = 202;
@@ -75,20 +79,33 @@ enum Label {
 }
 
 impl PsgParameters {
-    pub(super) fn compile(&self, delays: &[(f64, f64)]) -> Result<CompiledPulse> {
+    pub(super) fn compile(
+        &self,
+        sequence: Sequence,
+        delays: &[(f64, f64)],
+    ) -> Result<CompiledPulse> {
         let mut acodes = Vec::new();
         let mut total_bytes = 0;
         for (index, &(d1, d2)) in delays.iter().enumerate() {
+            let (first_width, second_width, gap, phase_increment) = match sequence {
+                Sequence::S2pul => (self.p1, self.pw, self.rof2 + d2 + self.rof1, None),
+                Sequence::Cosy { sw1, multiplier } => (
+                    self.pw,
+                    self.pw * multiplier,
+                    2.0 * self.rof1 + d2,
+                    Some((2 * ((d2 * sw1 + 0.5) as u32 % 2)) as u16),
+                ),
+            };
             check_probe_power(
                 (self.observe_power >> 9) - 16,
-                self.p1,
-                self.pw,
-                self.rof2 + d2 + self.rof1,
+                first_width,
+                second_width,
+                gap,
             )?;
             let first = index == 0;
             let last = index + 1 == delays.len();
             let mut code = Assembler::new();
-            self.initialize_scan_variables(&mut code, index as u32);
+            self.initialize_scan_variables(&mut code, index as u32, phase_increment);
             if first {
                 self.emit_board_setup(&mut code);
             }
@@ -97,12 +114,17 @@ impl PsgParameters {
                 self.emit_noise_scan(&mut code);
             }
             self.emit_scan_start(&mut code);
-            self.emit_pulse_sequence(&mut code, d1, d2, last);
+            code.mark(Label::PulseSequence);
+            match sequence {
+                Sequence::S2pul => self.emit_s2pul(&mut code, d1, d2),
+                Sequence::Cosy { .. } => self.emit_cosy(&mut code, d1, d2, second_width),
+            }
+            self.emit_acquire(&mut code, last);
             let acode = code.finish()?;
             total_bytes += acode.len();
             ensure!(
                 total_bytes <= 64 * 1024 * 1024,
-                "s2pul array exceeds the INOVA program size limit"
+                "Pulse sequence exceeds the INOVA program size limit"
             );
             acodes.push(acode);
         }
@@ -374,8 +396,7 @@ impl PsgParameters {
         code.jump(JUMP, &[], Label::PulseSequence);
     }
 
-    fn emit_pulse_sequence(&self, code: &mut Assembler, d1: f64, d2: f64, last: bool) {
-        code.mark(Label::PulseSequence);
+    fn emit_s2pul(&self, code: &mut Assembler, d1: f64, d2: f64) {
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
         code.delay(d1);
@@ -386,6 +407,52 @@ impl PsgParameters {
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
         code.hard_pulse(self.pw, 6, self.rof1, self.rof2);
+    }
+
+    fn emit_cosy(&self, code: &mut Assembler, d1: f64, d2: f64, mixing_pulse: f64) {
+        // The VNMR COSY phase cycle uses the current transient index, and
+        // v10 adds 180 degrees to the first pulse and receiver on odd t1 steps.
+        const OPH: u16 = 6;
+        const V1: u16 = 22;
+        const V2: u16 = 23;
+        const V4: u16 = 25;
+        const V10: u16 = 31;
+        const V17: u16 = 69;
+        const V18: u16 = 70;
+        const V19: u16 = 71;
+        code.emit(RT2OP, &[20, 2, V17]);
+        for register in [V18, V19, V4] {
+            code.emit(RT2OP, &[20, 18, register]);
+        }
+        for (destination, phases) in [
+            (V1, [0, 0, 1, 1, 2, 2, 3, 3]),
+            (V2, [0, 1, 3, 0, 2, 3, 1, 2]),
+            (OPH, [0, 2, 1, 3, 2, 0, 3, 1]),
+        ] {
+            let address = code.words.len() as u16 + 2;
+            let mut table = vec![8, 0, 1, 0];
+            table.extend(phases);
+            code.emit(APTABLE, &table);
+            code.emit(APTASSIGN, &[address, V17, destination]);
+        }
+        for (register, addend) in [(OPH, V18), (OPH, V19), (V1, V10), (V4, V10), (OPH, V10)] {
+            code.emit(RT3OP, &[30, register, addend, register]);
+        }
+
+        code.emit(UNMASKHSL, &[0, 2]);
+        code.emit(UNMASKHSL, &[0, 64]);
+        code.delay(50e-6);
+        code.delay(d1);
+        code.emit(UNMASKHSL, &[0, 2]);
+        code.emit(UNMASKHSL, &[0, 64]);
+        code.hard_pulse(self.pw, V1, self.rof1, self.rof1);
+        code.delay(d2);
+        code.hard_pulse(mixing_pulse, V2, self.rof1, self.rof2);
+        code.emit(UNMASKHSL, &[0, 2]);
+        code.emit(UNMASKHSL, &[0, 64]);
+    }
+
+    fn emit_acquire(&self, code: &mut Assembler, last: bool) {
         code.emit(UNMASKHSL, &[0, 1]);
         code.emit(UNMASKHSL, &[16, 0]);
         code.emit(SETPHASE90_R, &[1, 0, 3, 18]);
@@ -507,7 +574,12 @@ impl Assembler {
 }
 
 impl PsgParameters {
-    fn initialize_scan_variables(&self, code: &mut Assembler, element: u32) {
+    fn initialize_scan_variables(
+        &self,
+        code: &mut Assembler,
+        element: u32,
+        phase_increment: Option<u16>,
+    ) {
         let steady_counter = if self.steady_scans == 0 {
             0
         } else {
@@ -534,6 +606,9 @@ impl PsgParameters {
         registers.push((8, 0));
         if element == 0 {
             registers.push((5, 0x0010_0000));
+        }
+        if let Some(phase) = phase_increment {
+            registers.push((31, u32::from(phase)));
         }
         let operands: Vec<_> = registers
             .iter()

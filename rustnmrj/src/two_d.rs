@@ -26,6 +26,7 @@ pub(crate) struct Spectrum {
     // F2-major. The two complex values are the real and imaginary F1 channels.
     points: Vec<[Complex32; 2]>,
     phase: [Vec<Complex32>; 2],
+    magnitude: bool,
 }
 
 pub(crate) struct FrequencyAxis {
@@ -55,7 +56,10 @@ impl FrequencyAxis {
             .filter(|value| *value > 1.0)
             // An explicit indirect reference is required unless it shares the observe frequency.
             .or_else(|| {
-                if indirect && params.text("refsource1") == Some("sfrq") {
+                if indirect
+                    && (params.text("refsource1") == Some("sfrq")
+                        || matches!(params.text("seqfil"), Some("COSY" | "cosy")))
+                {
                     params.number("sfrq")
                 } else {
                     params.number(frequency)
@@ -99,19 +103,21 @@ pub(crate) fn transform(
         integer(params, "ni2").unwrap_or(1) <= 1,
         "3D processing is pending"
     );
+    let phase = params.values("phase");
+    let array = params.text("array").unwrap_or_default().trim();
+    let paired = array == "phase" && phase.is_some_and(|values| values == ["1", "2"]);
+    let magnitude = matches!(params.text("seqfil"), Some("COSY" | "cosy"))
+        && array.is_empty()
+        && phase.is_none_or(|values| values == ["1"]);
     ensure!(
-        params
-            .text("array")
-            .is_some_and(|array| array.trim() == "phase")
-            && params
-                .values("phase")
-                .is_some_and(|phase| phase == ["1", "2"]),
-        "This 2D implementation requires phase=1,2 acquired as paired quadrature traces"
+        paired || magnitude,
+        "2D processing requires paired quadrature traces or absolute-value COSY"
     );
+    let phases = if paired { 2 } else { 1 };
     ensure!(
         dataset.header.traces_per_block == 1
-            && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(2),
-        "Expected two complete phase traces for every t1 increment"
+            && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(phases),
+        "Expected {phases} complete trace(s) for every t1 increment"
     );
     ensure!(
         params.text("proc").is_none_or(|mode| mode == "ft"),
@@ -155,7 +161,18 @@ pub(crate) fn transform(
         },
     )?;
     let weight1 = weights(params, "1", f1_extent, f1.sweep, options.weighted, 0.5)?;
-    let (coefficients, positive) = coefficients(params, options)?;
+    let (coefficients, positive) = if paired {
+        coefficients(params, options)?
+    } else {
+        ensure!(
+            options.coefficients.is_none(),
+            "Absolute-value COSY has one trace per increment"
+        );
+        (
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            options.positive.unwrap_or(false),
+        )
+    };
 
     let mut fft = FftPlanner::new();
     let fft2 = fft.plan_fft_forward(n2);
@@ -163,8 +180,8 @@ pub(crate) fn transform(
     let mut scratch2 = vec![Complex32::default(); fft2.get_inplace_scratch_len()];
     let mut rows = vec![[Complex32::default(); 2]; increments * n2];
     for (t1, row) in rows.chunks_exact_mut(n2).enumerate() {
-        for phase in 0..2 {
-            let mut trace = dataset.trace((t1 * 2 + phase) as u64)?;
+        for phase in 0..phases {
+            let mut trace = dataset.trace((t1 * phases + phase) as u64)?;
             ensure!(
                 trace.points.len() == acquired_f2,
                 "Inconsistent F2 trace length"
@@ -193,8 +210,12 @@ pub(crate) fn transform(
     for x in 0..n2 {
         for (t1, row) in rows.chunks_exact(n2).enumerate() {
             let [a, b] = row[x];
-            real[t1] = Complex32::new(a.re, b.re);
-            imag[t1] = Complex32::new(a.im, b.im);
+            if paired {
+                real[t1] = Complex32::new(a.re, b.re);
+                imag[t1] = Complex32::new(a.im, b.im);
+            } else {
+                real[t1] = a;
+            }
         }
         real[increments..].fill(Complex32::default());
         imag[increments..].fill(Complex32::default());
@@ -202,9 +223,11 @@ pub(crate) fn transform(
             prediction
                 .extend(&mut real)
                 .with_context(|| format!("F1 prediction at F2 point {x}, real channel"))?;
-            prediction
-                .extend(&mut imag)
-                .with_context(|| format!("F1 prediction at F2 point {x}, imaginary channel"))?;
+            if paired {
+                prediction
+                    .extend(&mut imag)
+                    .with_context(|| format!("F1 prediction at F2 point {x}, imaginary channel"))?;
+            }
         }
         for (t1, &weight) in weight1.iter().enumerate() {
             real[t1] *= weight;
@@ -215,12 +238,18 @@ pub(crate) fn transform(
             }
         }
         fft1.process_with_scratch(&mut real, &mut scratch1);
-        fft1.process_with_scratch(&mut imag, &mut scratch1);
+        if paired {
+            fft1.process_with_scratch(&mut imag, &mut scratch1);
+        }
         for y in (n1 / 2..n1).chain(0..n1 / 2) {
-            points.push([
-                Complex32::new(real[y].re, imag[y].re),
-                Complex32::new(real[y].im, imag[y].im),
-            ]);
+            if paired {
+                points.push([
+                    Complex32::new(real[y].re, imag[y].re),
+                    Complex32::new(real[y].im, imag[y].im),
+                ]);
+            } else {
+                points.push([real[y], Complex32::default()]);
+            }
         }
     }
     ensure!(
@@ -231,6 +260,7 @@ pub(crate) fn transform(
         f2,
         f1,
         points,
+        magnitude,
         phase: [
             phase_correction(params, "rp", "lp", n2),
             phase_correction(params, "rp1", "lp1", n1),
@@ -312,13 +342,12 @@ pub(crate) fn weights(
     };
     let mut weights = vec![1.0; points];
     if weighted {
-        if active("sb").is_some()
-            || active("sa").is_some()
+        if active("sa").is_some()
             || params
                 .text(&format!("wtfile{suffix}"))
                 .is_some_and(|file| !matches!(file, "" | "noCtScaling"))
         {
-            bail!("Sine-bell, sampling-window, and external weight files are pending");
+            bail!("Sampling-window and external weight files are pending");
         }
         let lb =
             active("lb").unwrap_or_default().clamp(-1.0e6, 1.0e6) / (VNMR_WEIGHT_FACTOR * sweep);
@@ -333,11 +362,33 @@ pub(crate) fn weights(
             (sweep * shift).clamp(0.0, (points - 1) as f64).trunc()
         });
         let additive = active("awc").unwrap_or_default();
+        let sine = active("sb").map(|sb| {
+            let duration = sb.abs().clamp(1.0 / sweep, 1000.0);
+            let step = std::f64::consts::FRAC_PI_2 / (sweep * duration);
+            let shift = -std::f64::consts::FRAC_PI_2
+                * active("sbs").unwrap_or_default().clamp(-1000.0, 1000.0)
+                / duration;
+            let shift = if (0.0..std::f64::consts::PI).contains(&shift) {
+                shift
+            } else {
+                0.0
+            };
+            (step, shift, sb < 0.0)
+        });
         for (i, weight) in weights.iter_mut().enumerate() {
             let i = i as f64;
             let gaussian =
                 gaussian.map_or(1.0, |gf| (-((i - center) / (sweep * gf)).powi(2)).exp());
-            *weight = (((-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
+            let sine = sine.map_or(1.0, |(step, shift, square)| {
+                let angle = i * step + shift;
+                if (0.0..std::f64::consts::PI).contains(&angle) {
+                    angle.sin().powi(if square { 2 } else { 1 })
+                } else {
+                    0.0
+                }
+            });
+            *weight =
+                ((sine * (-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
         }
         let maximum = weights.iter().copied().fold(0.0_f32, f32::max);
         if maximum > 0.0 {
@@ -364,6 +415,9 @@ fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize)
 impl Spectrum {
     pub fn absorbed(&self, x: usize, y: usize) -> f32 {
         let [even, odd] = self.points[x * self.f1.count + y];
+        if self.magnitude {
+            return even.norm();
+        }
         let f2 = self.phase[0][x];
         let f1 = self.phase[1][y];
         (Complex32::new((even * f2).re, (odd * f2).re) * f1).re

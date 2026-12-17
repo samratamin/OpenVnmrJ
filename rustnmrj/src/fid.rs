@@ -49,6 +49,7 @@ pub struct Parameters {
     values: BTreeMap<String, Vec<String>>,
     active: BTreeSet<String>,
     strings: BTreeSet<String>,
+    limits: BTreeMap<String, (f64, f64, bool)>,
 }
 
 fn i32_at(bytes: &[u8], offset: usize) -> i32 {
@@ -227,7 +228,9 @@ impl Parameters {
         let mut values_by_name = BTreeMap::new();
         let mut active = BTreeSet::new();
         let mut strings = BTreeSet::new();
+        let mut limits = BTreeMap::new();
         while let Some(name) = tokens.next()? {
+            let (mut min, mut max, mut indexed) = (None, None, false);
             for index in 0..10 {
                 let value = tokens
                     .next()?
@@ -235,9 +238,18 @@ impl Parameters {
                 if index == 1 && value == "2" {
                     strings.insert(name.clone());
                 }
+                match index {
+                    2 => max = value.parse::<f64>().ok(),
+                    3 => min = value.parse::<f64>().ok(),
+                    7 => indexed = value.parse::<u32>().is_ok_and(|bits| bits & 8192 != 0),
+                    _ => {}
+                }
                 if index == 8 && value == "1" {
                     active.insert(name.clone());
                 }
+            }
+            if let Some((min, max)) = min.zip(max) {
+                limits.insert(name.clone(), (min, max, indexed));
             }
             let count = tokens.count(&name)?;
             let mut values = Vec::new();
@@ -258,7 +270,24 @@ impl Parameters {
             values: values_by_name,
             active,
             strings,
+            limits,
         })
+    }
+
+    pub(crate) fn bounds(&self, name: &str, system: &Self) -> Option<(f64, f64)> {
+        let &(min, max, indexed) = self.limits.get(name)?;
+        let resolve = |key, index: f64| -> Option<f64> {
+            if index < 1.0 || index.fract() != 0.0 {
+                return None;
+            }
+            system.values(key)?.get(index as usize - 1)?.parse().ok()
+        };
+        let (min, max) = if indexed {
+            (resolve("parmin", min)?, resolve("parmax", max)?)
+        } else {
+            (min, max)
+        };
+        (min.is_finite() && max.is_finite() && min <= max).then_some((min, max))
     }
 
     pub fn values(&self, key: &str) -> Option<&[String]> {

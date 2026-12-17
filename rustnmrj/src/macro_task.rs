@@ -16,7 +16,7 @@ enum Request {
     Call(String, Vec<Value>, usize),
 }
 
-type Reply = Sender<Result<Option<Vec<Value>>>>;
+pub(crate) type Reply = Sender<Result<Option<Vec<Value>>>>;
 
 enum Event {
     Request(Request, Reply),
@@ -109,6 +109,24 @@ impl App {
                     Request::Assign(name, index, value) => self
                         .assign_parameter(&name, index, value)
                         .map(|_| Some(Vec::new())),
+                    Request::Call(name, args, wanted)
+                        if matches!(name.as_str(), "readhw" | "sethw" | "eject" | "insert") =>
+                    {
+                        let script = Some((reply.clone(), wanted, name == "sethw"));
+                        match crate::inova::control::Request::parse(&name, &args, wanted)
+                            .and_then(|request| self.start_hardware(request, script))
+                        {
+                            Ok(()) => {
+                                self.macro_task = Some(task);
+                                return;
+                            }
+                            Err(error) if name == "sethw" && wanted == 1 => {
+                                self.data_error(format!("{error:#}"));
+                                Ok(Some(vec![Value::Real(0.0)]))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Request::Call(name, args, wanted) => self.invoke(&name, &args, wanted),
                 };
                 if self.processing()

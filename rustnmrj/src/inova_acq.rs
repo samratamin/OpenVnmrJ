@@ -197,6 +197,10 @@ impl Program {
         }
         let parameters = apply_numeric_overrides(parameters, &edits)?;
         let params = Parameters::load_bytes(&parameters)?;
+        let mut dimensions = BTreeMap::new();
+        crate::psg::update_sized_parameters(&params, &mut dimensions)?;
+        let parameters = apply_numeric_overrides(parameters, &dimensions)?;
+        let params = Parameters::load_bytes(&parameters)?;
         let layout = upload::Layout::from_parameters(&params)?;
         let pulse = crate::psg::compile(&params, runtime, globals)?;
         Ok(Self {
@@ -1148,11 +1152,53 @@ mod tests {
         let source = root.join("s2pul.par/procpar");
         let program =
             Program::from_experiment(&source, &root, &root.join("global"), changes).unwrap();
-        let fixture = fs::read(root.join("timings/run.Code")).unwrap();
-        let length = word(&fixture, 0, Endian::Little).unwrap() as usize;
-        let expected = fixture[8..8 + length].to_vec();
-        let table = fs::read(root.join("base/run.Tables")).unwrap();
-        let variables = fs::read(root.join("timings/run.RTpars")).unwrap();
+        let golden = tempfile::tempdir().unwrap();
+        fs::write(golden.path().join("procpar"), &program.procpar).unwrap();
+        for asset in ["run.Code", "run.RTpars"] {
+            fs::copy(root.join("timings").join(asset), golden.path().join(asset)).unwrap();
+        }
+        fs::copy(
+            root.join("base/run.Tables"),
+            golden.path().join("run.Tables"),
+        )
+        .unwrap();
+        let expected = Program::open(golden.path()).unwrap();
+        let (_destination, dataset) = acquire_reference(program, expected);
+        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+        assert_eq!(dataset.params.number("d1"), Some(1.25));
+        assert_eq!(dataset.params.number("pw"), Some(11.11));
+        assert_eq!(Parameters::open(&source).unwrap().number("d1"), Some(0.5));
+    }
+
+    #[test]
+    fn saved_cosy_compiles_acquires_and_processes_without_a_bundle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let fixture = root.join("COSY.par");
+        let program = Program::from_experiment(
+            &fixture.join("procpar"),
+            &root,
+            &root.join("global"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let expected = Program::open(&fixture).unwrap();
+        let (_destination, dataset) = acquire_reference(program, expected);
+        assert_eq!(dataset.header.trace_count(), 3);
+        assert_eq!(dataset.params.number("ni"), Some(3.0));
+        for index in 0..3 {
+            assert_eq!(
+                dataset.trace(index).unwrap().points[0].re,
+                42.0 + index as f32
+            );
+        }
+        let spectrum =
+            crate::two_d::transform(&dataset, &dataset.params, &crate::two_d::Options::default())
+                .unwrap();
+        assert!(spectrum.f1.count >= 3);
+        assert!(spectrum.f2.count >= 64);
+    }
+
+    fn acquire_reference(program: Program, expected: Program) -> (tempfile::TempDir, Dataset) {
         let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = broker.local_addr().unwrap();
         let simulator = thread::spawn(move || {
@@ -1172,46 +1218,66 @@ mod tests {
             let command = fixed::<200>(&mut downlink);
             let fields: Vec<_> = text(&command).split_whitespace().collect();
             let label = fields[2].strip_suffix("rtv").unwrap();
+            let variables = expected.rtpars;
             assert_eq!(
                 text(&command),
-                format!("downLoad Dynamic {label}rtv 372 1 0")
+                format!("downLoad Dynamic {label}rtv {} 1 0", variables.len())
             );
             reply(&mut replies, "OK 64");
-            assert_eq!(fixed::<372>(&mut downlink), variables.as_slice());
+            let mut received = vec![0; variables.len()];
+            downlink.read_exact(&mut received).unwrap();
+            assert_eq!(received, variables);
+            let tables = expected.tables;
+            let max_table = tables.iter().map(Vec::len).max().unwrap();
             assert_eq!(
                 text(&fixed::<200>(&mut downlink)),
-                format!("downLoad Tables {label} 52 2 0")
+                format!("downLoad Tables {label} {max_table} {} 0", tables.len())
             );
             reply(&mut replies, "OK 64");
-            for expected_table in table[12..].as_chunks::<52>().0 {
-                assert_eq!(fixed::<4>(&mut downlink), 52_u32.to_be_bytes());
-                assert_eq!(&fixed::<52>(&mut downlink), expected_table);
+            for table in tables {
+                assert_eq!(
+                    fixed::<4>(&mut downlink),
+                    (table.len() as u32).to_be_bytes()
+                );
+                let mut received = vec![0; table.len()];
+                downlink.read_exact(&mut received).unwrap();
+                assert_eq!(received, table);
             }
             reply(&mut replies, "OK");
+
+            let length = expected.buffer_size;
+            let count = expected.acodes.len();
             assert_eq!(
                 text(&fixed::<200>(&mut downlink)),
-                format!("downLoad Fixed {label} {length} 2 0")
+                format!("downLoad Fixed {label} {length} {} 0", count + 1)
             );
             reply(&mut replies, "OK 64");
             assert_eq!(
                 text(&fixed::<512>(&mut control)),
-                format!("3\nPARSE_ACODE {label}, 1, 2, 0;")
+                format!("3\nPARSE_ACODE {label}, {count}, 2, 0;")
             );
             let mut acode = vec![0; length];
-            downlink.read_exact(&mut acode).unwrap();
-            assert_eq!(acode, expected);
+            for original in expected.acodes {
+                downlink.read_exact(&mut acode).unwrap();
+                assert_eq!(&acode[..original.len()], original);
+                assert!(acode[original.len()..].iter().all(|&byte| byte == 0));
+            }
             downlink.read_exact(&mut acode).unwrap();
             assert_eq!(
                 &acode[..8],
                 &[ACODE_STATUS.to_be_bytes(), DOWNLOAD_COMPLETE.to_be_bytes()].concat()
             );
-            uplink.write_all(b"UPLINK").unwrap();
-            for value in [1, 0, 8, 8, 1024, 4096, 0, 0, 0, 11, 0, 0_u32] {
-                uplink.write_all(&value.to_be_bytes()).unwrap();
+            let samples = expected.layout.samples();
+            let bytes = samples * 4;
+            let mut data = vec![0; bytes as usize];
+            for index in 0..count as u32 {
+                uplink.write_all(b"UPLINK").unwrap();
+                for value in [index + 1, 0, 8, 8, samples, bytes, 0, 0, 0, 11, 0, 0] {
+                    uplink.write_all(&value.to_be_bytes()).unwrap();
+                }
+                data[..4].copy_from_slice(&(42 + index).to_be_bytes());
+                uplink.write_all(&data).unwrap();
             }
-            let mut data = [0; 4096];
-            data[..4].copy_from_slice(&42_i32.to_be_bytes());
-            uplink.write_all(&data).unwrap();
         });
         let destination = tempfile::tempdir().unwrap();
         let outcome = program
@@ -1224,10 +1290,7 @@ mod tests {
             .unwrap();
         simulator.join().unwrap();
         let dataset = Dataset::open(&outcome.archive.unwrap()).unwrap();
-        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
-        assert_eq!(dataset.params.number("d1"), Some(1.25));
-        assert_eq!(dataset.params.number("pw"), Some(11.11));
-        assert_eq!(Parameters::open(&source).unwrap().number("d1"), Some(0.5));
+        (destination, dataset)
     }
 
     #[test]

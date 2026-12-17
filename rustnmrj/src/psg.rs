@@ -1,7 +1,7 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native PSG for unshaped, single-receiver s2pul on the INOVA AP-bus console.
+//! Native PSG for unshaped, single-receiver pulse sequences on INOVA.
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
 mod emit;
 
@@ -23,6 +23,9 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
             | "ss"
             | "d1"
             | "d2"
+            | "ni"
+            | "sw1"
+            | "cmult"
             | "p1"
             | "pw"
             | "rof1"
@@ -46,6 +49,42 @@ struct LockCalibration {
     gain: u16,
     z0: i16,
     frequency: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Sequence {
+    S2pul,
+    Cosy { sw1: f64, multiplier: f64 },
+}
+
+impl Sequence {
+    fn read(params: &Parameters) -> Result<Self> {
+        match params.text("seqfil") {
+            Some("s2pul") => Ok(Self::S2pul),
+            Some("COSY" | "cosy") => {
+                for flag in ["sspul", "satmode", "wet", "cpmgflg"] {
+                    ensure!(
+                        params
+                            .text(flag)
+                            .is_none_or(|value| value.starts_with(['n', 'N'])),
+                        "Native COSY requires {flag} to be off"
+                    );
+                }
+                ensure!(
+                    params.values("phase").is_none_or(|values| values == ["1"]),
+                    "Native COSY uses the original absolute-value acquisition mode with phase=1"
+                );
+                Ok(Self::Cosy {
+                    sw1: bounded(params, "sw1", 1.0, 5_000_000.0)?,
+                    multiplier: bounded(params, "cmult", 0.0, 2.0)?,
+                })
+            }
+            other => bail!(
+                "Native INOVA PSG has no port for {}",
+                other.unwrap_or("an unspecified sequence")
+            ),
+        }
+    }
 }
 
 struct PsgParameters {
@@ -82,27 +121,37 @@ pub(crate) fn compile(
     runtime: &Path,
     globals: &Path,
 ) -> Result<CompiledPulse> {
-    ensure!(
-        params.text("seqfil") == Some("s2pul"),
-        "Native INOVA PSG supports s2pul; this experiment uses {}",
-        params.text("seqfil").unwrap_or("an unspecified sequence")
-    );
+    let sequence = Sequence::read(params)?;
     let conpar = Parameters::open(&runtime.join("conpar"))
         .context("Read the console's INOVA system parameters")?;
     let globals = Parameters::open(globals).context("Read the INOVA lock and shim settings")?;
     let table = fs::read_to_string(runtime.join("nuctables/lockfreqtab"))
         .context("Read the INOVA lock-frequency table")?;
-    let delays = array_delays(params)?;
+    let delays = array_delays(params, sequence)?;
     let recipe = PsgParameters::read(params, &conpar, &globals, &table, delays.len() as u32)?;
-    recipe.compile(&delays)
+    recipe.compile(sequence, &delays)
 }
 
 // Unarrayed acquisition uses the first saved value. This path also
 // supports the VNMR form array='d1' or array='d2', in saved order.
-fn array_delays(params: &Parameters) -> Result<Vec<(f64, f64)>> {
+fn array_delays(params: &Parameters, sequence: Sequence) -> Result<Vec<(f64, f64)>> {
     let d1 = bounded(params, "d1", 0.0, 8190.0)?;
     let d2 = bounded(params, "d2", 0.0, 8190.0)?;
     let name = params.text("array").unwrap_or_default().trim();
+    if let Sequence::Cosy { sw1, .. } = sequence {
+        ensure!(
+            name.is_empty(),
+            "Native COSY supports the standard d2 increment without explicit parameter arrays"
+        );
+        let increments = indirect_points(params)?;
+        ensure!(
+            d2 + f64::from(increments - 1) / sw1 <= 8190.0,
+            "COSY indirect delay exceeds the INOVA timer range"
+        );
+        return Ok((0..increments)
+            .map(|i| (d1, d2 + f64::from(i) / sw1))
+            .collect());
+    }
     if name.is_empty() {
         ensure!(
             params.number("arraydim") == Some(1.0),
@@ -136,6 +185,24 @@ fn array_delays(params: &Parameters) -> Result<Vec<(f64, f64)>> {
             })
         })
         .collect()
+}
+
+fn indirect_points(params: &Parameters) -> Result<u32> {
+    integer(params, "ni", 2, u16::MAX.into())
+}
+
+pub(crate) fn update_sized_parameters(
+    params: &Parameters,
+    edits: &mut std::collections::BTreeMap<String, f64>,
+) -> Result<()> {
+    if matches!(params.text("seqfil"), Some("COSY" | "cosy")) {
+        let count = f64::from(indirect_points(params)?);
+        edits.insert("arraydim".into(), count);
+        if params.number("acqcycles").is_some() {
+            edits.insert("acqcycles".into(), count);
+        }
+    }
+    Ok(())
 }
 
 impl PsgParameters {
@@ -227,10 +294,12 @@ impl PsgParameters {
             "An explicit d0 is pending in native INOVA PSG"
         );
         ensure!(
-            ["ni", "ni2", "ni3", "nf", "oversamp"]
+            ["ni2", "ni3", "nf", "oversamp"]
                 .iter()
-                .all(|name| params.number(name).unwrap_or(1.0) <= 1.0),
-            "Native s2pul supports one-dimensional acquisitions with no DSP decimation"
+                .all(|name| params.number(name).unwrap_or(1.0) <= 1.0)
+                && (matches!(params.text("seqfil"), Some("COSY" | "cosy"))
+                    || params.number("ni").unwrap_or(1.0) <= 1.0),
+            "This INOVA sequence configuration uses unsupported indirect dimensions or DSP decimation"
         );
         ensure!(
             params.number("dmf") == Some(200.0),
@@ -569,6 +638,39 @@ mod tests {
             "d2 array",
             &std::fs::read(files.join("run.RTpars")).unwrap(),
             &result.rtpars,
+        );
+    }
+
+    #[test]
+    fn cosy_matches_the_reference_across_the_indirect_dimension() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let directory = root.join("COSY.par");
+        let parameters = Parameters::open(&directory.join("procpar")).unwrap();
+        let pulse = compile(&parameters, &root, &root.join("global")).unwrap();
+        let expected = fs::read(directory.join("run.Code")).unwrap();
+        let mut offset = 0;
+        assert_eq!(pulse.acodes.len(), 3);
+        for (increment, acode) in pulse.acodes.iter().enumerate() {
+            let length =
+                u32::from_le_bytes(expected[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 8;
+            assert_bytes(
+                &format!("COSY increment {}", increment + 1),
+                &expected[offset..offset + length],
+                acode,
+            );
+            offset += length;
+        }
+        assert_bytes(
+            "COSY RTpars",
+            &fs::read(directory.join("run.RTpars")).unwrap(),
+            &pulse.rtpars,
+        );
+        let expected = fs::read(directory.join("run.Tables")).unwrap();
+        assert_bytes(
+            "COSY firmware tables",
+            &expected[12..],
+            &pulse.tables.concat(),
         );
     }
 

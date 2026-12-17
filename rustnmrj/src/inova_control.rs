@@ -1,0 +1,779 @@
+// Wire values and masks from vwacq/hostAcqStructs.h, acqcmds.h and autoObj.c.
+use super::{BROKER_PORT, Channel, FRAME_SIZE, connect_channel, i16_at, i32_at};
+use crate::{fid::Parameters, magic::Value};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const IDLE: i16 = 10;
+const VT_OFF: i16 = 30_000;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Snapshot {
+    pub state: i16,
+    pub lock_level: i16,
+    pub spin_hz: i32,
+    pub spin_target: i32,
+    pub temp: i16,
+    pub temp_target: i16,
+    operations: u16,
+    flags: u16,
+    spin_limit: i32,
+    gain: i16,
+    lock_gain: i16,
+    lock_power: i16,
+    lock_phase: i16,
+    shim_set: i16,
+    shims: [i16; 48],
+}
+
+impl Snapshot {
+    fn decode(frame: &[u8; FRAME_SIZE]) -> Self {
+        Self {
+            state: i16_at(frame, 78),
+            lock_level: i16_at(frame, 84),
+            spin_hz: i32_at(frame, 36),
+            spin_target: i32_at(frame, 32),
+            temp: i16_at(frame, 100),
+            temp_target: i16_at(frame, 98),
+            operations: i16_at(frame, 80) as u16,
+            flags: i16_at(frame, 82) as u16,
+            spin_limit: i32_at(frame, 40),
+            gain: i16_at(frame, 86),
+            lock_gain: i16_at(frame, 108),
+            lock_power: i16_at(frame, 110),
+            lock_phase: i16_at(frame, 112),
+            shim_set: i16_at(frame, 210),
+            shims: std::array::from_fn(|index| i16_at(frame, 114 + index * 2)),
+        }
+    }
+
+    pub fn lock_state(self) -> &'static str {
+        match (self.flags >> 2) & 3 {
+            0 => "Off",
+            1 => "Locked",
+            2 => "Unlocked",
+            _ => "Unavailable",
+        }
+    }
+
+    pub fn sample_detected(self) -> bool {
+        self.flags & 0x4000 != 0
+    }
+
+    pub fn eject_air(self) -> bool {
+        self.flags & 0x40 == 0
+    }
+
+    pub fn temp_label(raw: i16) -> String {
+        match raw {
+            VT_OFF => "Off".into(),
+            _ => format!("{:.1} °C", f64::from(raw) / 10.0),
+        }
+    }
+
+    fn value(self, field: Field) -> f64 {
+        match field {
+            Field::Lock => f64::from(self.flags & 2 != 0),
+            Field::LockLevel => f64::from(self.lock_level),
+            Field::LockPower => f64::from(self.lock_power),
+            Field::LockGain => f64::from(self.lock_gain),
+            Field::LockPhase => f64::from(self.lock_phase),
+            Field::Spin => f64::from(self.spin_hz),
+            Field::SpinSet => f64::from(self.spin_target),
+            Field::Temperature => f64::from(self.temp) / 10.0,
+            Field::TemperatureSet => f64::from(self.temp_target) / 10.0,
+            Field::ReceiveGain => f64::from(self.gain),
+            Field::SampleDetected => f64::from(self.sample_detected()),
+            Field::Eject => f64::from(self.eject_air()),
+            Field::Shim(index) => f64::from(self.shims[index]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Lock,
+    LockLevel,
+    LockPower,
+    LockGain,
+    LockPhase,
+    Spin,
+    SpinSet,
+    Temperature,
+    TemperatureSet,
+    ReceiveGain,
+    SampleDetected,
+    Eject,
+    Shim(usize),
+}
+
+impl Field {
+    fn resolve(name: &str, shim_set: i16) -> Result<Self> {
+        Ok(match name {
+            "lock" => Self::Lock,
+            "locklevel" => Self::LockLevel,
+            "lockpower" => Self::LockPower,
+            "lockgain" => Self::LockGain,
+            "lockphase" => Self::LockPhase,
+            "spin" => Self::Spin,
+            "spinset" => Self::SpinSet,
+            "temp" => Self::Temperature,
+            "vt" | "tempset" => Self::TemperatureSet,
+            "gain" => Self::ReceiveGain,
+            "sampledetected" => Self::SampleDetected,
+            "eject" => Self::Eject,
+            _ => Self::Shim(shim_index(name, shim_set)?),
+        })
+    }
+}
+
+pub(crate) enum Request {
+    Status,
+    Read(Vec<String>),
+    Set(Vec<(String, Value)>),
+}
+
+impl Request {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Status => "Status snapshot".into(),
+            Self::Read(names) => format!("readhw {}", names.join(", ")),
+            Self::Set(values) => {
+                let fields = values
+                    .iter()
+                    .map(|(name, value)| format!("{name}={}", value.display()))
+                    .collect::<Vec<_>>();
+                format!("sethw {}", fields.join(", "))
+            }
+        }
+    }
+
+    pub fn parse(command: &str, args: &[Value], returns: usize) -> Result<Self> {
+        match command {
+            "readhw" => {
+                ensure!(
+                    !args.is_empty() && returns <= args.len(),
+                    "Usage is readhw('name', …)"
+                );
+                Ok(Self::Read(
+                    args.iter()
+                        .map(|value| Ok(value.text()?.to_owned()))
+                        .collect::<Result<_>>()?,
+                ))
+            }
+            "sethw" => {
+                ensure!(returns <= 1, "sethw returns one completion flag");
+                let is_wait_flag = |value: &Value| matches!(value, Value::Text(flag) if matches!(flag.as_str(), "wait" | "nowait"));
+                let pairs = if args.first().is_some_and(is_wait_flag) {
+                    &args[1..]
+                } else if args.last().is_some_and(is_wait_flag) {
+                    &args[..args.len() - 1]
+                } else {
+                    args
+                };
+                ensure!(
+                    !pairs.is_empty() && pairs.len().is_multiple_of(2),
+                    "Usage is sethw('name', value, …)"
+                );
+                Ok(Self::Set(
+                    pairs
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| Ok((pair[0].text()?.to_owned(), pair[1].clone())))
+                        .collect::<Result<_>>()?,
+                ))
+            }
+            "eject" | "insert" => {
+                ensure!(
+                    args.is_empty() && returns == 0,
+                    "{command} takes no arguments"
+                );
+                Ok(Self::Set(vec![(
+                    "eject".into(),
+                    Value::Text(if command == "eject" { "on" } else { "off" }.into()),
+                )]))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub(crate) struct Response {
+    pub snapshot: Snapshot,
+    pub message: String,
+    pub values: Vec<Value>,
+}
+
+pub(crate) fn run(
+    address: Ipv4Addr,
+    request: Request,
+    runtime: &Path,
+    experiment: Option<&Parameters>,
+) -> Result<Response> {
+    run_at(
+        SocketAddr::from((address, BROKER_PORT)),
+        request,
+        runtime,
+        experiment,
+    )
+}
+
+fn run_at(
+    broker: SocketAddr,
+    request: Request,
+    runtime: &Path,
+    experiment: Option<&Parameters>,
+) -> Result<Response> {
+    let mut channel = connect_channel(broker, 1, TIMEOUT)?;
+    // Establish ordering with the console monitor before requesting a snapshot.
+    // Status updates are unsolicited too, so hold the latest counter we saw
+    // before issuing the status request.
+    let before = baseline(&mut channel).context("Read INOVA hardware status")?;
+    let mut response = Response {
+        snapshot: before,
+        message: format!(
+            "INOVA {broker} · state {} · status #{}",
+            before.state, before.operations
+        ),
+        values: Vec::new(),
+    };
+    match request {
+        Request::Status => {}
+        Request::Read(names) => {
+            let system = read_system(runtime, false)?;
+            let set = configured_shim_set(&system, before)?;
+            let mut readings = Vec::with_capacity(names.len());
+            for name in names {
+                let field = Field::resolve(&name, set)?;
+                let value = Value::Real(before.value(field));
+                readings.push(format!("{name} = {}", value.display()));
+                response.values.push(value);
+            }
+            response.message = format!("Read hardware · {}", readings.join(", "));
+        }
+        Request::Set(updates) => {
+            ensure!(
+                before.state == IDLE,
+                "INOVA state {} is busy. Hardware changes require idle state {IDLE}.",
+                before.state
+            );
+            let system = read_system(runtime, true)?;
+            let set = configured_shim_set(&system, before)?;
+            let mut writes = Vec::new();
+            for (name, value) in updates {
+                let field = Field::resolve(&name, set)?;
+                ensure!(
+                    !writes.iter().any(|write: &Write| write.field == field),
+                    "Hardware option {name} occurs twice"
+                );
+                writes.push(Write::new(field, &value, before, &system, experiment)?);
+            }
+
+            ensure!(
+                !writes.iter().any(|write| write.field == Field::Eject)
+                    || !writes.iter().any(|write| write.field == Field::Spin),
+                "Change the spinner and sample in separate commands so the console can confirm the stopped spinner"
+            );
+            let mut shim_values = before.shims;
+            for write in &writes {
+                if let Field::Shim(index) = write.field {
+                    shim_values[index] = write.expected as i16;
+                    check_shim_current(&system, set, shim_values)?;
+                }
+            }
+            let mut words: Vec<String> = writes
+                .iter()
+                .flat_map(|write| &write.words)
+                .map(ToString::to_string)
+                .collect();
+            words.push("15".into());
+            let payload = format!("2\n{},{}\n", words.len(), words.join(","));
+            let start = Instant::now();
+            channel
+                .frame(&payload)
+                .context("Send INOVA hardware change")?;
+            let after = next_snapshot(&mut channel, start + TIMEOUT, Some(before.operations))
+                .context("INOVA did not acknowledge the hardware request. Read hardware before retrying.")?;
+            for write in &writes {
+                let observed = after.value(write.readback);
+                ensure!(
+                    (observed - write.expected).abs() < 1e-8,
+                    "INOVA processed the batch but {:?} read back as {observed}, expected {}. Read hardware before retrying.",
+                    write.field,
+                    write.expected
+                );
+            }
+            response.snapshot = after;
+            response.message = format!(
+                "INOVA confirmed {} hardware change(s) · status #{}",
+                writes.len(),
+                after.operations
+            );
+            response.values.push(Value::Real(1.0));
+        }
+    }
+    Ok(response)
+}
+
+fn baseline(channel: &mut Channel) -> Result<Snapshot> {
+    channel.frame("14\n2\n11")?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut operations = None;
+    loop {
+        let frame = channel
+            .read_frame(deadline)
+            .context("Wait for INOVA echo")?;
+        match i32_at(&frame, 0) {
+            2 if i32_at(&frame, 4) == 11 => break,
+            3 => operations = Some(Snapshot::decode(&frame).operations),
+            _ => {}
+        }
+    }
+    channel.frame("15\n")?;
+    next_snapshot(channel, Instant::now() + TIMEOUT, operations)
+}
+
+fn next_snapshot(channel: &mut Channel, deadline: Instant, after: Option<u16>) -> Result<Snapshot> {
+    loop {
+        let frame = channel.read_frame(deadline)?;
+        if i32_at(&frame, 0) == 3 {
+            let snapshot = Snapshot::decode(&frame);
+            if after
+                .is_none_or(|last| (1..=32767).contains(&snapshot.operations.wrapping_sub(last)))
+            {
+                return Ok(snapshot);
+            }
+        }
+    }
+}
+
+struct Write {
+    field: Field,
+    readback: Field,
+    words: Vec<i16>,
+    expected: f64,
+}
+
+impl Write {
+    fn new(
+        field: Field,
+        value: &Value,
+        status: Snapshot,
+        system: &Parameters,
+        experiment: Option<&Parameters>,
+    ) -> Result<Self> {
+        let mut readback = field;
+        let (words, expected) = match field {
+            Field::Lock => {
+                let enable = match value.text()? {
+                    "on" => 1,
+                    "off" => 0,
+                    _ => bail!("Use lock 'on' or 'off'"),
+                };
+                (vec![1, enable], f64::from(enable))
+            }
+            Field::LockPower | Field::LockGain | Field::LockPhase => {
+                let (opcode, max) = match field {
+                    Field::LockPower => (2, 68),
+                    Field::LockGain => (3, 48),
+                    _ => (4, 359),
+                };
+                let raw = whole(value, 0, max)?;
+                (vec![opcode, raw], f64::from(raw))
+            }
+            Field::Spin => {
+                let raw = whole(value, 0, i16::MAX)?;
+                if raw > 0 {
+                    let site_limit = experiment
+                        .and_then(|params| params.bounds("spin", system))
+                        .map(|(_, hi)| hi);
+                    ensure!(
+                        status.spin_limit > 0 || site_limit.is_some_and(|hi| hi > 0.0),
+                        "Set a calibrated spinner limit in the experiment before setting a nonzero speed"
+                    );
+                    ensure!(
+                        (status.spin_limit <= 0 || i32::from(raw) <= status.spin_limit)
+                            && site_limit.is_none_or(|hi| f64::from(raw) <= hi),
+                        "The requested speed exceeds the configured spinner limit"
+                    );
+                }
+                readback = Field::SpinSet;
+                // Keep the spinner selection already in use by the console.
+                (vec![9, raw], f64::from(raw))
+            }
+            Field::Temperature | Field::TemperatureSet => {
+                ensure!(
+                    system.number("vttype").is_some_and(|kind| kind > 0.0),
+                    "The INOVA configuration has no VT controller"
+                );
+                ensure!(
+                    (status.flags >> 11) & 3 != 3,
+                    "The console reports no VT controller"
+                );
+                let experiment = experiment
+                    .context("Open an experiment with calibrated temp and vtc settings")?;
+                let cutoff = tenths(
+                    experiment
+                        .number("vtc")
+                        .context("The experiment is missing vtc")?,
+                )?;
+                let target = if field == Field::TemperatureSet {
+                    ensure!(
+                        value.text()? == "off",
+                        "Use sethw('vt','off') or sethw('temp', degrees)"
+                    );
+                    VT_OFF
+                } else {
+                    let (min, max) = experiment
+                        .bounds("temp", system)
+                        .context("The experiment is missing temperature limits")?;
+                    let target = value.real()?;
+                    ensure!(
+                        (min..=max).contains(&target),
+                        "Temperature is outside the experiment's limits ({min} to {max} °C)"
+                    );
+                    let raw = tenths(target)?;
+                    ensure!(raw != VT_OFF, "Use sethw('vt','off') to disable VT");
+                    raw
+                };
+                readback = Field::TemperatureSet;
+                (vec![51, target, cutoff], f64::from(target) / 10.0)
+            }
+            Field::Eject => {
+                let (opcode, air) = match value.text()? {
+                    "on" => {
+                        ensure!(
+                            status.spin_hz == 0 && status.spin_target == 0,
+                            "Stop sample spinning before ejecting"
+                        );
+                        (6, true)
+                    }
+                    "off" => (5, false),
+                    "xoff" => (82, false),
+                    _ => bail!("Use eject 'on', 'off', or 'xoff'"),
+                };
+                (vec![opcode], f64::from(air))
+            }
+            Field::Shim(index) => {
+                let min = indexed_number(system, "parmin", 19)
+                    .context("Missing INOVA shim DAC minimum (parmin[19])")?;
+                let max = indexed_number(system, "parmax", 19)
+                    .context("Missing INOVA shim DAC maximum (parmax[19])")?;
+                let raw = whole(value, min.ceil() as i16, max.floor() as i16)?;
+                (vec![13, index as i16, raw], f64::from(raw))
+            }
+            _ => bail!("{field:?} is a read-only INOVA hardware value"),
+        };
+        Ok(Self {
+            field,
+            readback,
+            words,
+            expected,
+        })
+    }
+}
+
+fn whole(value: &Value, min: i16, max: i16) -> Result<i16> {
+    let number = value.real()?;
+    ensure!(
+        (f64::from(min)..=f64::from(max)).contains(&number) && number.fract() == 0.0,
+        "Expected an integer from {min} to {max}, received {number}"
+    );
+    Ok(number as i16)
+}
+
+fn tenths(value: f64) -> Result<i16> {
+    let scaled = (value * 10.0).trunc();
+    ensure!(
+        (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&scaled),
+        "Temperature cannot be encoded by the INOVA controller"
+    );
+    Ok(scaled as i16)
+}
+
+fn read_system(runtime: &Path, required: bool) -> Result<Parameters> {
+    let path = runtime.join("conpar");
+    if required || path.exists() {
+        Parameters::open(&path).with_context(|| {
+            format!(
+                "Read the INOVA hardware configuration at {}",
+                path.display()
+            )
+        })
+    } else {
+        Ok(Parameters::default())
+    }
+}
+
+fn indexed_number(parameters: &Parameters, name: &str, index: usize) -> Option<f64> {
+    parameters
+        .values(name)?
+        .get(index - 1)?
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+}
+
+fn configured_shim_set(system: &Parameters, before: Snapshot) -> Result<i16> {
+    let set = system
+        .number("shimset")
+        .unwrap_or(f64::from(before.shim_set));
+    ensure!(
+        set.fract() == 0.0 && (0.0..28.0).contains(&set),
+        "Unknown INOVA shim set {set}"
+    );
+    let set = set as i16;
+    let mapped = match set {
+        23 => 19,
+        24 => 17,
+        20..=27 => 4,
+        _ => set,
+    };
+    ensure!(
+        before.shim_set == set || before.shim_set == mapped,
+        "INOVA reports shim set {}, profile specifies {set}",
+        before.shim_set
+    );
+    Ok(set)
+}
+
+fn check_shim_current(system: &Parameters, set: i16, values: [i16; 48]) -> Result<()> {
+    // Match the transverse current rule in vnmr/acqhwcmd.c. RRI supplies
+    // have independent limits. Reject a batch that exceeds a shared supply.
+    if matches!(set, 5 | 11 | 16) {
+        return Ok(());
+    }
+    let mut positive = 0;
+    let mut negative = 0;
+    for (index, raw) in values.into_iter().enumerate().skip(12) {
+        if active_shim(index, set) {
+            let raw = i32::from(raw);
+            positive += raw.max(0);
+            negative -= raw.min(0);
+        }
+    }
+    let amps = system.number("shimsetamp").unwrap_or(1.0);
+    ensure!(
+        amps > 0.0,
+        "Invalid shimsetamp in the INOVA system parameters"
+    );
+    let maximum = (5.0 * 32767.0) / amps.min(1.5);
+    ensure!(
+        f64::from(positive.max(negative)) <= maximum,
+        "The hardware change would exceed the INOVA transverse shim current limit"
+    );
+    Ok(())
+}
+
+// Name and enable tables from vnmr/shims.c.
+const SHIM_NAMES: [&str; 48] = [
+    "z0f", "z0", "z1", "z1c", "z2", "z2c", "z3", "z4", "z5", "z6", "z7", "z8", "zx3", "zy3", "z4x",
+    "z4y", "x1", "y1", "xz", "xy", "x2y2", "yz", "x3", "y3", "yz2", "zx2y2", "xz2", "zxy", "z3x",
+    "z3y", "z2x2y2", "z2xy", "z3x2y2", "z3xy", "z2x3", "z2y3", "z3x3", "z3y3", "z5x", "z5y",
+    "z4x2y2", "z4xy", "z3c", "z4c", "x4", "y4", "", "",
+];
+
+const SHIM_MASK: [[u16; 3]; 28] = [
+    [0, 0, 0],
+    [0x00fe, 0x00ff, 0],
+    [0x01fe, 0x0fff, 0],
+    [0x03d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xfffe, 0xffff, 0x0fff],
+    [0x01d6, 0x0fff, 0],
+    [0x03d6, 0x3fff, 0],
+    [0x00d4, 0x0f3f, 0],
+    [0xf7d6, 0xffff, 0x33ff],
+    [0x01fe, 0x00ff, 0],
+    [0x0014, 0x003f, 0],
+    [0xf1d6, 0xffff, 0],
+    [0xf3d6, 0xffff, 0x00c0],
+    [0xf3d6, 0xffff, 0x33c3],
+    [0x00d6, 0x0f3f, 0],
+    [0x003e, 0x0fff, 0x0c00],
+    [0xf3d6, 0xffff, 0],
+    [0x0056, 0x0fff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0x00c3],
+    [0x31d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xf3d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+    [0xf7d6, 0xffff, 0],
+];
+
+fn active_shim(index: usize, set: i16) -> bool {
+    SHIM_MASK[set as usize][index / 16] & (1 << (index % 16)) != 0
+}
+
+fn shim_index(name: &str, set: i16) -> Result<usize> {
+    let index = match (set, name) {
+        (12, "x4") => Some(14),
+        (12, "y4") => Some(15),
+        (12, "z4x" | "z4y") => None,
+        (_, "") => None,
+        _ => SHIM_NAMES.iter().position(|&coil| coil == name),
+    };
+    index
+        .filter(|&index| active_shim(index, set))
+        .with_context(|| {
+            format!("Hardware option {name:?} is unavailable with INOVA shim set {set}")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write as _},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    fn message(input: &mut TcpStream) -> String {
+        let mut frame = [0; FRAME_SIZE];
+        input.read_exact(&mut frame).unwrap();
+        let end = frame.iter().position(|&byte| byte == 0).unwrap();
+        assert!(frame[end..].iter().all(|&byte| byte == 0));
+        String::from_utf8(frame[..end].into()).unwrap()
+    }
+
+    fn status(counter: u16, state: i16, values: &[(usize, i16)]) -> [u8; FRAME_SIZE] {
+        let mut frame = [0; FRAME_SIZE];
+        frame[..4].copy_from_slice(&3_i32.to_be_bytes());
+        frame[78..80].copy_from_slice(&state.to_be_bytes());
+        frame[80..82].copy_from_slice(&counter.to_be_bytes());
+        frame[210..212].copy_from_slice(&9_i16.to_be_bytes());
+        for &(offset, value) in values {
+            frame[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        frame
+    }
+
+    fn console(
+        initial: [u8; FRAME_SIZE],
+        requests: Vec<(&'static str, [u8; FRAME_SIZE])>,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let broker = bind();
+        let address = broker.local_addr().unwrap();
+        let commands = bind();
+        let updates = bind();
+        let console = thread::spawn(move || {
+            let (mut broker, _) = broker.accept().unwrap();
+            let mut request = [0; 4];
+            broker.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"1,1\0");
+            write!(
+                broker,
+                "1,5,{},{}\0",
+                commands.local_addr().unwrap().port(),
+                updates.local_addr().unwrap().port()
+            )
+            .unwrap();
+            let mut output = updates.accept().unwrap().0;
+            let mut input = commands.accept().unwrap().0;
+            input.set_read_timeout(Some(TIMEOUT)).unwrap();
+
+            assert_eq!(message(&mut input), "14\n2\n11");
+            output.write_all(&initial).unwrap();
+            let mut echo = [0; FRAME_SIZE];
+            echo[..4].copy_from_slice(&2_i32.to_be_bytes());
+            echo[4..8].copy_from_slice(&11_i32.to_be_bytes());
+            output.write_all(&echo).unwrap();
+            for (expected, reply) in requests {
+                assert_eq!(message(&mut input), expected);
+                output.write_all(&initial).unwrap();
+                output.write_all(&reply[..50]).unwrap();
+                output.write_all(&reply[50..]).unwrap();
+            }
+            assert_eq!(input.read(&mut request).unwrap(), 0);
+        });
+        (address, console)
+    }
+
+    fn text(value: &str) -> Value {
+        Value::Text(value.to_owned())
+    }
+
+    #[test]
+    fn inova_control_checks_counter_rollover_and_named_shim_readback() {
+        let initial = status(u16::MAX - 1, IDLE, &[(82, 0x4040), (110, 31)]);
+        let before = status(u16::MAX, IDLE, &[(82, 0x4040), (110, 31)]);
+        let after = status(0, IDLE, &[(82, 0x4046), (110, 31), (118, -246)]);
+        let (address, simulator) = console(
+            initial,
+            vec![("15\n", before), ("2\n6,1,1,13,2,-246,15\n", after)],
+        );
+        let request = Request::parse(
+            "sethw",
+            &[
+                text("lock"),
+                text("on"),
+                text("z1"),
+                Value::Real(-246.0),
+                text("wait"),
+            ],
+            1,
+        )
+        .unwrap();
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let result = run_at(address, request, &runtime, None).unwrap();
+        assert_eq!(result.snapshot.lock_state(), "Locked");
+        assert!(result.snapshot.sample_detected());
+        assert!(!result.snapshot.eject_air());
+        assert_eq!(result.snapshot.shims[2], -246);
+        assert_eq!(result.values, [Value::Real(1.0)]);
+        simulator.join().unwrap();
+    }
+
+    #[test]
+    fn inova_control_reads_actual_values_and_rejects_busy_writes() {
+        let initial = status(0, 20, &[]);
+        let before = status(1, 20, &[(82, 0x4046), (100, 253), (110, 31), (118, -12)]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request =
+            Request::parse("readhw", &[text("temp"), text("lockpower"), text("z1")], 3).unwrap();
+        let result = run_at(address, request, &runtime, None).unwrap();
+        assert_eq!(
+            result.values,
+            [Value::Real(25.3), Value::Real(31.0), Value::Real(-12.0)]
+        );
+        simulator.join().unwrap();
+
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request = Request::parse("eject", &[], 0).unwrap();
+        let error = run_at(address, request, &runtime, None).err().unwrap();
+        assert!(error.to_string().contains("state 20 is busy"));
+        simulator.join().unwrap();
+    }
+
+    #[test]
+    fn inova_control_refuses_a_mismatched_readback_and_limits() {
+        let initial = status(0, IDLE, &[]);
+        let before = status(1, IDLE, &[(82, 0x4040), (110, 31)]);
+        let after = status(2, IDLE, &[(82, 0x4040), (110, 31)]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let (address, simulator) =
+            console(initial, vec![("15\n", before), ("2\n3,2,34,15\n", after)]);
+        let request = Request::parse("sethw", &[text("lockpower"), Value::Real(34.0)], 0).unwrap();
+        let error = run_at(address, request, &runtime, None).err().unwrap();
+        assert!(error.to_string().contains("read back as 31, expected 34"));
+        simulator.join().unwrap();
+
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request = Request::parse("sethw", &[text("spin"), Value::Real(12_000.0)], 0).unwrap();
+        let error = run_at(address, request, &runtime, None).err().unwrap();
+        assert!(error.to_string().contains("spinner limit"));
+        simulator.join().unwrap();
+    }
+}

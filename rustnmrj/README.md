@@ -204,3 +204,44 @@ console service must pass the same protocol, state, sequencing, and
 instrument tests on each supported console with its existing firmware.
 The finished workstation should require no Java runtime or OpenVnmrJ
 executables.
+
+
+### INOVA live console controls
+
+Save the console address in **Instrument Configuration** and use **Refresh
+status** to see the instrument state, measured spin, lock, VT and the sample
+sensor. The console toolbar displays the most recent snapshot for one minute.
+Run the same operations from the VNMR command strip or a MAGICAL macro:
+
+```text
+readhw('lockpower','lockgain','z1'):power,gain,z1value
+sethw('lock','on')
+sethw('z1',-150,'z2',20)
+sethw('spin',20)
+sethw('temp',25)
+sethw('vt','off')
+eject
+insert
+```
+
+Controls use the original INOVA monitor and X-parser. The application checks
+the console's idle state, its installed configuration, and the reported
+values after each batch. The spinner and VT show the requested and measured
+values separately. VT uses the experiment's `vtc` and temperature limits.
+Manual eject and insert use the console's eject air and sample sensor.
+Use **Copy Diagnostics** for the log path and the last workstation, hardware,
+and acquisition messages. Hardware requests are also recorded under the
+user's `inova-data/logs` directory.
+
+
+### INOVA COSY acquisition
+
+Open a calibrated `COSY` parameter set with `rtp` and type `go`. The Rust
+compiler generates the indirect delays from `ni`, `sw1`, and the saved
+initial `d2`. It emits the original three phase tables and alternate
+increment correction, and saves the FIDs with the matching `arraydim`.
+Use `ft2d` or `wft2d` on the completed archive.
+
+This path covers absolute-value COSY at `phase=1` on the supported two-channel
+INOVA AP-bus configuration with saturation, steady state, WET, CPMG, and
+explicit arrays disabled.

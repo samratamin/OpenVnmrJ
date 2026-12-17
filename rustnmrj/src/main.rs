@@ -1,6 +1,7 @@
 mod console;
 mod contour;
 mod fid;
+mod hardware_task;
 mod inova;
 mod instrument;
 mod macro_task;
@@ -25,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use workspace::WorkspaceUi;
 
@@ -249,6 +250,9 @@ struct App {
     recipe_active: BTreeMap<String, bool>,
     recipe: BTreeMap<String, Value>,
     acquisition_task: Option<Receiver<Result<String, String>>>,
+    hardware_task: Option<hardware_task::Task>,
+    hardware_snapshot: Option<(inova::control::Snapshot, Instant)>,
+    hardware_diagnostics: String,
     report_task: Option<Receiver<Report>>,
     domain: Domain,
     component: Component,
@@ -302,6 +306,9 @@ impl App {
             recipe_active: BTreeMap::new(),
             recipe: BTreeMap::new(),
             acquisition_task: None,
+            hardware_task: None,
+            hardware_snapshot: None,
+            hardware_diagnostics: String::new(),
             report_task: None,
             domain: Domain::Spectrum,
             component: Component::Real,
@@ -506,7 +513,9 @@ impl App {
     fn start_acquisition(&mut self, program: Option<PathBuf>) -> anyhow::Result<String> {
         use anyhow::{Context, ensure};
         ensure!(
-            self.inova_job.is_none() && self.acquisition_task.is_none(),
+            self.inova_job.is_none()
+                && self.acquisition_task.is_none()
+                && self.hardware_task.is_none(),
             "An acquisition operation is already in progress"
         );
         if self.profile.console == ConsoleFamily::Inova {
@@ -739,6 +748,7 @@ impl App {
             }
         }
         self.poll_inova(ctx);
+        self.poll_hardware();
         self.poll_macro();
         if let Some(task) = &self.report_task {
             match task.try_recv() {
@@ -772,6 +782,7 @@ impl App {
             || self.acquisition_task.is_some()
             || self.macro_task.is_some()
             || self.inova_job.is_some()
+            || self.hardware_task.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1129,10 +1140,20 @@ impl App {
                         Err(error) => self.last_error = Some(format!("{error:#}")),
                     }
                 }
-                if ui.button("Save profile").clicked() {
+                if ui
+                    .add_enabled(
+                        self.inova_job.is_none()
+                            && self.acquisition_task.is_none()
+                            && self.hardware_task.is_none(),
+                        egui::Button::new("Save profile"),
+                    )
+                    .clicked()
+                {
                     match self.draft.save() {
                         Ok(path) => {
                             self.profile = self.draft.clone();
+                            self.hardware_snapshot = None;
+                            self.hardware_diagnostics.clear();
                             self.last_error = None;
                             self.notice = Some(format!("Profile saved to {}", path.display()));
                             self.refresh_report();
@@ -1156,12 +1177,16 @@ impl App {
                         diagnostics.push('\n');
                         diagnostics.push_str(&self.acquisition_output);
                     }
+                    if !self.hardware_diagnostics.is_empty() {
+                        diagnostics.push('\n');
+                        diagnostics.push_str(&self.hardware_diagnostics);
+                    }
                     ui.ctx().copy_text(diagnostics);
                 }
             });
             ui.label(&self.report.details);
             if self.profile.console == ConsoleFamily::Inova
-                && ui.add_enabled(self.acquisition_task.is_none() && self.inova_job.is_none(), egui::Button::new("Test INOVA heartbeat"))
+                && ui.add_enabled(self.hardware_available(), egui::Button::new("Test INOVA heartbeat"))
                     .on_hover_text("Connect to the INOVA experiment channel and report the response")
                     .clicked()
             {
@@ -1174,6 +1199,87 @@ impl App {
                 ui.label(RichText::new("For first-time console provisioning, run rustnmrj --provision on this workstation.").small().color(MUTED));
             }
         });
+        if self.profile.console == ConsoleFamily::Inova {
+            ui.add_space(12.0);
+            section().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Console controls");
+                    let available = self.hardware_available() && self.macro_task.is_none();
+                    if ui
+                        .add_enabled(available, egui::Button::new("Refresh status"))
+                        .clicked()
+                        && let Err(error) =
+                            self.start_hardware(inova::control::Request::Status, None)
+                    {
+                        self.data_error(format!("{error:#}"));
+                    }
+                    if self.hardware_task.is_some() {
+                        ui.spinner();
+                    }
+                });
+                if let Some(status) = self.recent_hardware() {
+                    ui.label(format!(
+                        "Lock {} · level {}",
+                        status.lock_state(),
+                        status.lock_level
+                    ));
+                    ui.label(format!(
+                        "Spin {} Hz · target {} Hz",
+                        status.spin_hz, status.spin_target
+                    ));
+                    ui.label(format!(
+                        "VT {} · target {}",
+                        inova::control::Snapshot::temp_label(status.temp),
+                        inova::control::Snapshot::temp_label(status.temp_target),
+                    ));
+                    ui.label(format!(
+                        "Sample {} · eject air {}",
+                        if status.sample_detected() {
+                            "detected"
+                        } else {
+                            "sensor clear"
+                        },
+                        if status.eject_air() { "on" } else { "off" },
+                    ));
+                    ui.horizontal(|ui| {
+                        let ready = self.hardware_available()
+                            && self.macro_task.is_none()
+                            && status.state == 10;
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Lock On"))
+                            .clicked()
+                        {
+                            self.run_command("sethw('lock','on')", true);
+                        }
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Lock Off"))
+                            .clicked()
+                        {
+                            self.run_command("sethw('lock','off')", true);
+                        }
+                        if ui
+                            .add_enabled(
+                                ready && status.spin_hz == 0 && status.spin_target == 0,
+                                egui::Button::new("Eject"),
+                            )
+                            .clicked()
+                        {
+                            self.run_command("eject", true);
+                        }
+                        if ui.add_enabled(ready, egui::Button::new("Insert")).clicked() {
+                            self.run_command("insert", true);
+                        }
+                    });
+                }
+                if !self.hardware_diagnostics.is_empty() {
+                    ui.label(
+                        RichText::new(&self.hardware_diagnostics)
+                            .monospace()
+                            .small(),
+                    );
+                }
+            });
+        }
         if !self.acquisition_output.is_empty() {
             ui.add_space(10.0);
             ui.label(RichText::new(&self.acquisition_output).monospace().small());
