@@ -3,9 +3,10 @@
 
 //! Native PSG for single-receiver pulse sequences on INOVA.
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
-mod custom;
+pub(crate) mod custom;
 mod emit;
 mod waveform;
+pub(crate) use waveform::shape_source;
 
 use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};

@@ -189,13 +189,19 @@ fn main() -> eframe::Result {
     if first.as_deref().and_then(std::ffi::OsStr::to_str) == Some("--inspect-mr-experiment") {
         let result = (|| {
             let (Some(experiment), Some(reference)) = (args.next(), args.next()) else {
-                anyhow::bail!("Usage: rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION");
+                anyhow::bail!(
+                    "Usage: rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION [VNMR_DIRECTORY]"
+                );
             };
             let mut procpar = PathBuf::from(experiment);
             if procpar.is_dir() {
                 procpar.push("procpar");
             }
-            ddr::inspect_mr_experiment(&procpar, &PathBuf::from(reference))
+            let runtime = args
+                .next()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/vnmr"));
+            ddr::inspect_mr_experiment(&procpar, &PathBuf::from(reference), &runtime)
         })();
         match result {
             Ok(report) => println!("{report}"),
@@ -569,6 +575,13 @@ impl App {
         );
         if self.profile.console.uses_tcp_broker() || self.profile.console.is_dds() {
             let console = self.profile.console;
+            let editable = |name| {
+                if console == ConsoleFamily::Mr {
+                    ddr::editable_parameter(name)
+                } else {
+                    psg::editable_parameter(name)
+                }
+            };
             let address = if console.is_dds() {
                 self.profile.dds_interface()?
             } else {
@@ -576,10 +589,10 @@ impl App {
             };
             let folder = instrument::native_acquisition_directory()?;
             let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
-                let changed = self
-                    .recipe
-                    .keys()
-                    .find(|name| psg::editable_parameter(name));
+                let changed = self.recipe.keys().find(|name| {
+                    editable(name.as_str())
+                        || console == ConsoleFamily::Mr && name.as_str() == "Hseq"
+                });
                 ensure!(
                     changed.is_none(),
                     "The compiled bundle predates the current {} assignment. Load a bundle compiled with the intended settings.",
@@ -600,7 +613,7 @@ impl App {
                     .recipe
                     .iter()
                     .filter_map(|(key, value)| match value {
-                        Value::Real(number) if psg::editable_parameter(key) => {
+                        Value::Real(number) if editable(key.as_str()) => {
                             Some((key.clone(), *number))
                         }
                         _ => None,
@@ -609,12 +622,18 @@ impl App {
                 if console == ConsoleFamily::Mr {
                     ensure!(
                         !self.profile.mr_s2pul_reference.as_os_str().is_empty(),
-                        "Set the 400-MR s2pul calibration directory in Instrument Configuration before go"
+                        "Set the 400-MR calibration directory in Instrument Configuration before go"
                     );
                     native_acquisition::Source::MrExperiment(ddr::MrExperiment {
                         procpar,
                         reference: self.profile.mr_s2pul_reference.clone(),
+                        runtime: self.profile.runtime.clone(),
                         edits,
+                        decoupling: self
+                            .recipe
+                            .get("Hseq")
+                            .map(|value| value.text().map(str::to_owned))
+                            .transpose()?,
                     })
                 } else {
                     edits.extend(
@@ -1210,7 +1229,7 @@ impl App {
                         ui.end_row();
                     }
                     if self.draft.console == ConsoleFamily::Mr {
-                        ui.label("s2pul calibration directory");
+                        ui.label("400-MR calibration directory");
                         let mut reference = self.draft.mr_s2pul_reference.to_string_lossy().into_owned();
                         if ui
                             .add(egui::TextEdit::singleline(&mut reference).desired_width(290.0))

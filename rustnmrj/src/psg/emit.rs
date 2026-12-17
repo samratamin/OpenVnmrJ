@@ -163,6 +163,9 @@ impl PsgParameters {
                                 self.emit_status(&mut code, &mut waveforms, acquire)?;
                             }
                             custom::Event::Delay(seconds) => code.delay(seconds),
+                            custom::Event::ObserveFinePower(_) => unreachable!(
+                                "INOVA fine power changes are rejected before emission"
+                            ),
                             custom::Event::Pulse {
                                 width,
                                 phase,

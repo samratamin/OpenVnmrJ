@@ -1,0 +1,346 @@
+use super::pattern::{Patterns, Playback};
+use super::solids::{self, Onepul};
+use super::{CLOCK, PHASE_OPH, PHASE_ZERO, Scan, delay_ticks};
+use crate::{fid::Parameters, psg::custom};
+use anyhow::{Context, Result, ensure};
+use std::path::Path;
+
+pub(super) enum Sequence {
+    S2pul,
+    Cosy(Cosy),
+    Onepul,
+    Custom(custom::Program),
+}
+
+pub(super) struct Cosy {
+    increments: u32,
+    start: f64,
+    sweep: f64,
+    multiplier: f64,
+}
+
+pub(super) struct Element {
+    pub events: Vec<Event>,
+    pub phase_code: Vec<u32>,
+    pub solid: Option<Onepul>,
+}
+
+pub(super) enum Event {
+    Delay(u64),
+    Pulse {
+        width: u64,
+        before: u64,
+        after: u64,
+        phase: u32,
+        shape: Option<Playback>,
+    },
+    FinePower(u32),
+}
+
+impl Event {
+    pub fn seconds(&self) -> f64 {
+        let ticks = match *self {
+            Self::Delay(ticks) => ticks,
+            Self::Pulse {
+                width,
+                before,
+                after,
+                ..
+            } => width + before + after,
+            Self::FinePower(_) => 0,
+        };
+        ticks as f64 / CLOCK
+    }
+}
+
+impl Sequence {
+    pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
+        match params.text("seqfil") {
+            Some("s2pul") => Ok(Self::S2pul),
+            Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params)?)),
+            Some("onepul") => Ok(Self::Onepul),
+            Some(name) => custom::Program::open(name, runtime).map(Self::Custom),
+            None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
+        }
+    }
+
+    pub fn count(&self) -> u32 {
+        match self {
+            Self::Cosy(cosy) => cosy.increments,
+            _ => 1,
+        }
+    }
+
+    pub fn allows_parameter(&self, name: &str) -> bool {
+        name == "seqfil"
+            || matches!(self, Self::Onepul) && solids::PARAMETERS.contains(&name)
+            || matches!(self, Self::Cosy(_))
+                && matches!(
+                    name,
+                    "ni" | "sw1"
+                        | "phase"
+                        | "cmult"
+                        | "arraydim"
+                        | "acqcycles"
+                        | "proc1"
+                        | "prgcycle"
+                        | "prgflg"
+                        | "satmode"
+                        | "sspul"
+                        | "slpsat"
+                        | "wet"
+                        | "cpmgflg"
+                )
+    }
+
+    pub fn elements(
+        &self,
+        params: &Parameters,
+        scan: Scan,
+        runtime: &Path,
+        patterns: &mut Patterns,
+    ) -> Result<Vec<Element>> {
+        let mut elements = Vec::with_capacity(self.count() as usize);
+        match self {
+            Self::S2pul => {
+                let mut events = vec![Event::Delay(scan.d1)];
+                if scan.p1 > 0 {
+                    events.push(Event::Pulse {
+                        width: scan.p1,
+                        before: scan.rof1,
+                        after: scan.rof2,
+                        phase: PHASE_ZERO,
+                        shape: None,
+                    });
+                }
+                events.push(Event::Delay(scan.d2));
+                events.push(Event::Pulse {
+                    width: scan.pw,
+                    before: scan.rof1,
+                    after: scan.rof2,
+                    phase: PHASE_OPH,
+                    shape: None,
+                });
+                elements.push(Element {
+                    events,
+                    phase_code: Vec::new(),
+                    solid: None,
+                });
+            }
+            Self::Cosy(cosy) => {
+                let second_width = delay_ticks(
+                    params.number("pw").context("Missing COSY pulse width")?
+                        * 1e-6
+                        * cosy.multiplier,
+                );
+                ensure!(
+                    (80..=8_000).contains(&second_width),
+                    "400-MR COSY second pulse must be 1–100 µs"
+                );
+                for increment in 0..cosy.increments {
+                    let d2 = cosy.start + f64::from(increment) / cosy.sweep;
+                    let phase_code = cosy_phase_code(((d2 * cosy.sweep + 0.5) as u32 % 2) * 2);
+                    let events = vec![
+                        Event::Delay(delay_ticks(50e-6)),
+                        Event::Delay(scan.d1),
+                        Event::Pulse {
+                            width: scan.pw,
+                            before: scan.rof1,
+                            after: scan.rof1,
+                            phase: 30,
+                            shape: None,
+                        },
+                        Event::Delay(delay_ticks(d2)),
+                        Event::Pulse {
+                            width: second_width,
+                            before: scan.rof1,
+                            after: scan.rof2,
+                            phase: 31,
+                            shape: None,
+                        },
+                    ];
+                    elements.push(Element {
+                        events,
+                        phase_code,
+                        solid: None,
+                    });
+                }
+            }
+            Self::Onepul => elements.push(Element {
+                events: Vec::new(),
+                phase_code: Vec::new(),
+                solid: Some(Onepul::read(params)?),
+            }),
+            Self::Custom(source) => {
+                let input = source.events(
+                    params,
+                    params.number("d1").context("Missing d1")?,
+                    params.number("d2").context("Missing d2")?,
+                    [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
+                )?;
+                let mut events = Vec::new();
+                for event in input {
+                    match event {
+                        custom::Event::Status { .. } => {}
+                        custom::Event::Delay(seconds) => {
+                            events.push(Event::Delay(delay_ticks(seconds)))
+                        }
+                        custom::Event::ObserveFinePower(value) => {
+                            ensure!(
+                                (0.0..=4095.0).contains(&value),
+                                "400-MR obspwrf({value}) exceeds the 0–4095 hardware range"
+                            );
+                            events.push(Event::FinePower((value * (65535.0 / 4095.0)) as u32));
+                        }
+                        custom::Event::Pulse {
+                            width,
+                            before,
+                            after,
+                            phase,
+                            shape,
+                        } => {
+                            if width == 0.0 {
+                                continue;
+                            }
+                            let shape = shape
+                                .filter(|name| !name.is_empty())
+                                .map(|name| patterns.playback(runtime, name, width))
+                                .transpose()?;
+                            let width = shape
+                                .as_ref()
+                                .map_or_else(|| delay_ticks(width), |shape| shape.ticks);
+                            let (before, after) = (delay_ticks(before), delay_ticks(after));
+                            ensure!(
+                                (shape.is_some() || (80..=8_000).contains(&width))
+                                    && (80..=8_000).contains(&before)
+                                    && (80..=8_000).contains(&after),
+                                "400-MR custom hard pulse and receiver recovery times must be 1–100 µs"
+                            );
+                            let phase = if phase == 6 {
+                                PHASE_OPH
+                            } else {
+                                u32::from(phase) + 8
+                            };
+                            events.push(Event::Pulse {
+                                width,
+                                before,
+                                after,
+                                phase,
+                                shape,
+                            });
+                        }
+                    }
+                }
+                ensure!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, Event::Pulse { .. })),
+                    "400-MR custom sequence needs an observe pulse"
+                );
+                elements.push(Element {
+                    events,
+                    phase_code: Vec::new(),
+                    solid: None,
+                });
+            }
+        }
+        Ok(elements)
+    }
+}
+
+impl Cosy {
+    fn read(params: &Parameters) -> Result<Self> {
+        for flag in ["prgflg", "satmode", "sspul", "slpsat", "wet", "cpmgflg"] {
+            ensure!(
+                params
+                    .text(flag)
+                    .is_none_or(|value| value.bytes().all(|flag| flag == b'n')),
+                "Native 400-MR COSY requires {flag} to be off"
+            );
+        }
+        ensure!(
+            params.number("phase") == Some(1.0)
+                && params
+                    .values("phase")
+                    .is_some_and(|values| values.len() == 1)
+                && params.text("array") == Some("")
+                && ["ni2", "ni3", "ss2"]
+                    .iter()
+                    .all(|name| params.number(name).unwrap_or(0.0) == 0.0),
+            "400-MR COSY requires phase=1 and a single indirect dimension without extra arrays"
+        );
+        let bounded = |name, low, high| -> Result<f64> {
+            let value = params
+                .number(name)
+                .with_context(|| format!("Missing 400-MR COSY {name}"))?;
+            ensure!(
+                (low..=high).contains(&value),
+                "400-MR COSY {name} is outside {low}–{high}"
+            );
+            Ok(value)
+        };
+        let count = bounded("ni", 2.0, 8192.0)?;
+        ensure!(
+            count.fract() == 0.0,
+            "400-MR COSY ni must be a whole number"
+        );
+        let start = bounded("d2", 0.0, 600.0)?;
+        let sweep = bounded("sw1", 1.0, 100_000.0)?;
+        ensure!(
+            start + (count - 1.0) / sweep <= 600.0,
+            "400-MR COSY indirect delay exceeds the timer range"
+        );
+        Ok(Self {
+            increments: count as u32,
+            start,
+            sweep,
+            multiplier: bounded("cmult", 0.01, 10.0)?,
+        })
+    }
+}
+
+fn cosy_phase_code(tppi: u32) -> Vec<u32> {
+    // COSY.c, nvpsg/aptable.c and lc.h. Code for assign, getelem, and
+    // the TPPI correction is broadcast to every controller.
+    const RT2OP: u32 = 0xacd0_0065;
+    const RT3OP: u32 = 0xacd0_0066;
+    const RTINIT: u32 = 0xacd0_0067;
+    const TABLE: u32 = 0xacd0_0081;
+    const TABLE_GET: u32 = 0xacd0_007f;
+    const ASSIGN: u32 = 20;
+    const ADD: u32 = 30;
+    const CT: u32 = 2;
+    const V1: u32 = 30;
+    const V2: u32 = 31;
+    const V4: u32 = 33;
+    const V10: u32 = 39;
+    const V17: u32 = 46;
+    const V18: u32 = 47;
+    const V19: u32 = 48;
+    let mut code = Vec::new();
+    for (src, dst) in [
+        (CT, V17),
+        (PHASE_ZERO, V18),
+        (PHASE_ZERO, V19),
+        (PHASE_ZERO, V4),
+    ] {
+        code.extend([RT2OP, ASSIGN, src, dst]);
+    }
+    for (index, dst, phases) in [
+        (0, V1, [0, 0, 1, 1, 2, 2, 3, 3]),
+        (1, V2, [0, 1, 3, 0, 2, 3, 1, 2]),
+        (2, PHASE_OPH, [0, 2, 1, 3, 2, 0, 3, 1]),
+    ] {
+        code.extend([TABLE, 0x4000_0000 | index, 8, 0, 1, 0, 32, 15]);
+        code.extend(phases);
+        code.extend([TABLE_GET, index, V17, dst]);
+    }
+    for src in [V18, V19] {
+        code.extend([RT3OP, ADD, PHASE_OPH, src, PHASE_OPH]);
+    }
+    code.extend([RTINIT, tppi, V10]);
+    for dst in [V1, V4, PHASE_OPH] {
+        code.extend([RT3OP, ADD, dst, V10, dst]);
+    }
+    code
+}

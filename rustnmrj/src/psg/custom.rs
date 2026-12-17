@@ -9,7 +9,7 @@ use super::{
 
 const MAX_SOURCE: u64 = 64 * 1024;
 
-pub(super) struct Program(Vec<Statement>);
+pub(crate) struct Program(Vec<Statement>);
 
 enum Statement {
     Local(String, Expr),
@@ -17,6 +17,7 @@ enum Statement {
         acquire: bool,
     },
     Delay(Expr),
+    ObserveFinePower(Expr),
     Pulse {
         width: Expr,
         phase: u16,
@@ -33,11 +34,12 @@ enum Expr {
     Compute(char, Box<Expr>, Box<Expr>),
 }
 
-pub(super) enum Event<'a> {
+pub(crate) enum Event<'a> {
     Status {
         acquire: bool,
     },
     Delay(f64),
+    ObserveFinePower(f64),
     Pulse {
         width: f64,
         phase: u16,
@@ -118,6 +120,7 @@ impl Program {
                         }
                     }
                     "delay" | "hsdelay" => Statement::Delay(parser.expression(0, 0)?),
+                    "obspwrf" => Statement::ObserveFinePower(parser.expression(0, 0)?),
                     "pulse" | "rgpulse" | "shaped_pulse" => {
                         let shape = if command == "shaped_pulse" {
                             let name = parser.next()?;
@@ -197,6 +200,9 @@ impl Program {
                     let seconds = evaluate(expr)?;
                     validate_time(seconds, 8190.0, "delay")?;
                     events.push(Event::Delay(seconds));
+                }
+                Statement::ObserveFinePower(expr) => {
+                    events.push(Event::ObserveFinePower(evaluate(expr)?))
                 }
                 Statement::Pulse {
                     width,
@@ -448,6 +454,9 @@ pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
     for event in events {
         match *event {
             Event::Status { .. } => {}
+            Event::ObserveFinePower(_) => {
+                bail!("Native INOVA custom PSG does not support obspwrf()")
+            }
             Event::Delay(seconds) => intervals.push((seconds, false)),
             Event::Pulse {
                 width,

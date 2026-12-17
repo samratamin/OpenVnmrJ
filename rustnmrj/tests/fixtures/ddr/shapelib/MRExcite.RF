@@ -1,0 +1,6 @@
+# Phase, amplitude, dwell repeats
+0 512 2
+0 1023 3
+90 1023 1
+180 768 4
+315 512 2

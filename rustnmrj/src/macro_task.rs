@@ -183,9 +183,29 @@ impl App {
 
     fn assign_parameter(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
         ensure!(index == 1, "Indexed parameter assignment is pending");
-        if crate::psg::editable_parameter(name)
-            && self.profile.console == crate::instrument::ConsoleFamily::Inova
-        {
+        if self.profile.console == crate::instrument::ConsoleFamily::Mr && name == "Hseq" {
+            let params = self
+                .current_parameters()
+                .context("Open a 400-MR solids experiment first")?;
+            ensure!(
+                params.text("seqfil") == Some("onepul")
+                    && params.is_string(name)
+                    && params.values(name).is_some_and(|values| values.len() == 1),
+                "Hseq requires a stock 400-MR onepul experiment"
+            );
+            ensure!(
+                matches!(value.text()?, "tppm" | "spinal"),
+                "Use Hseq='tppm' or Hseq='spinal'"
+            );
+            self.recipe.insert(name.to_owned(), value);
+            return Ok(());
+        }
+        let acquisition = match self.profile.console {
+            crate::instrument::ConsoleFamily::Inova => crate::psg::editable_parameter(name),
+            crate::instrument::ConsoleFamily::Mr => crate::ddr::editable_parameter(name),
+            _ => false,
+        };
+        if acquisition {
             let params = self
                 .current_parameters()
                 .context("Open an experiment first")?;

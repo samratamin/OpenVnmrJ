@@ -19,3 +19,24 @@ offline NVPSG. The mixed experiment uses `d1=0.43`, `d2=0.016`, `nt=24`,
 uses the base fixture's static calibration. Tests compare the resulting
 startup, per-scan, and low-core buffers for all six controllers with the
 originals before an RTPS simulator test downloads the mixed sequence.
+
+The native 400-MR compiler uses `400mr-s2pul.par` as the H1 calibration for
+`400mr-cosy-native.par` (three indirect increments), `400mr-cosy-five.par`
+(five increments and different timing and block settings), and the saved
+custom `hostecho` and `hostshape` sequences. `400mr-128-cal.par` is the
+matching H1 calibration for the 128-point `400mr-cosy.par` experiment.
+
+`400mr-carbon-cal.par` is the matching C13 startup calibration for
+`400mr-onepul-tppm.par` and `400mr-onepul-spinal.par`. The firmware buffers
+came from the stock `solidspack/psglib/onepul.c` and the shipped
+`solidspack/parlib/Onepul.par` with reference RF powers, widths, and delays.
+The TPPM example uses fine powers 2200 and 1000 for observe and decouple.
+The independent SPINAL example uses 1800 and 860 and a different pulse,
+decoupler clock, receiver timing, and transient count. The simulator also
+reproduces these records by changing the TPPM experiment's saved settings
+to SPINAL when it starts the job.
+
+The custom fixtures use the exact source in `psglib` and waveform in
+`shapelib`. The test compares all firmware bytes, including DDS pattern
+records, and decodes the corresponding uploaded FIDs. The COSY abort case
+uses the original master1 exception encoding in the FID status block.

@@ -226,7 +226,11 @@ fn phase_bits(phase: f64) -> u32 {
     phase / 9000 * 512 + phase % 9000 / 25
 }
 
-fn shape_source(runtime: &Path, name: &str, suffix: &str) -> Result<(std::path::PathBuf, String)> {
+pub(crate) fn shape_source(
+    runtime: &Path,
+    name: &str,
+    suffix: &str,
+) -> Result<(std::path::PathBuf, String)> {
     ensure!(
         (1..=96).contains(&name.len())
             && name

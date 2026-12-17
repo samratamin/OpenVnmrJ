@@ -153,18 +153,32 @@ and detected failure stage. The equivalent CLI is
 `rustnmrj --probe-dds HOST_INTERFACE_IPV4`. Native DDS uses domain 0 and the
 firmware's existing monitor, controller-download, and FID-upload topics.
 
-For a supported 400-MR `s2pul` experiment, set **s2pul calibration directory**
-once in Instrument Configuration. Open the saved parameter set or FID and
-type `go`. Rust compiles `d1`, `d2`, `p1`, `pw`, `rof1`, `rof2`, `nt`, and `bs`
-from the experiment and command-line assignments. This path uses an original
-six-controller H1 `s2pul` reference for the site-specific RF, receiver, and
-startup settings. It checks those settings against the saved experiment
-before any download. The supported profile uses one 1024-point float FID
-with no decoupling, interleaving, or steady-state scans. To try it in the
-simulator, use `tests/fixtures/ddr/400mr-s2pul.par` as the calibration and
-open `tests/fixtures/ddr/400mr-s2pul-mixed.par` as the experiment. Validate
-the inputs without connecting with
-`rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION`.
+Set **400-MR calibration directory** once in Instrument Configuration, open a
+saved parameter set or FID, and type `go`. The directory holds a trusted
+original six-controller `s2pul` reference for the site's startup, coarse RF
+power, and receiver settings. A parent directory with `H1` and `C13`
+subdirectories selects the appropriate calibration by the experiment's `tn`.
+The experiment's receiver settings must match the selected calibration.
+Rust generates the experiment's scan code and waveform buffers from the
+saved parameters and VNMR command-line assignments.
+
+- `s2pul` supports the two-pulse H1 sequence with adjustable delay, pulse,
+  recovery, transient, and block settings.
+- `COSY` supports absolute-value H1 COSY (`phase=1`) with one indirect axis,
+  the stock phase tables and TPPI correction, and saved `ni`, `sw1`, `d2`,
+  and `cmult`. Returned FIDs open in the existing VNMR 2D workflow.
+- Custom H1 `pulsesequence()` source can use status blocks, delays, hard and
+  `.RF`-shaped observe pulses, fixed phases or `oph`, `getval` expressions,
+  local scalar variables, and `obspwrf`. Use the configured installation or
+  user `psglib` and `shapelib` directories.
+- Stock carbon `onepul` supports proton TPPM and SPINAL. `Hseq='tppm'` and
+  `Hseq='spinal'` select the waveform. The compiler uses the saved fine
+  powers, pulse widths, and receiver delays and enforces the original
+  10% duty-cycle limit before download.
+
+`rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION [VNMR_DIRECTORY]`
+compiles and checks the inputs offline. The fixtures in `tests/fixtures/ddr`
+provide sample calibrations and saved experiments for the simulator.
 
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
@@ -174,10 +188,10 @@ receiver with fresh, non-interleaved acquisition. Use
 `rustnmrj --inspect-ddr-bundle DIRECTORY` for offline validation. `aa` waits for a terminal
 firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
-The RTPS simulator compares all six controller payloads with the original
-400-MR `s2pul` and COSY programs. It also verifies the Rust-generated `s2pul`
-buffers for a second set of pulse widths, delays, and transient counts, and
-passes the returned COSY FIDs to the Rust 2D transform.
+The RTPS simulator compares all six controller payloads and the custom
+observe and solids decoupler waveforms with original NVPSG output. It tests
+the firmware's controller-tagged abort acknowledgement, retains the first
+complete FID during a canceled COSY, and processes a complete COSY in Rust.
 
 ### Mercury-VX and Mercuryplus
 
@@ -246,9 +260,9 @@ site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
-the rest of the 400-MR compiler, native compilation for DDR and Mercury,
-further solids sequences, automated sample handling, tuning, additional
-board configurations, and qualification on a physical instrument.
+general 400-MR C PSG support, the other 2D modes and solids sequences, native
+compilation for DDR and Mercury, automated sample handling, tuning,
+additional board configurations, and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
 

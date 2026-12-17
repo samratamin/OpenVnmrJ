@@ -347,7 +347,15 @@ pub(crate) fn apply_numeric_overrides(
     source: Vec<u8>,
     changes: &BTreeMap<String, f64>,
 ) -> Result<Vec<u8>> {
-    if changes.is_empty() {
+    apply_scalar_overrides(source, changes, None)
+}
+
+pub(crate) fn apply_scalar_overrides(
+    source: Vec<u8>,
+    changes: &BTreeMap<String, f64>,
+    text_change: Option<(&str, &str)>,
+) -> Result<Vec<u8>> {
+    if changes.is_empty() && text_change.is_none() {
         return Ok(source);
     }
     let (mut text, legacy_encoding) = match String::from_utf8(source) {
@@ -366,15 +374,26 @@ pub(crate) fn apply_numeric_overrides(
             tokens.next()?;
         }
         let count = tokens.count(&name)?;
-        if let Some(value) = changes.get(&name) {
+        let replacement = if let Some(value) = changes.get(&name) {
+            Some(("1", value.to_string()))
+        } else if let Some((key, value)) = text_change.filter(|(key, _)| *key == name) {
             ensure!(
-                kind.as_deref() == Some("1") && count == 1,
-                "{name} must be a scalar numeric parameter"
+                value.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+                "Invalid text value for {key}"
+            );
+            Some(("2", format!("\"{value}\"")))
+        } else {
+            None
+        };
+        if let Some((expected_kind, value)) = replacement {
+            ensure!(
+                kind.as_deref() == Some(expected_kind) && count == 1,
+                "{name} must be a scalar parameter of the requested type"
             );
             tokens
                 .next()?
                 .with_context(|| format!("Missing current value of {name}"))?;
-            edits.push((tokens.range.clone(), value.to_string()));
+            edits.push((tokens.range.clone(), value));
         } else {
             for _ in 0..count {
                 tokens.next()?;
@@ -386,7 +405,7 @@ pub(crate) fn apply_numeric_overrides(
         }
     }
     ensure!(
-        edits.len() == changes.len(),
+        edits.len() == changes.len() + usize::from(text_change.is_some()),
         "The experiment's acquisition parameters changed after it was opened"
     );
     for (range, value) in edits.into_iter().rev() {

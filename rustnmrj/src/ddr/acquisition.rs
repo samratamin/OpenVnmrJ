@@ -27,6 +27,8 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 #[path = "timing.rs"]
 mod timing;
 
+pub(crate) use timing::editable_parameter;
+
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
 type Writer<T> = rustdds::with_key::DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
 
@@ -564,8 +566,12 @@ pub(crate) fn inspect(folder: &Path) -> Result<String> {
     Ok(describe(&Program::open(folder)?))
 }
 
-pub(crate) fn inspect_mr_experiment(procpar: &Path, reference: &Path) -> Result<String> {
-    let program = Program::from_mr_experiment(procpar, reference, &BTreeMap::new())?;
+pub(crate) fn inspect_mr_experiment(
+    procpar: &Path,
+    reference: &Path,
+    runtime: &Path,
+) -> Result<String> {
+    let program = Program::from_mr_experiment(procpar, reference, runtime, &BTreeMap::new(), None)?;
     Ok(describe(&program))
 }
 
@@ -615,9 +621,16 @@ pub(crate) fn run_mr_experiment(
     let program = Program::from_mr_experiment(
         &experiment.procpar,
         &experiment.reference,
+        &experiment.runtime,
         &experiment.edits,
+        experiment.decoupling.as_deref(),
     )?;
-    log(format!("Compiled 400-MR s2pul\n{}", describe(&program)));
+    let parameters = Parameters::load_bytes(&program.procpar)?;
+    log(format!(
+        "Compiled 400-MR {}\n{}",
+        parameters.text("seqfil").unwrap_or("experiment"),
+        describe(&program)
+    ));
     Acquisition {
         program: &program,
         folder,
@@ -631,7 +644,9 @@ pub(crate) fn run_mr_experiment(
 pub(crate) struct MrExperiment {
     pub procpar: PathBuf,
     pub reference: PathBuf,
+    pub runtime: PathBuf,
     pub edits: BTreeMap<String, f64>,
+    pub decoupling: Option<String>,
 }
 
 impl Acquisition<'_> {
@@ -888,12 +903,21 @@ impl Acquisition<'_> {
                         "DDR FID status CRC mismatch"
                     );
                     let status = FidHeader::read(&packet.data);
-                    match status.done {
-                        7 | 16 | 18 if aborting => return Ok(false),
+                    // Firmware embeds the reporting controller in the high
+                    // half of the done code (ddrphandler.c::AbortExp).
+                    let done = status.done & 0xffff;
+                    match done {
+                        7 | 16 | 18 if aborting => {
+                            (self.log)(format!(
+                                "DDR confirmed abort, status {done}, controller {:#06x}",
+                                status.done >> 16
+                            ));
+                            return Ok(false);
+                        }
                         7 | 15 | 16 | 17 | 18 => bail!(
-                            "DDR terminal status {}, error {}",
-                            status.done,
-                            status.error
+                            "DDR terminal status {done}, error {}, controller {:#06x}",
+                            status.error,
+                            status.done >> 16
                         ),
                         14 => (self.log)(format!("DDR acquisition warning {}", status.error)),
                         60 => {
@@ -1013,7 +1037,7 @@ impl FidHeader {
             transients: word(data, 8),
             points: word(data, 16),
             bytes: word(data, 20),
-            done: word(data, 36) & 0xffff,
+            done: word(data, 36),
             error: word(data, 40),
         }
     }
@@ -1065,25 +1089,8 @@ mod tests {
         }
     }
 
-    fn send_fid(writer: &Writer<DataUpload>, element: u32, points: u32, done: u32) {
-        let total_bytes = points * 4;
-        let status: Vec<_> = [
-            element,
-            0,
-            8,
-            8,
-            points,
-            total_bytes,
-            0,
-            0,
-            0,
-            done,
-            0_u32,
-            0,
-        ]
-        .into_iter()
-        .flat_map(u32::to_be_bytes)
-        .collect();
+    fn send_status(writer: &Writer<DataUpload>, fields: [u32; 12]) {
+        let status: Vec<_> = fields.into_iter().flat_map(u32::to_be_bytes).collect();
         writer
             .write(
                 DataUpload {
@@ -1097,7 +1104,28 @@ mod tests {
                 None,
             )
             .unwrap();
-        if done == 11 {
+    }
+
+    fn send_fid(writer: &Writer<DataUpload>, element: u32, points: u32, transients: u32) {
+        let total_bytes = points * 4;
+        send_status(
+            writer,
+            [
+                element,
+                0,
+                transients,
+                transients,
+                points,
+                total_bytes,
+                0,
+                0,
+                0,
+                11,
+                0,
+                0,
+            ],
+        );
+        {
             let mut values: Vec<_> = [42.0_f32 + (element - 1) as f32, 1.5, -1.0, -0.25]
                 .into_iter()
                 .flat_map(f32::to_be_bytes)
@@ -1130,15 +1158,26 @@ mod tests {
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-cosy-five.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hostshape.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
         ] {
-            let cosy = fixture_name == "400mr-cosy.par";
-            let rust_psg = fixture_name == "400mr-s2pul-mixed.par";
+            let rust_psg = domain == 0;
+            let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
+            let is_solid = fixture_name.starts_with("400mr-onepul");
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
             let original = fixtures.join(fixture_name);
             let (source, nodes, points, elements) = if family == ConsoleFamily::Mr {
-                let (points, elements) = if cosy { (128, 3) } else { (1024, 1) };
+                let (points, elements) = match fixture_name {
+                    "400mr-cosy.par" => (128, 3),
+                    "400mr-cosy-five.par" => (1024, 5),
+                    _ => (1024, 1),
+                };
                 (
                     original.as_path(),
                     &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
@@ -1170,7 +1209,19 @@ mod tests {
                     offset = end;
                 }
                 assert_eq!(offset, acquisition.len());
+                let waveform = source.join(format!("run.ps.pat.{node}"));
+                if waveform.is_file() {
+                    for record in decode_records(&fs::read(waveform).unwrap()).unwrap() {
+                        assert_eq!(record.kind, 3);
+                        expected.insert(
+                            (node.to_owned(), format!("p{}", record.number)),
+                            record.bytes,
+                        );
+                    }
+                }
             }
+            let saved = Parameters::open(&source.join("procpar")).unwrap();
+            let transients = saved.number("nt").unwrap() as u32;
             let destination = tempfile::tempdir().unwrap();
             let canceled = Arc::new(AtomicBool::new(false));
             let request_abort = canceled.clone();
@@ -1239,6 +1290,7 @@ mod tests {
                 let mut running = false;
                 let mut ended = false;
                 let mut sent = false;
+                let mut aborted = false;
                 let mut operations = 0i16;
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while Instant::now() < deadline {
@@ -1278,13 +1330,15 @@ mod tests {
                                     assert!(recipients.contains(node));
                                     let label = message.label;
                                     let suffix = &label["rn000000000000".len()..];
-                                    let (sequence, ack_interval) = match suffix {
-                                        "lc0" | "f0" => (1, 1),
-                                        "f1" => (1, 50),
-                                        "f2" => (2, 50),
-                                        "f3" => (3, 50),
-                                        _ => panic!("Unexpected firmware buffer {label}"),
-                                    };
+                                    assert!(
+                                        expected
+                                            .contains_key(&(node.to_owned(), suffix.to_owned()))
+                                    );
+                                    let (sequence, ack_interval) = suffix
+                                        .strip_prefix('f')
+                                        .and_then(|number| number.parse::<u32>().ok())
+                                        .filter(|number| *number > 0)
+                                        .map_or((1, 1), |number| (number, 50));
                                     assert_eq!(
                                         (message.sequence, message.ack_interval),
                                         (sequence, ack_interval)
@@ -1309,6 +1363,7 @@ mod tests {
                                 ready = true;
                             }
                             20 => {
+                                assert_eq!(aborted, abort);
                                 ended = true;
                                 running = false;
                             }
@@ -1345,17 +1400,26 @@ mod tests {
                                 running = true;
                             }
                             4 => {
-                                assert!(running && sent && abort);
-                                send_fid(&data, 2, points, 16);
+                                assert!(running && sent && abort && !aborted);
+                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (0, 0, 0));
+                                assert!(cmd.msgstr.is_empty());
+                                // upLink.c::sendExceptionUp uses elemId=-1. The DDR
+                                // exception handler includes master1 in the high half.
+                                send_status(
+                                    &data,
+                                    [u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0x0001_0010, 16, 0],
+                                );
+                                aborted = true;
+                                running = false;
                             }
                             other => panic!("Unexpected monitor command {other}"),
                         }
                     }
                     if ready && running && complete.len() == nodes.len() && !sent {
-                        send_fid(&data, 1, points, 11);
+                        send_fid(&data, 1, points, transients);
                         if !abort {
                             for element in 2..=elements as u32 {
-                                send_fid(&data, element, points, 11);
+                                send_fid(&data, element, points, transients);
                             }
                         }
                         sent = true;
@@ -1374,28 +1438,66 @@ mod tests {
             };
             let result = if rust_psg {
                 use crate::inova::acquisition::{Event, Job, Source};
+                let (procpar, edited, decoupling): (&str, &[&str], Option<&str>) =
+                    match fixture_name {
+                        "400mr-s2pul-mixed.par" => (
+                            "400mr-s2pul.par",
+                            &["d1", "d2", "nt", "pw", "p1", "rof1", "rof2"],
+                            None,
+                        ),
+                        "400mr-cosy-five.par" => (
+                            "400mr-cosy-native.par",
+                            &[
+                                "nt", "bs", "d1", "d2", "ni", "sw1", "cmult", "pw", "rof1", "rof2",
+                            ],
+                            None,
+                        ),
+                        "400mr-onepul-spinal.par" => (
+                            "400mr-onepul-tppm.par",
+                            &[
+                                "nt",
+                                "bs",
+                                "d1",
+                                "pwX90",
+                                "aX90",
+                                "aHspinal",
+                                "pwHspinal",
+                                "phHspinal",
+                                "rd",
+                                "ad",
+                            ],
+                            Some("spinal"),
+                        ),
+                        _ => (fixture_name, &[], None),
+                    };
                 let job = Job::start(
                     Ipv4Addr::LOCALHOST,
                     family,
                     Source::MrExperiment(MrExperiment {
-                        procpar: fixtures.join("400mr-s2pul.par/procpar"),
-                        reference: fixtures.join("400mr-s2pul.par"),
-                        edits: BTreeMap::from([
-                            ("d1".into(), 0.43),
-                            ("d2".into(), 0.016),
-                            ("nt".into(), 24.0),
-                            ("pw".into(), 14.0),
-                            ("p1".into(), 10.0),
-                            ("rof1".into(), 8.0),
-                            ("rof2".into(), 12.0),
-                        ]),
+                        procpar: fixtures.join(procpar).join("procpar"),
+                        reference: fixtures.join(if is_solid {
+                            "400mr-carbon-cal.par"
+                        } else {
+                            "400mr-s2pul.par"
+                        }),
+                        runtime: fixtures.clone(),
+                        edits: edited
+                            .iter()
+                            .map(|&name| (name.to_owned(), saved.number(name).unwrap()))
+                            .collect(),
+                        decoupling: decoupling.map(str::to_owned),
                     }),
                     destination.path().into(),
                 );
                 loop {
                     match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
                         Event::Complete(result) => break result,
-                        Event::Progress(text) => log(text),
+                        Event::Progress(text) => {
+                            if abort && text.starts_with("Saved DDR FID 1") {
+                                assert!(job.abort());
+                            }
+                            log(text);
+                        }
                         Event::Status(_) => {}
                     }
                 }
@@ -1425,7 +1527,8 @@ mod tests {
                 if abort { 1 } else { elements as u64 }
             );
             assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
-            if rust_psg {
+            assert_eq!(dataset.trace(0).unwrap().transients, transients as i32);
+            if edited_s2pul {
                 assert_eq!(dataset.params.number("nt"), Some(24.0));
                 assert_eq!(dataset.params.number("p1"), Some(10.0));
                 let log = fs::read_dir(destination.path().join("logs"))
@@ -1440,7 +1543,7 @@ mod tests {
                         .contains("Compiled 400-MR s2pul")
                 );
             }
-            if cosy {
+            if !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
                 let spectrum = crate::two_d::transform(
                     &dataset,

@@ -1,23 +1,45 @@
-// 400-MR s2pul scan code for a calibrated two-channel, six-controller profile.
+// 400-MR scan code for a calibrated two-channel, six-controller profile.
 // Opcodes and FIFO word formats follow nvpsg/ACode32.h, Controller.cpp,
 // RFController.cpp and nvacq/A32Interp.c. Startup calibration remains opaque.
 use super::{COMBO_BYTES, Program, Record, acquisition_timeout, read};
-use crate::fid::{Parameters, apply_numeric_overrides};
+use crate::fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};
+
+#[path = "pattern.rs"]
+mod pattern;
+#[path = "sequence.rs"]
+mod sequence;
+#[path = "solids.rs"]
+mod solids;
+use pattern::Patterns;
+use sequence::{Element, Event, Sequence};
 
 const CONTROLLERS: [&str; 6] = ["ddr1", "lock1", "master1", "pfg1", "rf1", "rf2"];
 const TIMING_PARAMETERS: [&str; 8] = ["d1", "d2", "p1", "pw", "rof1", "rof2", "nt", "bs"];
 const PATH_PARAMETERS: [&str; 4] = ["goid", "exppath", "appdirs", "file"];
+const PROCESSING_PARAMETERS: &[&str] = &[
+    "pslabel", "proc", "proc1", "fn", "fn1", "rp", "rp1", "lp", "lp1", "lb", "lb1", "sb", "sb1",
+    "sbs", "sbs1", "gf", "gf1", "gfs", "gfs1", "awc", "awc1", "wtfile", "wtfile1", "lsfid",
+    "lsfid1", "phfid", "phfid1", "fpmult", "fpmult1", "lpalg1", "lpopt1", "lpfilt1", "lpnupts1",
+    "strtlp1", "strtext1", "lpext1",
+];
 const CLOCK: f64 = 80_000_000.0;
 const TIMER_LIMIT: u64 = 0x0400_0000;
 const DURATION: u32 = 0x8400_0000;
 const DLOAD: u32 = 0xacd0_0006;
+const EXECUTEPATTERN: u32 = 0xacd0_0008;
 const BIGDELAY: u32 = 0xacd0_000e;
 const INITSCAN: u32 = 0xacd0_00c8;
 const NEXTSCAN: u32 = 0xacd0_00c9;
 const ENDOFSCAN: u32 = 0xacd0_00ca;
 const INITDDR: u32 = 0xacd0_00d2;
+const NEXTSCANDDR: u32 = 0xacd0_00d4;
+const NEXTCODESET: u32 = 0xacd0_00cb;
+const RTINIT: u32 = 0xacd0_0067;
+const ID2: u32 = 23;
+const IFZERO: u32 = 0xacd0_0087;
+const ENDIFZERO: u32 = 0xacd0_0089;
 const VPHASECQ: u32 = 0xacd0_0131;
 const PHASE_OPH: u32 = 13;
 const PHASE_ZERO: u32 = 26;
@@ -25,22 +47,59 @@ const DDR_DATA_BYTES: u32 = 0x0400_0000;
 const DATA_DOUBLE: u32 = 2;
 const DATA_PACK: u32 = 4;
 
+pub(crate) fn editable_parameter(name: &str) -> bool {
+    crate::psg::editable_parameter(name)
+        || matches!(
+            name,
+            "aX90"
+                | "pwX90"
+                | "rd"
+                | "ad"
+                | "aHtppm"
+                | "pwHtppm"
+                | "phHtppm"
+                | "aHspinal"
+                | "pwHspinal"
+                | "phHspinal"
+        )
+}
+
 impl Program {
     pub(super) fn from_mr_experiment(
         procpar: &Path,
         reference: &Path,
+        runtime: &Path,
         edits: &BTreeMap<String, f64>,
+        decoupling: Option<&str>,
     ) -> Result<Self> {
-        let mut program = Self::open(reference).with_context(|| {
+        let bytes = read(procpar, 8 * 1024 * 1024)?;
+        let mut bytes =
+            apply_scalar_overrides(bytes, edits, decoupling.map(|mode| ("Hseq", mode)))?;
+        let mut params = Parameters::load_bytes(&bytes)?;
+        let nucleus = params
+            .text("tn")
+            .filter(|name| matches!(*name, "H1" | "C13"))
+            .context("400-MR requires an H1 or C13 observe calibration")?;
+        let reference = if reference.join("procpar").is_file() {
+            reference.to_path_buf()
+        } else {
+            reference.join(nucleus)
+        };
+        let mut program = Self::open(&reference).with_context(|| {
             format!(
                 "Open the 400-MR s2pul calibration at {}",
                 reference.display()
             )
         })?;
         let calibrated_params = Parameters::load_bytes(&program.procpar)?;
-        let bytes = read(procpar, 8 * 1024 * 1024)?;
-        let bytes = apply_numeric_overrides(bytes, edits)?;
-        let params = Parameters::load_bytes(&bytes)?;
+        let sequence = Sequence::open(&params, runtime)?;
+        let count = sequence.count();
+        if count > 1 {
+            let dimensions =
+                ["arraydim", "acqcycles"].map(|name| (name.to_owned(), f64::from(count)));
+            bytes = apply_numeric_overrides(bytes, &BTreeMap::from(dimensions))?;
+            params = Parameters::load_bytes(&bytes)?;
+        }
         ensure!(
             program
                 .controllers
@@ -48,10 +107,11 @@ impl Program {
                 .map(String::as_str)
                 .eq(CONTROLLERS)
                 && program.elements == 1
-                && program.points == 1024
                 && program.width == 4
                 && calibrated_params.text("seqfil") == Some("s2pul")
-                && calibrated_params.text("tn") == Some("H1")
+                && (calibrated_params.text("tn") == Some("H1")
+                    || matches!(sequence, Sequence::Onepul)
+                        && calibrated_params.text("tn") == Some("C13"))
                 && calibrated_params.text("rfchannel") == Some("12")
                 && calibrated_params.text("dm") == Some("nnn")
                 && calibrated_params.text("hs") == Some("nn")
@@ -60,27 +120,33 @@ impl Program {
                 && calibrated_params.number("ss") == Some(0.0)
                 && calibrated_params.number("p1") == Some(0.0)
                 && calibrated_params.number("d2") == Some(0.0),
-            "The Rust 400-MR compiler requires a six-controller H1 s2pul reference with one 1024-point float FID, no prep pulse, and no decoupling"
+            "The Rust 400-MR compiler requires a six-controller s2pul calibration with one float FID, no prep pulse, and no decoupling"
         );
-        verify_parameters(&calibrated_params, &params)?;
+        verify_parameters(&calibrated_params, &params, &sequence)?;
         let calibrated = Scan::from_parameters(&calibrated_params)?;
         let scan = Scan::from_parameters(&params)?;
         ensure!(
             (4..TIMER_LIMIT).contains(&calibrated.d1),
             "Use a 400-MR s2pul calibration with a single FIFO delay word for d1"
         );
+        let mut patterns = Patterns::default();
+        let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        let mut code_bytes = 0;
 
         for (node, records) in &mut program.controllers {
-            for record in records {
+            let mut compiled = Vec::with_capacity(elements.len());
+            for record in records.iter_mut() {
                 match (node.as_str(), record.kind, record.number) {
                     (_, 1, 0) => record.replace_words(|words| {
                         ensure!(
                             words.get(1) == Some(&calibrated.nt)
-                                && words.get(14) == Some(&calibrated.active_bs),
+                                && words.get(14) == Some(&calibrated.active_bs)
+                                && words.get(ID2 as usize) == Some(&0),
                             "400-MR low-core scan counts differ from the calibration procpar"
                         );
                         words[1] = scan.nt;
                         words[14] = scan.active_bs;
+                        words[ID2 as usize] = count - 1;
                         Ok(())
                     }),
                     ("ddr1", 2, 0) => record.replace_words(|words| {
@@ -89,7 +155,7 @@ impl Program {
                         let complex_points = program.points / 2;
                         let bytes_per_pair = if mode & DATA_DOUBLE == 0 { 8 } else { 16 };
                         let max_buffers = DDR_DATA_BYTES / bytes_per_pair / complex_points;
-                        let buffers = calibrated.receiver_buffers(max_buffers);
+                        let buffers = calibrated.receiver_buffers(max_buffers, 1);
                         ensure!(
                             words[init + 1] == 42
                                 && words[init + 2] == 1
@@ -101,13 +167,43 @@ impl Program {
                                 && words[init + 11] == complex_points,
                             "400-MR receiver layout disagrees with the calibrated buffers"
                         );
-                        words[init + 3] = scan.receiver_buffers(max_buffers);
-                        words[init + 10] = scan.receiver_buffers(max_buffers);
+                        words[init + 2] = count;
+                        words[init + 3] = scan.receiver_buffers(max_buffers, count);
+                        words[init + 10] = words[init + 3];
                         Ok(())
                     }),
-                    (_, 2, 1) => record.replace_words(|words| {
-                        scan.generate(node, words, &calibrated, program.points)
-                    }),
+                    (_, 2, 1) => {
+                        for (index, element) in elements.iter().enumerate() {
+                            let mut code = record.clone();
+                            let number = index as u32 + 1;
+                            code.number = number;
+                            code.bytes[..4]
+                                .copy_from_slice(&((code.kind << 28) | code.number).to_be_bytes());
+                            code.replace_words(|words| {
+                                scan.generate(
+                                    node,
+                                    words,
+                                    &calibrated,
+                                    program.points,
+                                    ScanElement {
+                                        number,
+                                        count,
+                                        element,
+                                    },
+                                )
+                            })
+                            .with_context(|| {
+                                format!("Compile 400-MR controller {node}, FID {number}")
+                            })?;
+                            code_bytes += code.bytes.len();
+                            ensure!(
+                                code_bytes <= super::MAX_ASSET,
+                                "400-MR controller code exceeds the download size limit"
+                            );
+                            compiled.push(code);
+                        }
+                        Ok(())
+                    }
                     (_, 2, 0) => Ok(()),
                     _ => anyhow::bail!("Unexpected 400-MR s2pul waveform, table, or array buffer"),
                 }
@@ -115,16 +211,61 @@ impl Program {
                     format!("400-MR {node} buffer {}:{}", record.kind, record.number)
                 })?;
             }
+            records.retain(|record| (record.kind, record.number) != (2, 1));
+            records.extend(compiled);
+        }
+        let observe = program
+            .controllers
+            .get_mut("rf1")
+            .context("Missing 400-MR observe controller")?;
+        let start = observe
+            .iter()
+            .position(|record| (record.kind, record.number) == (2, 1))
+            .context("Missing 400-MR observe scan code")?;
+        observe.splice(start..start, patterns.into_records());
+        if let Some(solid) = &elements[0].solid {
+            let decoupler = program
+                .controllers
+                .get_mut("rf2")
+                .context("Missing 400-MR decoupler controller")?;
+            let start = decoupler
+                .iter()
+                .position(|record| (record.kind, record.number) == (2, 1))
+                .context("Missing 400-MR decoupler scan code")?;
+            decoupler.insert(start, solid.pattern());
         }
         program.procpar = bytes;
-        program.timeout = acquisition_timeout(&params, scan.nt);
+        program.elements = count;
+        let scan_time: f64 = elements
+            .iter()
+            .map(|element| {
+                element.solid.as_ref().map_or_else(
+                    || element.events.iter().map(Event::seconds).sum(),
+                    solids::Onepul::seconds,
+                )
+            })
+            .sum();
+        let receiver_time = f64::from(count) * params.number("at").unwrap_or_default();
+        let estimate = std::time::Duration::from_secs_f64(
+            (120.0 + f64::from(scan.nt) * (scan_time + receiver_time)).clamp(120.0, 86_400.0),
+        );
+        program.timeout = acquisition_timeout(&params, scan.nt).max(estimate);
         Ok(program)
     }
 }
 
-fn verify_parameters(reference: &Parameters, requested: &Parameters) -> Result<()> {
+fn verify_parameters(
+    reference: &Parameters,
+    requested: &Parameters,
+    sequence: &Sequence,
+) -> Result<()> {
+    let independent = |name: &str| {
+        PATH_PARAMETERS.contains(&name)
+            || PROCESSING_PARAMETERS.contains(&name)
+            || sequence.allows_parameter(name)
+    };
     for (name, expected) in reference.iter() {
-        if PATH_PARAMETERS.contains(&name) {
+        if independent(name) {
             continue;
         }
         let actual = requested
@@ -153,11 +294,17 @@ fn verify_parameters(reference: &Parameters, requested: &Parameters) -> Result<(
     }
     if let Some((name, _)) = requested
         .iter()
-        .find(|(name, _)| !PATH_PARAMETERS.contains(name) && reference.values(name).is_none())
+        .find(|(name, _)| !independent(name) && reference.values(name).is_none())
     {
         anyhow::bail!("400-MR setting {name} is missing from the s2pul calibration");
     }
     Ok(())
+}
+
+struct ScanElement<'a> {
+    number: u32,
+    count: u32,
+    element: &'a Element,
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +317,7 @@ struct Scan {
     rof2: u64,
     nt: u32,
     active_bs: u32,
+    phase_cycle: u32,
 }
 
 impl Scan {
@@ -214,6 +362,11 @@ impl Scan {
             rof2: pulse("rof2", false)?,
             nt: integer("nt", 1.0, 32_767.0)?,
             active_bs: if params.is_active("bs") { bs } else { 0 },
+            phase_cycle: match params.text("cp") {
+                Some("y") => 0,
+                Some("n") => 1,
+                _ => anyhow::bail!("Missing 400-MR phase cycle parameter cp"),
+            },
         })
     }
 
@@ -221,14 +374,15 @@ impl Scan {
         self.active_bs.min(self.nt)
     }
 
-    fn receiver_buffers(self, max_buffers: u32) -> u32 {
+    fn receiver_buffers(self, max_buffers: u32, elements: u32) -> u32 {
         // DDRController::findMaxBufs for one FID, bounded by DDR_DATA_SIZE.
         let block = self.block();
-        if block == 0 {
+        let per_element = if block == 0 {
             1
         } else {
-            self.nt.div_ceil(block).min(max_buffers)
-        }
+            self.nt.div_ceil(block)
+        };
+        elements.saturating_mul(per_element).min(max_buffers)
     }
 
     fn pulse_window(self, pulse: u64) -> u64 {
@@ -241,14 +395,22 @@ impl Scan {
         words: &mut Vec<u32>,
         original: &Self,
         points: u32,
+        scan: ScanElement<'_>,
     ) -> Result<()> {
         let init = opcode(words, INITSCAN, 5)?;
         let next = opcode(words, NEXTSCAN, 5)?;
-        let end = opcode(words, ENDOFSCAN, 5)?;
+        let end = opcode(words, ENDOFSCAN, 8)?;
         ensure!(
             init < next
                 && next + 6 <= end
-                && words[init + 1..init + 6] == [points, original.nt, 0, original.block(), 0]
+                && words[init + 1..init + 6]
+                    == [
+                        points,
+                        original.nt,
+                        0,
+                        original.block(),
+                        original.phase_cycle
+                    ]
                 && words[next + 1..next + 6] == [points, original.nt, 0, original.block(), 1]
                 && words[end + 1..end + 4] == [0, original.nt, original.block()],
             "400-MR scan operands differ from the calibration"
@@ -257,95 +419,214 @@ impl Scan {
         words[init + 4] = self.block();
         words[next + 2] = self.nt;
         words[next + 4] = self.block();
+        words[next + 5] = scan.number;
         words[end + 2] = self.nt;
         words[end + 3] = self.block();
-        let mut fifo = Fifo::default();
+        if scan.number < scan.count {
+            words.splice(end + 9.., [NEXTCODESET]);
+        }
+
         let start = next + 6;
-        if node == "lock1" {
-            ensure!(start == end, "Unexpected timing instructions on the lock");
+        if let Some(solid) = &scan.element.solid {
+            ensure!(
+                words[end + 5..end + 9] == [0x206, 2, 2, 0],
+                "Unexpected carbon controller enable mask"
+            );
+            words[end + 7] = 6;
+            if matches!(node, "rf1" | "rf2") {
+                let offset = end + 14;
+                let gate = if node == "rf1" {
+                    0x0802_9000
+                } else {
+                    0x0802_8000
+                };
+                ensure!(
+                    words.get(offset) == Some(&gate),
+                    "Unexpected 400-MR final amplifier gate"
+                );
+                words[offset] = gate & !0x0002_0000;
+            }
+            let instructions = solid.instructions(node, &words[start..end])?;
+            words.splice(start..end, instructions);
             return Ok(());
         }
-        let (reference, after) = dload(words, start)?;
-        fifo.delay(self.d1);
-        let after = if node == "rf1" {
-            self.observe_rf(words, reference, after, original, &mut fifo)?
+        if node == "lock1" {
+            ensure!(start == end, "Unexpected timing instructions on the lock");
+            words.splice(start..start, scan.element.phase_code.iter().copied());
         } else {
-            let reference_timing = [
-                DURATION | original.d1 as u32,
-                DURATION | original.pulse_window(original.pw) as u32,
-            ];
-            let expected = if node == "ddr1" { 2 } else { 3 };
-            ensure!(
-                reference.len() == expected && reference.starts_with(&reference_timing),
-                "Unexpected 400-MR synchronized pulse timing"
-            );
-            if self.p1 > 0 {
-                fifo.delay(self.pulse_window(self.p1));
-            }
-            fifo.delay(self.d2);
-            fifo.delay(self.pulse_window(self.pw));
-            fifo.pending.extend_from_slice(&reference[2..]);
-            after
-        };
-        ensure!(after <= end, "400-MR timing overlaps the end of scan");
-        fifo.flush();
-        words.splice(start..after, fifo.code);
+            let (reference, after) = dload(words, start)?;
+            let mut fifo = Fifo {
+                code: scan.element.phase_code.clone(),
+                ..Fifo::default()
+            };
+            let after = if node == "rf1" {
+                observe_rf(words, reference, after, original, scan.element, &mut fifo)?
+            } else {
+                passive_timing(node, reference, original, scan.element, &mut fifo)?;
+                if node == "ddr1" {
+                    ensure!(
+                        words.get(after..after + 3) == Some(&[NEXTSCANDDR, 9, 1]),
+                        "400-MR DDR scan receiver index differs from the calibration"
+                    );
+                    words[after + 2] = scan.number;
+                }
+                after
+            };
+            ensure!(after <= end, "400-MR timing overlaps the end of scan");
+            fifo.flush();
+            words.splice(start..after, fifo.code);
+        }
+
+        if scan.count > 1 {
+            self.prepare_increment(node, words, init, next, scan.number, original.d1)?;
+        }
         Ok(())
     }
 
-    fn observe_rf(
+    fn prepare_increment(
         self,
-        words: &[u32],
-        prefix: &[u32],
-        phase: usize,
-        original: &Self,
-        fifo: &mut Fifo,
-    ) -> Result<usize> {
-        ensure!(
-            prefix == [DURATION | original.d1 as u32, 0x0803_9039]
-                && words.get(phase..phase + 2) == Some(&[VPHASECQ, PHASE_OPH]),
-            "Unexpected 400-MR observe channel gate or phase setup"
-        );
-        let (pulse, after) = dload(words, phase + 2)?;
-        ensure!(
-            pulse.len() == 12
-                && pulse[0] == DURATION | original.rof1 as u32
-                && pulse[2] == DURATION | original.pw as u32
-                && pulse[4] == DURATION | original.rof2 as u32
-                && pulse[1] == 0x0800_6006
-                && pulse[3] == 0x0800_6000
-                && pulse[5..10]
-                    == [
-                        0x1000_0000,
-                        0x1800_ffff,
-                        0x0802_9000,
-                        0x0802_f000,
-                        0x0801_0000
-                    ]
-                && pulse[10] & 0xfc00_0000 == DURATION
-                && pulse[11] == 0x0801_0010,
-            "Unexpected 400-MR observe pulse or receiver gate layout"
-        );
-        let transmit = |width, fifo: &mut Fifo| {
-            fifo.delay(self.rof1);
-            fifo.pending.push(pulse[1]);
-            fifo.delay(width);
-            fifo.pending.push(pulse[3]);
-            fifo.delay(self.rof2);
-            fifo.pending.extend_from_slice(&pulse[5..8]);
-        };
-        if self.p1 > 0 {
-            fifo.pending.push(prefix[1]);
-            fifo.phase(PHASE_ZERO);
-            transmit(self.p1, fifo);
+        node: &str,
+        words: &mut Vec<u32>,
+        init: usize,
+        next: usize,
+        number: u32,
+        calibrated_d1: u64,
+    ) -> Result<()> {
+        if number > 1 {
+            let sync: &[u32] = if node == "master1" {
+                &[0xacd0_0207, 320, 0]
+            } else {
+                &[0xacd0_0004, 320]
+            };
+            ensure!(
+                &words[..init] == sync,
+                "Unexpected 400-MR first-FID system sync"
+            );
+            if node != "lock1" {
+                // Subsequent array elements run the same calibrated setup,
+                // without the first-element restore delay inside ifzero(5).
+                let branch = opcode(&words[..next], IFZERO, 4)?;
+                ensure!(
+                    words[branch..next]
+                        == [
+                            IFZERO,
+                            5,
+                            0,
+                            3,
+                            3,
+                            DLOAD,
+                            1,
+                            DURATION | calibrated_d1 as u32,
+                            ENDIFZERO,
+                            5
+                        ],
+                    "Unexpected 400-MR first-FID restore delay"
+                );
+                words.splice(branch + 3..branch + 8, [0, 0]);
+            }
+            words.drain(..init);
         }
-        fifo.delay(self.d2);
-        fifo.pending.push(prefix[1]);
-        fifo.phase(PHASE_OPH);
-        transmit(self.pw, fifo);
-        fifo.pending.extend_from_slice(&pulse[8..]);
-        Ok(after)
+        words.splice(..0, [RTINIT, number - 1, ID2]);
+        Ok(())
     }
+}
+
+fn passive_timing(
+    node: &str,
+    reference: &[u32],
+    original: &Scan,
+    element: &Element,
+    fifo: &mut Fifo,
+) -> Result<()> {
+    let reference_timing = [
+        DURATION | original.d1 as u32,
+        DURATION | original.pulse_window(original.pw) as u32,
+    ];
+    let expected = if node == "ddr1" { 2 } else { 3 };
+    ensure!(
+        reference.len() == expected && reference.starts_with(&reference_timing),
+        "Unexpected 400-MR synchronized pulse timing"
+    );
+    for event in &element.events {
+        match *event {
+            Event::Delay(ticks) => fifo.delay(ticks),
+            Event::Pulse {
+                width,
+                before,
+                after,
+                ..
+            } => fifo.delay(before + width + after),
+            Event::FinePower(_) => {}
+        }
+    }
+    fifo.pending.extend_from_slice(&reference[2..]);
+    Ok(())
+}
+
+fn observe_rf(
+    words: &[u32],
+    prefix: &[u32],
+    phase: usize,
+    original: &Scan,
+    element: &Element,
+    fifo: &mut Fifo,
+) -> Result<usize> {
+    ensure!(
+        prefix == [DURATION | original.d1 as u32, 0x0803_9039]
+            && words.get(phase..phase + 2) == Some(&[VPHASECQ, PHASE_OPH]),
+        "Unexpected 400-MR observe channel gate or phase setup"
+    );
+    let (pulse, after) = dload(words, phase + 2)?;
+    ensure!(
+        pulse.len() == 12
+            && pulse[0] == DURATION | original.rof1 as u32
+            && pulse[2] == DURATION | original.pw as u32
+            && pulse[4] == DURATION | original.rof2 as u32
+            && pulse[1] == 0x0800_6006
+            && pulse[3] == 0x0800_6000
+            && pulse[5..10]
+                == [
+                    0x1000_0000,
+                    0x1800_ffff,
+                    0x0802_9000,
+                    0x0802_f000,
+                    0x0801_0000
+                ]
+            && pulse[10] & 0xfc00_0000 == DURATION
+            && pulse[11] == 0x0801_0010,
+        "Unexpected 400-MR observe pulse or receiver gate layout"
+    );
+    for event in &element.events {
+        match *event {
+            Event::Delay(ticks) => fifo.delay(ticks),
+            Event::FinePower(bits) => fifo.pending.push(0x1c00_0000 | bits),
+            Event::Pulse {
+                width,
+                before,
+                after,
+                phase,
+                ref shape,
+            } => {
+                fifo.pending.push(prefix[1]);
+                fifo.phase(phase);
+                fifo.delay(before);
+                fifo.pending.push(pulse[1]);
+                if let Some(shape) = shape {
+                    // Latch on the first waveform state rather than its duration word.
+                    fifo.pending.push(0x0400_0000 | shape.state_ticks);
+                    fifo.flush();
+                    fifo.code.extend([EXECUTEPATTERN, shape.id]);
+                } else {
+                    fifo.delay(width);
+                }
+                fifo.pending.push(pulse[3]);
+                fifo.delay(after);
+                fifo.pending.extend_from_slice(&pulse[5..8]);
+            }
+        }
+    }
+    fifo.pending.extend_from_slice(&pulse[8..]);
+    Ok(after)
 }
 
 fn delay_ticks(seconds: f64) -> u64 {
@@ -452,18 +733,31 @@ mod tests {
 
     #[test]
     fn compiles_400mr_scan_timing_and_receiver_counts_like_original_psg() {
-        let calibration = fixture("400mr-s2pul.par");
         for case in [
             "400mr-s2pul.par",
             "400mr-s2pul-mixed.par",
             "400mr-s2pul-long.par",
+            "400mr-cosy-native.par",
+            "400mr-cosy.par",
+            "400mr-cosy-five.par",
+            "400mr-hostecho.par",
+            "400mr-hostshape.par",
+            "400mr-onepul-tppm.par",
+            "400mr-onepul-spinal.par",
         ] {
+            let calibration = fixture(match case {
+                "400mr-cosy.par" => "400mr-128-cal.par",
+                "400mr-onepul-tppm.par" | "400mr-onepul-spinal.par" => "400mr-carbon-cal.par",
+                _ => "400mr-s2pul.par",
+            });
             let experiment = fixture(case);
             let original = Program::open(&experiment).unwrap();
             let compiled = Program::from_mr_experiment(
                 &experiment.join("procpar"),
                 &calibration,
+                &fixture(""),
                 &BTreeMap::new(),
+                None,
             )
             .unwrap();
             assert_eq!(original.procpar, compiled.procpar);
@@ -494,15 +788,34 @@ mod tests {
         let procpar = calibration.join("procpar");
         for (parameter, value) in [("tpwr", 46.0), ("gain", 2.0), ("arraydim", 3.0)] {
             let changes = BTreeMap::from([(parameter.to_owned(), value)]);
-            let error = Program::from_mr_experiment(&procpar, &calibration, &changes)
-                .err()
-                .expect("acquisition with changed calibration should fail");
+            let error =
+                Program::from_mr_experiment(&procpar, &calibration, &fixture(""), &changes, None)
+                    .err()
+                    .expect("acquisition with changed calibration should fail");
             assert!(
                 error
                     .to_string()
                     .contains(&format!("setting {parameter} differs")),
                 "{error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_400mr_solids_power_and_duty_violations_before_dds() {
+        let calibration = fixture("400mr-carbon-cal.par");
+        let procpar = fixture("400mr-onepul-tppm.par").join("procpar");
+        for (name, value, message) in [
+            ("d1", 0.1, "above the original 10% limit"),
+            ("aHtppm", 4096.0, "solids aHtppm"),
+            ("tpwr", 46.0, "setting tpwr differs"),
+        ] {
+            let edits = BTreeMap::from([(name.to_owned(), value)]);
+            let error =
+                Program::from_mr_experiment(&procpar, &calibration, &fixture(""), &edits, None)
+                    .err()
+                    .expect("unsafe or uncalibrated solids setting should fail");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
         }
     }
 }
