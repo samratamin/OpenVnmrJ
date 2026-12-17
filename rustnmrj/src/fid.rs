@@ -1,0 +1,454 @@
+use anyhow::{Context, Result, bail, ensure};
+use rustfft::{FftPlanner, num_complex::Complex32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+const DATA: u16 = 0x01;
+const SPECTRUM: u16 = 0x02;
+const FLOAT: u16 = 0x08;
+const COMPLEX: u16 = 0x10;
+const HYPERCOMPLEX: u16 = 0x20;
+const FILE_HEADER_BYTES: u64 = 32;
+const BLOCK_HEADER_BYTES: u64 = 28;
+const MAX_ELEMENTS: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct Dataset {
+    pub directory: PathBuf,
+    pub data_path: PathBuf,
+    pub params: Parameters,
+    pub metadata_error: Option<String>,
+    pub header: Header,
+}
+
+#[derive(Debug)]
+pub struct Header {
+    pub blocks: u64,
+    pub traces_per_block: u64,
+    elements: u64,
+    element_bytes: u64,
+    trace_bytes: u64,
+    block_bytes: u64,
+    headers_per_block: u64,
+    pub status: u16,
+}
+
+pub struct Trace {
+    pub points: Vec<Complex32>,
+    pub complex: bool,
+    pub transients: i32,
+    pub scale: i16,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Parameters {
+    values: BTreeMap<String, Vec<String>>,
+    active: BTreeSet<String>,
+    strings: BTreeSet<String>,
+}
+
+fn i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+impl Header {
+    fn read(file: &mut File) -> Result<Self> {
+        let mut bytes = [0; FILE_HEADER_BYTES as usize];
+        file.read_exact(&mut bytes)
+            .context("Reading the VNMR file header")?;
+        let positive = |offset| -> Result<u64> {
+            let value = i32_at(&bytes, offset);
+            ensure!(
+                value > 0,
+                "Invalid VNMR header value {value} at byte {offset}"
+            );
+            Ok(value as u64)
+        };
+        let header = Self {
+            blocks: positive(0)?,
+            traces_per_block: positive(4)?,
+            elements: positive(8)?,
+            element_bytes: positive(12)?,
+            trace_bytes: positive(16)?,
+            block_bytes: positive(20)?,
+            status: u16_at(&bytes, 26),
+            headers_per_block: (i32_at(&bytes, 28) as u32 & 0x0f) as u64,
+        };
+        ensure!(header.headers_per_block > 0, "Missing VNMR block headers");
+        ensure!(
+            matches!(header.element_bytes, 2 | 4),
+            "Unsupported element width"
+        );
+        ensure!(
+            header.elements <= MAX_ELEMENTS,
+            "The trace is too large to display"
+        );
+        ensure!(
+            header.elements * header.element_bytes == header.trace_bytes,
+            "Trace size disagrees with the VNMR header"
+        );
+        ensure!(
+            header.headers_per_block * BLOCK_HEADER_BYTES
+                + header.traces_per_block * header.trace_bytes
+                <= header.block_bytes,
+            "Block size disagrees with the VNMR header"
+        );
+        ensure!(
+            FILE_HEADER_BYTES + header.blocks * header.block_bytes <= file.metadata()?.len(),
+            "VNMR data file is incomplete"
+        );
+        Ok(header)
+    }
+
+    pub fn trace_count(&self) -> u64 {
+        self.blocks * self.traces_per_block
+    }
+
+    pub fn is_spectrum(&self) -> bool {
+        self.status & SPECTRUM != 0
+    }
+}
+
+impl Dataset {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (directory, data_path) = if path.is_dir() {
+            (path.to_owned(), path.join("fid"))
+        } else {
+            (
+                path.parent()
+                    .context("Expected an experiment folder or a VNMR data file")?
+                    .to_owned(),
+                path.to_owned(),
+            )
+        };
+        let mut file =
+            File::open(&data_path).with_context(|| format!("Opening {}", data_path.display()))?;
+        let header = Header::read(&mut file)?;
+        let parameter_root = if directory.file_name().is_some_and(|name| name == "datdir") {
+            directory.parent().unwrap_or(&directory)
+        } else {
+            &directory
+        };
+        let parameter_path = parameter_root.join("procpar");
+        let (params, metadata_error) = match Parameters::open(&parameter_path) {
+            Ok(params) => (params, None),
+            Err(error) => (Parameters::default(), Some(format!("{error:#}"))),
+        };
+        Ok(Self {
+            directory,
+            data_path,
+            params,
+            metadata_error,
+            header,
+        })
+    }
+
+    pub fn trace(&self, index: u64) -> Result<Trace> {
+        let info = &self.header;
+        ensure!(index < info.trace_count(), "Trace number is out of range");
+        let mut file = File::open(&self.data_path)?;
+        let block_offset = FILE_HEADER_BYTES + index / info.traces_per_block * info.block_bytes;
+        file.seek(SeekFrom::Start(block_offset))?;
+        let mut block = [0; BLOCK_HEADER_BYTES as usize];
+        file.read_exact(&mut block)?;
+        let status = u16_at(&block, 2);
+        ensure!(status & DATA != 0, "This VNMR block contains no data");
+        ensure!(
+            (info.status | status) & HYPERCOMPLEX == 0,
+            "Hypercomplex traces require multidimensional processing"
+        );
+        // Raw VNMR FIDs store real/imaginary pairs even when legacy writers omit S_COMPLEX.
+        let complex = !info.is_spectrum() || (status | info.status) & COMPLEX != 0;
+        ensure!(
+            !complex || info.elements.is_multiple_of(2),
+            "A complex trace has an odd element count"
+        );
+        let transients = i32_at(&block, 8);
+        let scale = i16::from_be_bytes(block[..2].try_into().unwrap());
+        let trace_offset = block_offset
+            + info.headers_per_block * BLOCK_HEADER_BYTES
+            + index % info.traces_per_block * info.trace_bytes;
+        file.seek(SeekFrom::Start(trace_offset))?;
+        let mut bytes = vec![0; info.trace_bytes as usize];
+        file.read_exact(&mut bytes)?;
+        let mut values = bytes.chunks_exact(info.element_bytes as usize).map(|part| {
+            match (info.element_bytes, status & FLOAT != 0) {
+                (4, true) => f32::from_be_bytes(part.try_into().unwrap()),
+                (4, false) => i32::from_be_bytes(part.try_into().unwrap()) as f32,
+                (2, false) => f32::from(i16::from_be_bytes(part.try_into().unwrap())),
+                _ => f32::NAN,
+            }
+        });
+        let mut points = Vec::with_capacity(info.elements as usize / if complex { 2 } else { 1 });
+        while let Some(re) = values.next() {
+            let im = if complex { values.next().unwrap() } else { 0.0 };
+            ensure!(
+                re.is_finite() && im.is_finite(),
+                "Trace contains an invalid sample"
+            );
+            points.push(Complex32::new(re, im));
+        }
+        Ok(Trace {
+            points,
+            complex,
+            transients,
+            scale,
+        })
+    }
+}
+
+impl Parameters {
+    pub fn open(path: &Path) -> Result<Self> {
+        ensure!(
+            fs::metadata(path)
+                .with_context(|| format!("Opening {}", path.display()))?
+                .len()
+                <= 8 * 1024 * 1024,
+            "Parameter file is too large"
+        );
+        let text = fs::read(path)?;
+        Self::parse(&String::from_utf8_lossy(&text))
+            .with_context(|| format!("Reading {}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let mut tokens = Tokens(text.chars().peekable());
+        let mut values_by_name = BTreeMap::new();
+        let mut active = BTreeSet::new();
+        let mut strings = BTreeSet::new();
+        while let Some(name) = tokens.next()? {
+            for index in 0..10 {
+                let value = tokens
+                    .next()?
+                    .with_context(|| format!("Incomplete procpar header for {name}"))?;
+                if index == 1 && value == "2" {
+                    strings.insert(name.clone());
+                }
+                if index == 8 && value == "1" {
+                    active.insert(name.clone());
+                }
+            }
+            let count = tokens.count(&name)?;
+            let mut values = Vec::new();
+            for _ in 0..count {
+                values.push(
+                    tokens
+                        .next()?
+                        .with_context(|| format!("Missing value for {name}"))?,
+                );
+            }
+            let enumeration_count = tokens.count(&name)?;
+            for _ in 0..enumeration_count {
+                ensure!(tokens.next()?.is_some(), "Missing enumeration for {name}");
+            }
+            values_by_name.insert(name, values);
+        }
+        Ok(Self {
+            values: values_by_name,
+            active,
+            strings,
+        })
+    }
+
+    pub fn values(&self, key: &str) -> Option<&[String]> {
+        self.values.get(key).map(Vec::as_slice)
+    }
+
+    pub fn set(&mut self, key: &str, value: String) {
+        self.values.insert(key.to_owned(), vec![value]);
+        self.active.insert(key.to_owned());
+    }
+
+    pub fn set_active(&mut self, key: &str, enabled: bool) {
+        if enabled {
+            self.active.insert(key.to_owned());
+        } else {
+            self.active.remove(key);
+        }
+    }
+
+    pub fn is_string(&self, key: &str) -> bool {
+        self.strings.contains(key)
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.values.get(key)?.first().map(String::as_str)
+    }
+
+    pub fn number(&self, key: &str) -> Option<f64> {
+        self.text(key)?
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+    }
+
+    pub fn is_active(&self, key: &str) -> bool {
+        self.active.contains(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.values
+            .iter()
+            .map(|(name, values)| (name.as_str(), values.as_slice()))
+    }
+}
+
+struct Tokens<'a>(std::iter::Peekable<std::str::Chars<'a>>);
+
+impl Tokens<'_> {
+    fn next(&mut self) -> Result<Option<String>> {
+        while self.0.peek().is_some_and(|ch| ch.is_whitespace()) {
+            self.0.next();
+        }
+        let Some(first) = self.0.next() else {
+            return Ok(None);
+        };
+        let mut token = String::new();
+        if first == '"' {
+            while let Some(ch) = self.0.next() {
+                match ch {
+                    '"' => return Ok(Some(token)),
+                    '\\' if self.0.peek() == Some(&'"') => token.push(self.0.next().unwrap()),
+                    _ => token.push(ch),
+                }
+            }
+            bail!("Unterminated quoted procpar value");
+        }
+        token.push(first);
+        while self.0.peek().is_some_and(|ch| !ch.is_whitespace()) {
+            token.push(self.0.next().unwrap());
+        }
+        Ok(Some(token))
+    }
+
+    fn count(&mut self, name: &str) -> Result<usize> {
+        let count = self
+            .next()?
+            .with_context(|| format!("Missing value count for {name}"))?
+            .parse::<usize>()
+            .with_context(|| format!("Invalid value count for {name}"))?;
+        ensure!(count <= 1_000_000, "Parameter {name} has too many values");
+        Ok(count)
+    }
+}
+
+pub fn transform(trace: &Trace) -> Result<Vec<Complex32>> {
+    transform_with(trace, None, None)
+}
+
+pub fn transform_with(
+    trace: &Trace,
+    complex_size: Option<usize>,
+    weighting: Option<Vec<f32>>,
+) -> Result<Vec<Complex32>> {
+    let size = complex_size.unwrap_or_else(|| trace.points.len().next_power_of_two());
+    ensure!(
+        size >= 2 && size.is_power_of_two() && trace.complex,
+        "A complex, power-of-two transform is required"
+    );
+    ensure!(
+        size >= trace.points.len(),
+        "fn is smaller than np for this trace"
+    );
+    ensure!(
+        size <= MAX_ELEMENTS as usize,
+        "The requested FFT exceeds the native processing limit"
+    );
+    let mut spectrum = trace.points.clone();
+    if let Some(weights) = weighting {
+        ensure!(
+            weights.len() == spectrum.len(),
+            "Weighting and FID sample counts differ"
+        );
+        for (sample, weight) in spectrum.iter_mut().zip(weights) {
+            *sample *= weight;
+        }
+    }
+    spectrum.resize(size, Complex32::default());
+    FftPlanner::new()
+        .plan_fft_forward(size)
+        .process(&mut spectrum);
+    spectrum.rotate_left(size / 2);
+    Ok(spectrum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_checked_in_archives_and_selects_individual_traces() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let sample = Dataset::open(&fixtures.join("common/fidlib/fid1d.fid")).unwrap();
+        let trace = sample.trace(0).unwrap();
+        assert_eq!(trace.points.len(), 16_384);
+        assert_eq!(trace.transients, 8);
+        assert!(sample.params.number("sw").unwrap() > 0.0);
+        assert!(sample.metadata_error.is_none());
+        assert_eq!(transform(&trace).unwrap().len(), 16_384);
+        let multidimensional =
+            Dataset::open(&fixtures.join("vjqa/vjtest/testinfo/dssltest.fid")).unwrap();
+        assert_eq!(multidimensional.header.trace_count(), 256);
+        assert_ne!(
+            multidimensional.trace(0).unwrap().points,
+            multidimensional.trace(255).unwrap().points
+        );
+        assert!(multidimensional.trace(256).is_err());
+    }
+
+    #[test]
+    fn reproduces_the_reference_ft_peak_for_fid1d() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
+        let dataset = Dataset::open(&fixture).unwrap();
+        let trace = dataset.trace(0).unwrap();
+        let bins = transform_with(&trace, Some(131_072), None).unwrap();
+        let peak = bins
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.norm_sqr().total_cmp(&b.norm_sqr()))
+            .unwrap()
+            .0;
+        // Measured with OpenVnmrJ ft on the same archive and fn = 262144.
+        assert_eq!(peak, 106_229);
+    }
+
+    #[test]
+    fn detects_the_frequency_of_a_synthetic_signal() {
+        let trace = Trace {
+            points: (0..32)
+                .map(|n| Complex32::from_polar(1.0, n as f32 * std::f32::consts::TAU * 3.0 / 32.0))
+                .collect(),
+            complex: true,
+            transients: 1,
+            scale: 0,
+        };
+        let bins = transform(&trace).unwrap();
+        let peak = bins
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.norm().total_cmp(&b.norm()))
+            .unwrap();
+        assert_eq!(peak.0, 19);
+    }
+
+    #[test]
+    fn rejects_truncated_archive_and_parses_quoted_array() {
+        let mut file = tempfile::tempfile().unwrap();
+        use std::io::Write;
+        file.write_all(&[0; 24]).unwrap();
+        file.rewind().unwrap();
+        assert!(Header::read(&mut file).is_err());
+        let params =
+            Parameters::parse("tn 2 2 0 0 0 0 0 0 0 0\n2 \"H 1\" \"C 13\"\n2 \"H 1\" \"C 13\"")
+                .unwrap();
+        assert_eq!(params.text("tn"), Some("H 1"));
+    }
+}

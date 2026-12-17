@@ -1,0 +1,339 @@
+use crate::{
+    App,
+    magic::{self, Value},
+    native::{self, Command},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    thread,
+};
+
+enum Request {
+    Read(String, usize),
+    Assign(String, usize, Value),
+    Call(String, Vec<Value>, usize),
+}
+
+type Reply = Sender<Result<Option<Vec<Value>>>>;
+
+enum Event {
+    Request(Request, Reply),
+    Finished(Result<()>),
+}
+
+pub(crate) struct ScriptTask {
+    incoming: Receiver<Event>,
+    after_processing: Option<(Reply, Vec<Value>)>,
+}
+
+impl ScriptTask {
+    pub fn start(line: &str, directories: Vec<PathBuf>, gui: eframe::egui::Context) -> Self {
+        let source = line.to_owned();
+        let (send, incoming) = mpsc::channel();
+        thread::spawn(move || {
+            let result = magic::run(
+                &source,
+                &directories,
+                &mut Client(send.clone(), gui.clone()),
+            );
+            let _ = send.send(Event::Finished(result));
+            gui.request_repaint();
+        });
+        Self {
+            incoming,
+            after_processing: None,
+        }
+    }
+}
+
+struct Client(Sender<Event>, eframe::egui::Context);
+
+impl Client {
+    fn send(&self, request: Request) -> Result<Option<Vec<Value>>> {
+        let (send, receive) = mpsc::channel();
+        self.0
+            .send(Event::Request(request, send))
+            .ok()
+            .context("VNMR workspace closed")?;
+        self.1.request_repaint();
+        receive.recv().context("VNMR workspace closed")?
+    }
+}
+
+impl magic::Host for Client {
+    fn read(&mut self, name: &str, index: usize) -> Result<Value> {
+        self.send(Request::Read(name.to_owned(), index))?
+            .and_then(|values| values.into_iter().next())
+            .context("Missing VNMR parameter")
+    }
+
+    fn assign(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
+        self.send(Request::Assign(name.to_owned(), index, value))?;
+        Ok(())
+    }
+
+    fn call(
+        &mut self,
+        name: &str,
+        arguments: &[Value],
+        returns: usize,
+    ) -> Result<Option<Vec<Value>>> {
+        self.send(Request::Call(name.to_owned(), arguments.to_vec(), returns))
+    }
+}
+
+impl App {
+    pub(crate) fn poll_macro(&mut self) {
+        let Some(mut task) = self.macro_task.take() else {
+            return;
+        };
+        if self.processing() {
+            self.macro_task = Some(task);
+            return;
+        }
+        if let Some((sender, values)) = task.after_processing.take() {
+            let result = self
+                .last_error
+                .as_ref()
+                .map_or_else(|| Ok(Some(values)), |error| Err(anyhow::anyhow!("{error}")));
+            let _ = sender.send(result);
+        }
+        match task.incoming.try_recv() {
+            Ok(Event::Request(request, reply)) => {
+                let result = match request {
+                    Request::Read(name, index) => {
+                        self.read_parameter(&name, index).map(|v| Some(vec![v]))
+                    }
+                    Request::Assign(name, index, value) => self
+                        .assign_parameter(&name, index, value)
+                        .map(|_| Some(Vec::new())),
+                    Request::Call(name, args, wanted) => self.invoke(&name, &args, wanted),
+                };
+                if self.processing()
+                    && let Ok(Some(values)) = result
+                {
+                    task.after_processing = Some((reply, values));
+                } else {
+                    let _ = reply.send(result);
+                }
+                self.macro_task = Some(task);
+            }
+            Ok(Event::Finished(Ok(()))) => {}
+            Ok(Event::Finished(Err(error))) => self.data_error(format!("{error:#}")),
+            Err(TryRecvError::Empty) => self.macro_task = Some(task),
+            Err(TryRecvError::Disconnected) => {
+                self.data_error("The VNMR macro worker stopped unexpectedly".into())
+            }
+        }
+    }
+
+    fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
+        let data = self.loaded.as_ref().context("Open an experiment first")?;
+        if index == 1 {
+            let updated = match name {
+                "rp" => Some(self.phase as f64),
+                "lp" => Some(self.first_order_phase as f64),
+                "lb" => self.line_broadening,
+                "fn" => self.fourier_points.map(|p| (p * 2) as f64),
+                _ => None,
+            };
+            if let Some(value) = updated {
+                return Ok(Value::Real(value));
+            }
+            if let Some(value) = self.recipe.get(name) {
+                return Ok(value.clone());
+            }
+        }
+        let params = &data.dataset.params;
+        let value = params
+            .values(name)
+            .and_then(|values| values.get(index - 1))
+            .with_context(|| format!("No {name}[{index}] in the current experiment"))?;
+        if params.is_string(name) {
+            Ok(Value::Text(value.clone()))
+        } else {
+            let value = value
+                .parse::<f64>()
+                .context("Invalid numeric VNMR parameter")?;
+            ensure!(value.is_finite(), "Non-finite VNMR parameter");
+            Ok(Value::Real(value))
+        }
+    }
+
+    fn assign_parameter(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
+        ensure!(self.loaded.is_some(), "Open an experiment first");
+        ensure!(index == 1, "Indexed parameter assignment is pending");
+        match name {
+            "rp" | "lp" | "lb" | "fn" => {
+                let command = native::parse(&format!("{name}={}", value.real()?))?;
+                self.execute_command(command)?;
+            }
+            "proc" | "proc1" => {
+                let method = value.text()?;
+                ensure!(
+                    method == "ft" || method == "lp",
+                    "Expected a Fourier or linear prediction method"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1" => {
+                ensure!(
+                    value.real()?.is_finite(),
+                    "Expected a finite processing value"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "fn1" => {
+                native::parse(&format!("fn={}", value.real()?))?;
+                self.recipe.insert(name.to_owned(), value);
+            }
+            _ => bail!("Assignment for {name} is pending"),
+        }
+        Ok(())
+    }
+
+    fn invoke(&mut self, name: &str, args: &[Value], wanted: usize) -> Result<Option<Vec<Value>>> {
+        let one = || {
+            ensure!(args.len() == 1, "{name} expects one argument");
+            Ok::<_, anyhow::Error>(&args[0])
+        };
+        let command = match name {
+            "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
+            "rt" => {
+                let path = one()?.text()?;
+                ensure!(!path.is_empty(), "Provide an experiment path");
+                let mut path = PathBuf::from(path);
+                if path.extension().is_none() && !path.exists() {
+                    path.set_extension("fid");
+                }
+                Command::Retrieve(path)
+            }
+            "select" => {
+                let index = one()?.real()?;
+                let view = self.loaded.as_ref().context("Open an experiment first")?;
+                ensure!(
+                    index.fract() == 0.0
+                        && index >= 1.0
+                        && index <= view.dataset.header.trace_count() as f64,
+                    "Trace is out of range"
+                );
+                let path = view.dataset.data_path.clone();
+                self.load_view(
+                    path,
+                    index as u64 - 1,
+                    self.fourier_points.filter(|n| *n > 0),
+                    None,
+                    false,
+                );
+                return Ok(Some(Vec::new()));
+            }
+            "echo" => {
+                ensure!(wanted == 0, "echo has no return values");
+                let text = args
+                    .iter()
+                    .map(Value::display)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.append_transcript(&text);
+                self.notice = Some(text);
+                return Ok(Some(Vec::new()));
+            }
+            "size" | "exists" | "on" | "off" => {
+                let key = args
+                    .first()
+                    .context("Expected a VNMR parameter name")?
+                    .text()?;
+                if name == "exists" {
+                    ensure!(
+                        args.len() == 2 && args[1].text()? == "parameter",
+                        "Only exists(name,'parameter') is implemented"
+                    );
+                } else {
+                    one()?;
+                }
+                let data = self.loaded.as_ref().context("Open an experiment first")?;
+                let params = &data.dataset.params;
+                let exists = params.values(key).is_some() || self.recipe.contains_key(key);
+                let result = match name {
+                    "size" => params.values(key).context("Unknown VNMR parameter")?.len() as f64,
+                    "on" | "off" if wanted == 0 => {
+                        ensure!(
+                            exists
+                                && matches!(
+                                    key,
+                                    "lb" | "lb1"
+                                        | "gf"
+                                        | "gf1"
+                                        | "gfs"
+                                        | "gfs1"
+                                        | "fpmult"
+                                        | "fpmult1"
+                                        | "fn"
+                                        | "fn1"
+                                ),
+                            "Changing the active state of {key} is pending"
+                        );
+                        self.recipe_active.insert(key.to_owned(), name == "on");
+                        return Ok(Some(Vec::new()));
+                    }
+                    "on" | "off" if !exists => -1.0,
+                    "on" | "off" => {
+                        let active = self
+                            .recipe_active
+                            .get(key)
+                            .copied()
+                            .unwrap_or(params.is_active(key) || self.recipe.contains_key(key));
+                        f64::from(active == (name == "on"))
+                    }
+                    _ => f64::from(exists),
+                };
+                return Ok(Some(vec![Value::Real(result)]));
+            }
+            "getdim" => {
+                ensure!(args.is_empty(), "getdim takes no arguments");
+                let params = &self
+                    .loaded
+                    .as_ref()
+                    .context("Open an experiment first")?
+                    .dataset
+                    .params;
+                let dimensions = if params.number("ni2").is_some_and(|n| n > 1.0) {
+                    3.0
+                } else if params.number("ni").is_some_and(|n| n > 1.0) {
+                    2.0
+                } else {
+                    1.0
+                };
+                if wanted == 0 {
+                    self.notice = Some(format!("{dimensions}D experiment"));
+                }
+                return Ok(Some(vec![Value::Real(dimensions)]));
+            }
+            "format" => {
+                ensure!(args.len() == 2, "Expected format(value, option)");
+                let value = args[0].display();
+                let formatted = match args[1].text()? {
+                    "lower" => value.to_lowercase(),
+                    "upper" => value.to_uppercase(),
+                    _ => bail!("Only format's lower and upper options are implemented"),
+                };
+                return Ok(Some(vec![Value::Text(formatted)]));
+            }
+            _ => match native::parse(name) {
+                Ok(command) => {
+                    ensure!(args.is_empty(), "{name} does not yet support arguments");
+                    command
+                }
+                Err(_) => return Ok(None),
+            },
+        };
+        ensure!(wanted == 0, "{name} does not provide return values");
+        let output = self.execute_command(command)?;
+        if !output.is_empty() {
+            self.notice = Some(output);
+        }
+        Ok(Some(Vec::new()))
+    }
+}

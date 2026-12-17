@@ -1,0 +1,50 @@
+# OpenVnmrJ component map
+
+The repository contains several generations of console support in one release.
+This map identifies where work belongs and which boundaries RustNMRJ uses.
+The directory listing is an inventory of source areas, not a claim that every
+included experiment, binary asset, or vendor device has been validated.
+
+| Area | Source groups | Replacement boundary |
+| --- | --- | --- |
+| Desktop and administrative UI | `vnmrj`, `admin`, `layouts`, `languages`, `dialog`, `jaccount`, `jplot`, `vjmol`, `managedb`, `vobj`, `shuffler`, `web` | Replace desktop workflows and the Java launch path. Preserve needed experiment templates and local permissions. Retire persona selection as a desktop prerequisite. |
+| Processing and data | `vnmrbg`, `vnmr`, `magic`, `yacc`, `Asp`, `aip`, `ib`, `cgl`, `3D`, `ddl`, `stat`, `bin`, `bin_image`, `backproj`, `xrecon`, `aslmirtime`, `lcpeaks`, `dicom_fdf`, `dicom_store` | VNMR files and macros form the compatibility surface. Confirm axes, phases, integrals, and numerical results against archived data before replacing scientific processing. |
+| Pulse-sequence compilation | `psg`, `nvpsg`, `kpsg`, `psglib`, `ipsglib`, `kpsglib`, `ampfit` | Use the installed compiler path to preserve timing, code generation, calibrations, and checks. Treat scientific sequence migration separately from the desktop UI. |
+| Acquisition transport and workers | `acqproc`, `expproc`, `infoproc`, `recvproc`, `sendproc`, `ncomm`, `procproc`, `nacqi`, `atproc`, `nautoproc`, `nvexpproc`, `nvinfoproc`, `nvrecvproc`, `nvsendproc`, `masproc`, `roboproc` | The Rust INOVA transport implements the original broker and heartbeat protocol and replays captured FID upload frames. Live submission uses the optional reference runtime while the remaining console and worker protocols are ported. |
+| Console and firmware packaging | `inova`, `mercury`, `ddr`, `vwacq`, `vwauto`, `kvwacq`, `xracq`, `nvacq`, `nvflash`, `bootpd.rh51`, `arm` | The firmware, boot procedure, transport version, and tested console image belong to the installed family. The Rust desktop does not implement firmware flashing. |
+| Probes, shims, and accessories | `apt`, `apt_32_MMI`, `probeid`, `vjclient`, `gxyzshim`, `Gilson`, `LCNMR`, `cryo`, `cryomon` | Map available controls to each installed accessory. Confirm behavior on the configured console and probe before replacing each control panel. |
+| Experiment packs and automation | `common`, `biopack`, `biosolidspack`, `solidspack`, `IMAGE`, `DOSY`, `craft`, `autotest`, `tcl`, `veripulse`, `stars` | Include existing macros, parameter sets, experiment definitions, and calibration assets in compatibility testing. Choose representative liquid and solid-state workflows for each console configuration. |
+| Installer and test infrastructure | `scripts`, `patch`, `macos`, `passwd`, `p11`, `license`, `dialog`, `gif`, `vjqa` | Preserve the existing installation on acquisition hosts. Audit permissions and regulated or multi-operator workflows separately before claiming compatibility. |
+
+## Workstation entry points
+
+- `src/scripts/makeuser.sh` creates the VNMR user tree and prepares the
+  experiment directories and global parameters. RustNMRJ creates an isolated
+  subset needed by the background runtime, under the current OS login.
+- `src/scripts/setNIC.sh` and `setacq.sh` configure the host interface, boot
+  services, and acquisition startup. Keep this initial privileged operation
+  separate from normal workstation use.
+- `src/scripts/startStopProcs.sh` starts the installed acquisition service.
+  `acqqueue/acqinfo2` advertises host IPC. Publication can precede a working
+  DDR console connection.
+- `src/vnmr/go.c` and `src/vnmr/acqfuncs.c` implement native VNMR submission
+  and abort. The bridge uses `Vnmrbg -mback`, native `go`, and `aa`.
+- `src/vnmr/data.h` defines VNMR file and block layout. Raw FIDs use
+  interleaved samples even in files whose complex status bit is absent.
+  The desktop displays individual traces, and its native 2D path reconstructs
+  phase-paired hypercomplex spectra with Fourier processing in F1 and F2.
+
+- `src/vnmrbg/smagic.c` exposes a persistent stream through the existing
+  interpreter for reference comparisons. The Rust MAGICAL runner evaluates
+  a subset of the command and macro language and waits for background archive
+  and transform operations before executing dependent statements.
+
+## Live qualification
+
+For a target instrument, capture its console family, software build, probe and
+accessory configuration, and calibration provenance. Compare an archived
+liquid experiment and an archived solid-state experiment against current
+OpenVnmrJ. At the workstation, verify acquisition status, a successful
+submission and returned dataset, native abort, and failure behavior when the
+console is unavailable. Add hardware setup and status controls only as their
+matching legacy behavior is verified.

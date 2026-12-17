@@ -1,0 +1,429 @@
+use crate::fid::{Dataset, Parameters};
+use anyhow::{Context, Result, bail, ensure};
+use rustfft::{FftPlanner, num_complex::Complex32};
+
+const MAX_POINTS: usize = 8 * 1024 * 1024;
+const VNMR_FT_SCALE: f32 = 5.0e-7;
+// Historical decimal constant from src/vnmr/weight.c.
+#[allow(clippy::approx_constant)]
+const VNMR_WEIGHT_FACTOR: f64 = 0.31831;
+const VNMR_DDR: u16 = 0x80;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Options {
+    pub weighted: bool,
+    pub positive: Option<bool>,
+    pub coefficients: Option<[f32; 8]>,
+    pub archive_coefficients: bool,
+}
+
+pub(crate) struct Spectrum {
+    pub f2: FrequencyAxis,
+    pub f1: FrequencyAxis,
+    // F2-major. The two complex values are the real and imaginary F1 channels.
+    points: Vec<[Complex32; 2]>,
+    phase: [Vec<Complex32>; 2],
+}
+
+pub(crate) struct FrequencyAxis {
+    pub count: usize,
+    reference: f64,
+    sweep: f64,
+    divisor: f64,
+}
+
+impl FrequencyAxis {
+    fn new(params: &Parameters, indirect: bool, count: usize) -> Result<Self> {
+        let (sw, rfl, rfp, reffrq, frequency) = if indirect {
+            ("sw1", "rfl1", "rfp1", "reffrq1", "dfrq")
+        } else {
+            ("sw", "rfl", "rfp", "reffrq", "sfrq")
+        };
+        let sweep = params
+            .number(sw)
+            .filter(|value| *value > 0.0)
+            .with_context(|| format!("2D processing requires positive {sw}"))?;
+        let reference = params.number(rfl).zip(params.number(rfp));
+        let component = params
+            .text("axis")
+            .and_then(|axis| axis.chars().nth(usize::from(indirect)));
+        let reference_frequency = params
+            .number(reffrq)
+            .filter(|value| *value > 1.0)
+            // An explicit indirect reference is required unless it shares the observe frequency.
+            .or_else(|| {
+                if indirect && params.text("refsource1") == Some("sfrq") {
+                    params.number("sfrq")
+                } else {
+                    params.number(frequency)
+                }
+                .filter(|value| *value > 1.0)
+            });
+        Ok(Self {
+            count,
+            reference: reference.map_or(sweep / 2.0, |(left, point)| left - point),
+            sweep,
+            divisor: if reference.is_some() && component.is_none_or(|axis| axis != 'h') {
+                reference_frequency.unwrap_or(1.0)
+            } else {
+                1.0
+            },
+        })
+    }
+
+    pub fn at(&self, index: f64) -> f64 {
+        (self.sweep - index * self.sweep / self.count as f64 - self.reference) / self.divisor
+    }
+
+    pub fn unit(&self) -> &'static str {
+        if self.divisor == 1.0 { "Hz" } else { "ppm" }
+    }
+}
+
+pub(crate) fn transform(
+    dataset: &Dataset,
+    params: &Parameters,
+    options: &Options,
+) -> Result<Spectrum> {
+    ensure!(
+        !dataset.header.is_spectrum(),
+        "2D processing requires the acquired FID"
+    );
+    let increments = integer(params, "ni")
+        .filter(|&value| value > 1)
+        .context("This experiment has no incremented indirect dimension (ni)")?;
+    ensure!(
+        integer(params, "ni2").unwrap_or(1) <= 1,
+        "3D processing is pending"
+    );
+    ensure!(
+        params
+            .text("array")
+            .is_some_and(|array| array.trim() == "phase")
+            && params
+                .values("phase")
+                .is_some_and(|phase| phase == ["1", "2"]),
+        "This 2D implementation requires phase=1,2 acquired as paired quadrature traces"
+    );
+    ensure!(
+        dataset.header.traces_per_block == 1
+            && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(2),
+        "Expected two complete phase traces for every t1 increment"
+    );
+    for name in ["proc", "proc1"] {
+        ensure!(
+            params.text(name).is_none_or(|mode| mode == "ft"),
+            "2D {name}='{}' is pending. Set {name}='ft' to run the Fourier-only recipe.",
+            params.text(name).unwrap_or_default()
+        );
+    }
+    for name in ["lsfid", "lsfid1", "phfid", "phfid1", "lsfrq", "lsfrq1"] {
+        ensure!(
+            !params.is_active(name) || params.number(name).unwrap_or_default() == 0.0,
+            "2D processing with active {name} is pending"
+        );
+    }
+    for name in ["dc1d", "dc2d", "ssfilter", "ssfilter1"] {
+        ensure!(
+            params.text(name) != Some("y"),
+            "2D processing with {name} enabled is pending"
+        );
+    }
+    let acquired_f2 = dataset.trace(0)?.points.len();
+    let n2 = point_count(params, "fn", acquired_f2)?;
+    let n1 = point_count(params, "fn1", increments)?;
+    ensure!(
+        n2 <= MAX_POINTS / n1,
+        "Requested 2D spectrum exceeds {MAX_POINTS} complex points"
+    );
+    let f2 = FrequencyAxis::new(params, false, n2)?;
+    let f1 = FrequencyAxis::new(params, true, n1)?;
+    let weight2 = weights(
+        params,
+        "",
+        acquired_f2,
+        f2.sweep,
+        options.weighted,
+        if dataset.header.status & VNMR_DDR != 0 {
+            0.5
+        } else {
+            1.0
+        },
+    )?;
+    let weight1 = weights(params, "1", increments, f1.sweep, options.weighted, 0.5)?;
+    let (coefficients, positive) = coefficients(params, options)?;
+
+    let mut fft = FftPlanner::new();
+    let fft2 = fft.plan_fft_forward(n2);
+    let fft1 = fft.plan_fft_forward(n1);
+    let mut scratch2 = vec![Complex32::default(); fft2.get_inplace_scratch_len()];
+    let mut rows = vec![[Complex32::default(); 2]; increments * n2];
+    for (t1, row) in rows.chunks_exact_mut(n2).enumerate() {
+        for phase in 0..2 {
+            let mut trace = dataset.trace((t1 * 2 + phase) as u64)?;
+            ensure!(
+                trace.points.len() == acquired_f2,
+                "Inconsistent F2 trace length"
+            );
+            let factor =
+                2_f32.powi(i32::from(trace.scale)) * VNMR_FT_SCALE / trace.transients.max(1) as f32;
+            for (sample, weight) in trace.points.iter_mut().zip(&weight2) {
+                *sample *= weight * factor;
+            }
+            trace.points.resize(n2, Complex32::default());
+            fft2.process_with_scratch(&mut trace.points, &mut scratch2);
+            trace.points.rotate_left(n2 / 2);
+            let c2 = Complex32::new(coefficients[2 * phase], -coefficients[2 * phase + 1]);
+            let c1 = Complex32::new(coefficients[4 + 2 * phase], -coefficients[5 + 2 * phase]);
+            for (point, channels) in trace.points.iter().zip(row.iter_mut()) {
+                channels[0] += point * c2;
+                channels[1] += point * c1;
+            }
+        }
+    }
+
+    let mut scratch1 = vec![Complex32::default(); fft1.get_inplace_scratch_len()];
+    let mut real = vec![Complex32::default(); n1];
+    let mut imag = real.clone();
+    let mut points = Vec::with_capacity(n2 * n1);
+    for x in 0..n2 {
+        for (t1, row) in rows.chunks_exact(n2).enumerate() {
+            let [a, b] = row[x];
+            let weight = weight1[t1];
+            let sign = if positive { 1.0 } else { -1.0 };
+            real[t1] = Complex32::new(a.re * weight, b.re * weight * sign);
+            imag[t1] = Complex32::new(a.im * weight, b.im * weight * sign);
+        }
+        real[increments..].fill(Complex32::default());
+        imag[increments..].fill(Complex32::default());
+        fft1.process_with_scratch(&mut real, &mut scratch1);
+        fft1.process_with_scratch(&mut imag, &mut scratch1);
+        for y in (n1 / 2..n1).chain(0..n1 / 2) {
+            points.push([
+                Complex32::new(real[y].re, imag[y].re),
+                Complex32::new(real[y].im, imag[y].im),
+            ]);
+        }
+    }
+    ensure!(
+        points.iter().flatten().all(|point| point.is_finite()),
+        "2D transform overflowed"
+    );
+    Ok(Spectrum {
+        f2,
+        f1,
+        points,
+        phase: [
+            phase_correction(params, "rp", "lp", n2),
+            phase_correction(params, "rp1", "lp1", n1),
+        ],
+    })
+}
+
+fn integer(params: &Parameters, name: &str) -> Option<usize> {
+    let value = params.number(name)?;
+    (value >= 0.0 && value <= MAX_POINTS as f64 && value.fract() == 0.0).then_some(value as usize)
+}
+
+fn point_count(params: &Parameters, name: &str, acquired: usize) -> Result<usize> {
+    let count = if params.is_active(name) {
+        integer(params, name).with_context(|| format!("Invalid {name}"))?
+    } else {
+        0
+    };
+    let count = if count == 0 {
+        acquired.next_power_of_two()
+    } else {
+        ensure!(
+            count >= 4 && count.is_power_of_two(),
+            "{name} must be a power-of-two real point count"
+        );
+        count / 2
+    };
+    ensure!(
+        count >= acquired,
+        "{name} is smaller than the acquired dimension"
+    );
+    Ok(count)
+}
+
+fn coefficients(params: &Parameters, options: &Options) -> Result<([f32; 8], bool)> {
+    let default = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let (coefs, archive) = if let Some(coefs) = options.coefficients {
+        (coefs, false)
+    } else if options.archive_coefficients
+        && let Some(archive) = params
+            .text("f1coef")
+            .filter(|value| !value.trim().is_empty())
+    {
+        let values = archive
+            .split_whitespace()
+            .map(str::parse::<f32>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        (
+            values
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Expected eight f1coef values"))?,
+            true,
+        )
+    } else {
+        (default, false)
+    };
+    ensure!(
+        coefs.iter().all(|value| value.is_finite()) && coefs.iter().any(|value| *value != 0.0),
+        "Invalid 2D quadrature coefficients"
+    );
+    // ft2da's phase-sensitive coefficient route submits ptype unless overridden.
+    Ok((coefs, options.positive.unwrap_or(archive)))
+}
+
+pub(crate) fn weights(
+    params: &Parameters,
+    suffix: &str,
+    points: usize,
+    sweep: f64,
+    weighted: bool,
+    first_default: f64,
+) -> Result<Vec<f32>> {
+    let active = |name: &str| {
+        let name = format!("{name}{suffix}");
+        params
+            .is_active(&name)
+            .then(|| params.number(&name))
+            .flatten()
+    };
+    let mut weights = vec![1.0; points];
+    if weighted {
+        if active("sb").is_some()
+            || active("sa").is_some()
+            || params
+                .text(&format!("wtfile{suffix}"))
+                .is_some_and(|file| !matches!(file, "" | "noCtScaling"))
+        {
+            bail!("Sine-bell, sampling-window, and external weight files are pending");
+        }
+        let lb =
+            active("lb").unwrap_or_default().clamp(-1.0e6, 1.0e6) / (VNMR_WEIGHT_FACTOR * sweep);
+        let gaussian = active("gf").map(|gf| {
+            if gf == 0.0 {
+                0.1
+            } else {
+                gf.clamp(-1000.0, 1000.0)
+            }
+        });
+        let center = active("gfs").map_or(0.0, |shift| {
+            (sweep * shift).clamp(0.0, (points - 1) as f64).trunc()
+        });
+        let additive = active("awc").unwrap_or_default();
+        for (i, weight) in weights.iter_mut().enumerate() {
+            let i = i as f64;
+            let gaussian =
+                gaussian.map_or(1.0, |gf| (-((i - center) / (sweep * gf)).powi(2)).exp());
+            *weight = (((-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
+        }
+        let maximum = weights.iter().copied().fold(0.0_f32, f32::max);
+        if maximum > 0.0 {
+            for weight in &mut weights {
+                *weight /= maximum;
+            }
+        }
+    }
+    weights[0] *= active("fpmult").unwrap_or(first_default) as f32;
+    Ok(weights)
+}
+
+fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize) -> Vec<Complex32> {
+    let zero = params.number(zero).unwrap_or_default();
+    let first = params.number(first).unwrap_or_default();
+    (0..points)
+        .map(|index| {
+            let fraction = index as f64 / (points - 1) as f64;
+            Complex32::from_polar(1.0, -(zero + first * (1.0 - fraction)).to_radians() as f32)
+        })
+        .collect()
+}
+
+impl Spectrum {
+    pub fn absorbed(&self, x: usize, y: usize) -> f32 {
+        let [even, odd] = self.points[x * self.f1.count + y];
+        let f2 = self.phase[0][x];
+        let f1 = self.phase[1][y];
+        (Complex32::new((even * f2).re, (odd * f2).re) * f1).re
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn azithromycin_reference() {
+        for (name, weighted) in [("gHSQCAD", true), ("zTOCSY", false)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../src/craft/fidlib/Azithromycin/Azithromycin_{name}_01.fid"
+            ));
+            let dataset = Dataset::open(&path).unwrap();
+            let mut params = dataset.params.clone();
+            params.set("proc1", "ft".into());
+            let spectrum = transform(
+                &dataset,
+                &params,
+                &Options {
+                    weighted,
+                    archive_coefficients: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            assert_eq!([spectrum.f2.count, spectrum.f1.count], [1024, 2048]);
+            let (y, reference): (usize, [f64; 4]) = if weighted {
+                (
+                    689,
+                    [-0.0079816831, -0.0039624982, 0.00014835941, 0.000082260805],
+                )
+            } else {
+                (614, [-5.191053, 1.2720414, 0.23301782, 0.33455393])
+            };
+            let [a, b] = spectrum.points[718 * spectrum.f1.count + y];
+            for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(reference) {
+                assert!(
+                    (f64::from(actual) - expected).abs() < 0.000_005 * expected.abs().max(0.001),
+                    "{name}: {actual} vs VNMR {expected}"
+                );
+            }
+            if let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") {
+                let mode = if weighted { "wft2d" } else { "ft2d" };
+                let reference = std::fs::read(
+                    Path::new(&directory).join(format!("Azithromycin_{name}_01-{mode}.dat")),
+                )
+                .unwrap();
+                let n1 = spectrum.f1.count;
+                let n2 = spectrum.f2.count;
+                let (stored, remainder) = reference[88..].as_chunks::<16>();
+                assert_eq!(stored.len(), n1 * n2);
+                assert!(remainder.is_empty());
+                let mut total = 0.0;
+                let mut error = 0.0;
+                for (index, bytes) in stored.iter().enumerate() {
+                    let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
+                    let expected = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| f32::from_be_bytes(*bytes));
+                    for (expected, actual) in expected.zip([a.re, a.im, b.re, b.im]) {
+                        total += f64::from(expected).powi(2);
+                        error += f64::from(expected - actual).powi(2);
+                    }
+                }
+                let relative = (error / total).sqrt();
+                eprintln!(
+                    "{name}: relative RMS error {relative:.3e} across {} quadrature points",
+                    n1 * n2
+                );
+                assert!(relative < 3.0e-6);
+            }
+        }
+    }
+}

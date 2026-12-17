@@ -1,0 +1,156 @@
+use crate::{magic::Value, two_d::Options};
+use anyhow::{Context, Result, bail, ensure};
+use std::path::PathBuf;
+
+pub const HELP: &str = "VNMR commands: rt('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), echo, getdim, parameter?, clear";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Help,
+    Clear,
+    Retrieve(PathBuf),
+    Fid,
+    Fourier { weighted: bool },
+    Spectrum,
+    Full,
+    Contour,
+    TwoD(Options),
+    Query(String),
+    Set { parameter: String, value: f64 },
+}
+
+pub fn parse(line: &str) -> Result<Command> {
+    let line = line.trim();
+    match line {
+        "help" => Ok(Command::Help),
+        "clear" => Ok(Command::Clear),
+        "df" => Ok(Command::Fid),
+        "ft" => Ok(Command::Fourier { weighted: false }),
+        "wft" => Ok(Command::Fourier { weighted: true }),
+        "ds" => Ok(Command::Spectrum),
+        "f" | "full" => Ok(Command::Full),
+        "dconi" => Ok(Command::Contour),
+        "ft2d" | "wft2d" | "ft2da" | "wft2da" => two_d(line, &[]),
+        _ => {
+            if let Some(argument) = line.strip_prefix("rt(").and_then(|s| s.strip_suffix(')')) {
+                let argument = argument.trim();
+                let quote = argument
+                    .chars()
+                    .next()
+                    .filter(|ch| matches!(ch, '\'' | '"'))
+                    .context("Use rt('path') to retrieve a saved experiment")?;
+                let path = argument
+                    .strip_prefix(quote)
+                    .and_then(|s| s.strip_suffix(quote))
+                    .context("The VNMR path needs opening and closing quotes")?;
+                ensure!(!path.is_empty(), "Enter an experiment path");
+                let mut path = PathBuf::from(path);
+                if !path.exists() && path.extension().is_none() {
+                    path.set_extension("fid");
+                }
+                return Ok(Command::Retrieve(path));
+            }
+            if let Some(parameter) = line.strip_suffix('?') {
+                let parameter = parameter.trim();
+                ensure!(
+                    is_parameter_name(parameter),
+                    "Enter a VNMR parameter name before ?"
+                );
+                return Ok(Command::Query(parameter.to_owned()));
+            }
+            if let Some((parameter, value)) = line.split_once('=') {
+                let parameter = parameter.trim();
+                ensure!(
+                    matches!(parameter, "rp" | "lp" | "lb" | "fn"),
+                    "Assignment for {parameter} is not implemented in the native engine yet"
+                );
+                let value = value
+                    .trim()
+                    .parse::<f64>()
+                    .context("Enter a numerical parameter value")?;
+                ensure!(value.is_finite(), "Use a finite numerical parameter value");
+                match parameter {
+                    "fn" => {
+                        ensure!(
+                            value >= 0.0 && value.fract() == 0.0 && value <= 1_048_576.0,
+                            "fn must be zero or an integral real-point count up to 1048576"
+                        );
+                        ensure!(
+                            value == 0.0 || (value as usize).is_power_of_two(),
+                            "fn must be a power of two (or zero for automatic)"
+                        );
+                    }
+                    "lb" => ensure!(value >= 0.0, "Native exponential weighting supports lb ≥ 0"),
+                    _ => {}
+                }
+                return Ok(Command::Set {
+                    parameter: parameter.to_owned(),
+                    value,
+                });
+            }
+            bail!(
+                "'{line}' is not implemented in the native engine yet. Type help for the current command list."
+            );
+        }
+    }
+}
+
+pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
+    let mut options = Options {
+        weighted: name.starts_with('w'),
+        archive_coefficients: name.ends_with('a'),
+        ..Options::default()
+    };
+    let mut coefficients = Vec::new();
+    for argument in arguments {
+        match argument {
+            Value::Text(mode) if mode == "ptype" => options.positive = Some(true),
+            Value::Text(mode) if mode == "ntype" => options.positive = Some(false),
+            Value::Text(mode) => bail!("Unsupported 2D processing option {mode}"),
+            Value::Real(value) => {
+                ensure!((*value as f32).is_finite(), "2D coefficient out of range");
+                coefficients.push(*value as f32);
+            }
+        }
+    }
+    if !coefficients.is_empty() {
+        options.coefficients = Some(
+            coefficients
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Expected eight coefficients for phase=1,2"))?,
+        );
+    }
+    Ok(Command::TwoD(options))
+}
+
+fn is_parameter_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_vnmr_spellings_without_shell_interpretation() {
+        assert_eq!(
+            parse("rt('/data/series (first).fid')").unwrap(),
+            Command::Retrieve("/data/series (first).fid".into())
+        );
+        assert_eq!(parse("sw?").unwrap(), Command::Query("sw".into()));
+        assert_eq!(
+            parse("rp = -30").unwrap(),
+            Command::Set {
+                parameter: "rp".into(),
+                value: -30.0
+            }
+        );
+        assert_eq!(parse("wft").unwrap(), Command::Fourier { weighted: true });
+        assert!(parse("go").is_err());
+        assert!(parse("fn=1000").is_err());
+        assert!(parse("lb=nan").is_err());
+    }
+}
