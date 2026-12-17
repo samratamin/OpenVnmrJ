@@ -6,6 +6,7 @@ mod instrument;
 mod macro_task;
 mod magic;
 mod native;
+mod prediction;
 mod signal;
 mod two_d;
 mod workspace;

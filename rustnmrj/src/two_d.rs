@@ -1,4 +1,7 @@
-use crate::fid::{Dataset, Parameters};
+use crate::{
+    fid::{Dataset, Parameters},
+    prediction::Prediction,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rustfft::{FftPlanner, num_complex::Complex32};
 
@@ -110,13 +113,10 @@ pub(crate) fn transform(
             && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(2),
         "Expected two complete phase traces for every t1 increment"
     );
-    for name in ["proc", "proc1"] {
-        ensure!(
-            params.text(name).is_none_or(|mode| mode == "ft"),
-            "2D {name}='{}' is pending. Set {name}='ft' to run the Fourier-only recipe.",
-            params.text(name).unwrap_or_default()
-        );
-    }
+    ensure!(
+        params.text("proc").is_none_or(|mode| mode == "ft"),
+        "Only Fourier processing is supported in F2"
+    );
     for name in ["lsfid", "lsfid1", "phfid", "phfid1", "lsfrq", "lsfrq1"] {
         ensure!(
             !params.is_active(name) || params.number(name).unwrap_or_default() == 0.0,
@@ -132,6 +132,10 @@ pub(crate) fn transform(
     let acquired_f2 = dataset.trace(0)?.points.len();
     let n2 = point_count(params, "fn", acquired_f2)?;
     let n1 = point_count(params, "fn1", increments)?;
+    let prediction = Prediction::f1(params, increments, n1)?;
+    let f1_extent = prediction
+        .as_ref()
+        .map_or(increments, |prediction| prediction.extent(increments));
     ensure!(
         n2 <= MAX_POINTS / n1,
         "Requested 2D spectrum exceeds {MAX_POINTS} complex points"
@@ -150,7 +154,7 @@ pub(crate) fn transform(
             1.0
         },
     )?;
-    let weight1 = weights(params, "1", increments, f1.sweep, options.weighted, 0.5)?;
+    let weight1 = weights(params, "1", f1_extent, f1.sweep, options.weighted, 0.5)?;
     let (coefficients, positive) = coefficients(params, options)?;
 
     let mut fft = FftPlanner::new();
@@ -189,13 +193,27 @@ pub(crate) fn transform(
     for x in 0..n2 {
         for (t1, row) in rows.chunks_exact(n2).enumerate() {
             let [a, b] = row[x];
-            let weight = weight1[t1];
-            let sign = if positive { 1.0 } else { -1.0 };
-            real[t1] = Complex32::new(a.re * weight, b.re * weight * sign);
-            imag[t1] = Complex32::new(a.im * weight, b.im * weight * sign);
+            real[t1] = Complex32::new(a.re, b.re);
+            imag[t1] = Complex32::new(a.im, b.im);
         }
         real[increments..].fill(Complex32::default());
         imag[increments..].fill(Complex32::default());
+        if let Some(prediction) = &prediction {
+            prediction
+                .extend(&mut real)
+                .with_context(|| format!("F1 prediction at F2 point {x}, real channel"))?;
+            prediction
+                .extend(&mut imag)
+                .with_context(|| format!("F1 prediction at F2 point {x}, imaginary channel"))?;
+        }
+        for (t1, &weight) in weight1.iter().enumerate() {
+            real[t1] *= weight;
+            imag[t1] *= weight;
+            if !positive {
+                real[t1].im = -real[t1].im;
+                imag[t1].im = -imag[t1].im;
+            }
+        }
         fft1.process_with_scratch(&mut real, &mut scratch1);
         fft1.process_with_scratch(&mut imag, &mut scratch1);
         for y in (n1 / 2..n1).chain(0..n1 / 2) {
@@ -359,13 +377,25 @@ mod tests {
 
     #[test]
     fn azithromycin_reference() {
+        verify_azithromycin(false);
+    }
+
+    #[test]
+    fn azithromycin_saved_forward_lp() {
+        verify_azithromycin(true);
+    }
+
+    fn verify_azithromycin(linear_prediction: bool) {
         for (name, weighted) in [("gHSQCAD", true), ("zTOCSY", false)] {
+            let weighted = weighted || linear_prediction;
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
                 "../src/craft/fidlib/Azithromycin/Azithromycin_{name}_01.fid"
             ));
             let dataset = Dataset::open(&path).unwrap();
             let mut params = dataset.params.clone();
-            params.set("proc1", "ft".into());
+            if !linear_prediction {
+                params.set("proc1", "ft".into());
+            }
             let spectrum = transform(
                 &dataset,
                 &params,
@@ -377,7 +407,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!([spectrum.f2.count, spectrum.f1.count], [1024, 2048]);
-            let (y, reference): (usize, [f64; 4]) = if weighted {
+            let (y, reference): (usize, [f64; 4]) = if linear_prediction && name == "gHSQCAD" {
+                (
+                    689,
+                    [-0.0088921152, -0.0043727430, 0.00024500355, 0.000066746463],
+                )
+            } else if linear_prediction {
+                (614, [-2.8265326, -1.0596128, -0.06389967, 0.3053398])
+            } else if weighted {
                 (
                     689,
                     [-0.0079816831, -0.0039624982, 0.00014835941, 0.000082260805],
@@ -387,13 +424,24 @@ mod tests {
             };
             let [a, b] = spectrum.points[718 * spectrum.f1.count + y];
             for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(reference) {
+                let tolerance = if linear_prediction {
+                    0.000_010 * expected.abs().max(0.008)
+                } else {
+                    0.000_005 * expected.abs().max(0.001)
+                };
                 assert!(
-                    (f64::from(actual) - expected).abs() < 0.000_005 * expected.abs().max(0.001),
+                    (f64::from(actual) - expected).abs() < tolerance,
                     "{name}: {actual} vs VNMR {expected}"
                 );
             }
             if let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") {
-                let mode = if weighted { "wft2d" } else { "ft2d" };
+                let mode = if linear_prediction {
+                    "wft2d-lp"
+                } else if weighted {
+                    "wft2d"
+                } else {
+                    "ft2d"
+                };
                 let reference = std::fs::read(
                     Path::new(&directory).join(format!("Azithromycin_{name}_01-{mode}.dat")),
                 )
@@ -422,7 +470,12 @@ mod tests {
                     "{name}: relative RMS error {relative:.3e} across {} quadrature points",
                     n1 * n2
                 );
-                assert!(relative < 3.0e-6);
+                let tolerance = if linear_prediction && name == "gHSQCAD" {
+                    5.0e-4
+                } else {
+                    3.0e-6
+                };
+                assert!(relative < tolerance);
             }
         }
     }
