@@ -1,0 +1,923 @@
+// Native startup for the standard 400-MR with two VARDDS RF controllers,
+// one DDR receiver and the z-only PFG. See nvpsg/Console.cpp, ACode32.h,
+// MasterController.cpp, RFController.cpp and DDRController.cpp.
+use super::{CLOCK, DLOAD, DURATION, Fifo, Record, Scan, delay_ticks};
+use crate::fid::Parameters;
+use anyhow::{Context, Result, bail, ensure};
+use std::{fs, path::Path};
+
+const SYNC: u32 = 0xacd0_0004;
+const MSYNC: u32 = 0xacd0_0207;
+const FRTINIT: u32 = 0xacd0_0068;
+const IL_MODE: u32 = 0xacd0_00cf;
+const SETVT: u32 = 0xacd0_01fa;
+const WAIT4VT: u32 = 0xacd0_01fb;
+const TINFO: u32 = 0xacd0_0134;
+const TEMPCOMP: u32 = 0xacd0_013b;
+const AMPTBLS: u32 = 0xacd0_013a;
+const SAFESTATE: u32 = 0xacd0_000c;
+const AUX: u32 = 0xa400_0000;
+const INITDDR: u32 = 0xacd0_00d2;
+const NEXTSCANDDR: u32 = 0xacd0_00d4;
+const SETACQ_DDR: u32 = 0xacd0_00d3;
+const MIN_DELAY: u64 = 4;
+const RF_REGISTER_DEFAULTS: [u32; 3] = [0x1800_ffff, 0x1400_0000, 0x1000_0000];
+
+pub(super) struct Startup {
+    pub points: u32,
+    pub receiver: Receiver,
+    pub pad: u64,
+    pub channels: [Rf; 2],
+    lock: [u32; 8],
+    vt: [u32; 5],
+    vt_wait: Option<u32>,
+    tune: [u32; 7],
+    lock_interlock: u32,
+    probe_interlock: u32,
+    gain: u32,
+    shared_rf: bool,
+}
+
+impl Startup {
+    pub fn read(params: &Parameters, runtime: &Path, site_globals: &Path) -> Result<Self> {
+        let system = Parameters::open(&runtime.join("conpar")).context("Read the 400-MR conpar")?;
+        let globals = Parameters::open(site_globals).context("Read the 400-MR VNMR globals")?;
+        let site = Site {
+            system: &system,
+            globals: &globals,
+        };
+        ensure!(
+            system
+                .text("consoletype")
+                .is_some_and(|value| matches!(value, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
+                && system.number("h1freq") == Some(400.0)
+                && system.number("numrfch") == Some(2.0)
+                && system.number("numrcvrs") == Some(1.0)
+                && system.number("rfinterface") == Some(1.0)
+                && system.text("rftype") == Some("dd")
+                && system.text("amptype") == Some("aa")
+                && system.text("gradtype") == Some("nnl")
+                && system
+                    .values("ptsval")
+                    .is_some_and(|values| values.starts_with(&["600".into(), "600".into()])),
+            "Native 400-MR startup requires RF1/RF2 VARDDS, one DDR, and the standard z-only PFG"
+        );
+        ensure!(
+            params.text("rfchannel").is_none_or(|v| v == "12")
+                && params.text("rcvrs").is_none_or(|v| v == "y")
+                && params.text("il").is_none_or(|v| v == "n")
+                && params.text("array").is_none_or(str::is_empty)
+                && params
+                    .text("hs")
+                    .is_none_or(|v| v.bytes().all(|x| x == b'n'))
+                && params
+                    .text("dm")
+                    .is_none_or(|v| v.bytes().all(|x| x == b'n'))
+                && params.text("dp") == Some("y")
+                && params.text("load").is_none_or(|v| v == "n")
+                && params.text("wshim").is_none_or(|v| v == "n")
+                && params.text("alock").is_none_or(|v| v == "n")
+                && params.text("homo").is_none_or(|v| v == "n")
+                && [
+                    "ct", "celem", "ss", "ss2", "ni2", "ni3", "loc", "psi", "phi", "theta"
+                ]
+                .into_iter()
+                .all(|name| params.number(name).unwrap_or_default() == 0.0)
+                && ["nf", "nfmod"]
+                    .into_iter()
+                    .all(|name| params.number(name).is_none_or(|value| value == 1.0))
+                && (!params.is_active("spin") || params.number("spin") == Some(0.0))
+                && site.number("loc").unwrap_or_default() == 0.0,
+            "400-MR startup supports fresh, float, single-receiver data with no shim, sample, spin or interleave changes"
+        );
+        ensure!(
+            site.text("blankmode").is_none_or(|mode| mode != "u")
+                && site.text("PDDacquire").is_none_or(|mode| mode == "u")
+                && site.text("hdwshim").is_none_or(|mode| mode == "n")
+                && site
+                    .text("hipwrampenable")
+                    .is_none_or(|mode| mode.bytes().all(|v| v == b'n'))
+                && site.text("pfgon").is_none_or(|mode| mode == "nny")
+                && site.text("gradcorr").is_none_or(|mode| mode == "n")
+                && params
+                    .text("veripulse_gradcorr")
+                    .is_none_or(|mode| mode == "n")
+                && params.text("volumexmt").is_none_or(|mode| mode == "n")
+                && params.text("volumercv").is_none_or(|mode| mode == "y")
+                && params.text("rollcall").is_none()
+                && params
+                    .text("go_Options")
+                    .is_none_or(|flags| flags.is_empty() || flags == "debug"),
+            "The installation requests an unsupported 400-MR amplifier, PFG or automation mode"
+        );
+        let user_amptables =
+            directories::UserDirs::new().map(|user| user.home_dir().join("vnmrsys/amptables"));
+        let has_amp_tables = std::iter::once(runtime.join("amptables"))
+            .chain(user_amptables)
+            .any(|root| {
+                ["rf1", "rf2"]
+                    .into_iter()
+                    .any(|channel| root.join(channel).is_dir())
+            });
+        ensure!(
+            !has_amp_tables || (site.disabled("amptables") && site.disabled("pwrtables")),
+            "This 400-MR uses measured amplifier correction tables. Native startup requires the original RF correction for those tables"
+        );
+
+        let points = integral(params, "np", 2, 8 * 1024 * 1024)?;
+        ensure!(
+            points.is_multiple_of(2),
+            "400-MR acquisition requires an even np"
+        );
+        let observe = params.text("tn").context("Missing observe nucleus tn")?;
+        let decouple = params.text("dn").context("Missing decoupler nucleus dn")?;
+        ensure!(
+            matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1")),
+            "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
+        );
+        let channels = [
+            Rf::read(params, &site, 0, observe)?,
+            Rf::read(params, &site, 1, decouple)?,
+        ];
+        let shared_rf = channels[1].high_amp;
+        let gain = integral(params, "gain", 0, 60)?;
+        ensure!(gain.is_multiple_of(2), "400-MR receiver gain must be even");
+        let pad = if params.is_active("pad") {
+            delay_ticks(bounded(params, "pad", 0.0, 600.0)?)
+        } else {
+            0
+        };
+        let interlocks = params.text("interLocks").unwrap_or_default().as_bytes();
+        let vt_interlock = match interlocks.get(2) {
+            Some(b'n' | b'N') => 0,
+            Some(b'y' | b'Y') => 15,
+            _ => 14,
+        };
+        let lock_interlock = match interlocks.first() {
+            Some(b'y' | b'Y') => 15,
+            Some(b'w' | b'W') => 14,
+            _ => 0,
+        };
+        let probe_interlock = match params.text("pin") {
+            Some("n") => 0,
+            Some("w") => 14,
+            Some("y") | None => 15,
+            _ => bail!("Unsupported 400-MR probe interlock pin"),
+        };
+        let vt_type = site.range("vttype", 0.0, 2.0)?;
+        ensure!(
+            matches!(vt_type, 0.0 | 2.0),
+            "400-MR startup supports no VT or Highland VT"
+        );
+        let temperature_active = params.is_active("temp");
+        let vt = [
+            vt_type as u32,
+            if site
+                .text("masvt")
+                .is_some_and(|value| value.eq_ignore_ascii_case("y"))
+            {
+                171
+            } else {
+                440
+            },
+            if temperature_active {
+                (10.0 * bounded(params, "temp", -150.0, 150.0)?).round() as i32 as u32
+            } else {
+                30_000
+            },
+            (10.0 * bounded(params, "vtc", 0.0, 150.0)?).round() as u32,
+            vt_interlock,
+        ];
+        let vt_wait = if temperature_active && vt_type == 2.0 {
+            Some(integral(params, "vtwait", 0, 3600)?)
+        } else {
+            None
+        };
+        let spinner = match site.text("spintype") {
+            None | Some("liquids") => 1,
+            Some("tach") => 2,
+            Some("mas") => 3,
+            Some("nano") => 4,
+            Some("none") => 0,
+            _ => bail!("Unsupported 400-MR spinner type"),
+        };
+        let flow_range = site.number("vtflowrange").unwrap_or(25.0);
+        ensure!(
+            (25.0..=50.0).contains(&flow_range),
+            "Invalid 400-MR VT flow range"
+        );
+        let tune = [
+            2,
+            1,
+            1,
+            site.word_or("liqbear", 0xa000, 0xffff)?,
+            site.word_or("vtairflow", 10, 50)? * 25 / flow_range.round() as u32,
+            site.word_or(
+                "vtairlimits",
+                if matches!(spinner, 2 | 3) {
+                    0x200
+                } else if flow_range < 30.0 {
+                    0x307
+                } else {
+                    0x201
+                },
+                0xffff,
+            )?,
+            spinner,
+        ];
+        let lock = site.lock(runtime, params)?;
+        let receiver = Receiver::read(params, &site, points)?;
+        Ok(Self {
+            points,
+            receiver,
+            pad,
+            channels,
+            lock,
+            vt,
+            vt_wait,
+            tune,
+            lock_interlock,
+            probe_interlock,
+            gain,
+            shared_rf,
+        })
+    }
+
+    pub fn initialize(&self, node: &str, scan: Scan, elements: u32) -> Result<Record> {
+        let mut fifo = Fifo {
+            code: sync(node).to_vec(),
+            ..Fifo::default()
+        };
+        fifo.code.extend([FRTINIT, 0, 76]);
+        if node == "master1" {
+            fifo.code.extend([0xacd0_0136, 0, 0, 0xacd0_0208, 5]);
+            for chunk in b"rf1 rf2 ddr1 pfg1 \0\0".as_chunks::<4>().0 {
+                fifo.code.push(u32::from_be_bytes(*chunk));
+            }
+            fifo.code.extend([
+                DLOAD,
+                4,
+                0x0800_0000,
+                DURATION | 4,
+                AUX | 1,
+                AUX | 0x301,
+                0xacd0_0190,
+            ]);
+            fifo.code.extend(self.lock);
+            fifo.code.push(TINFO);
+            fifo.code.extend(self.tune);
+            fifo.code.extend([0xacd0_0135, self.probe_interlock]);
+        }
+        fifo.code.push(SETVT);
+        fifo.code.extend(self.vt);
+        wait_segment(node, &mut fifo);
+        if let Some(wait) = self.vt_wait {
+            for policy in [0, self.vt[4]] {
+                fifo.code.extend([WAIT4VT, policy, wait]);
+                wait_segment(node, &mut fifo);
+            }
+        }
+        match node {
+            "master1" => {
+                // Single standard receiver via TR_INTERCONNECT::packOutputBuffer.
+                fifo.code.extend([
+                    0xacd0_0193,
+                    (self.gain << 16) | 10,
+                    0x1011,
+                    0x1800 | (self.gain / 2),
+                    0x2000,
+                    0x2800,
+                    0x3000,
+                    0x4000,
+                    0x5800,
+                    0x6000,
+                    0x7000,
+                    0x0800_1000,
+                ]);
+                fifo.code.extend([
+                    DLOAD,
+                    6,
+                    AUX | 0x41e,
+                    0x0800_0000,
+                    AUX | 0x500,
+                    DURATION | 4,
+                    AUX | 0x600,
+                    DURATION | 4,
+                    0xacd0_01fe,
+                    self.lock_interlock,
+                ]);
+            }
+            "rf1" | "rf2" => {
+                let primary = node == "rf1";
+                self.channels[usize::from(!primary)].initialize(primary, self.shared_rf, &mut fifo);
+            }
+            "pfg1" => fifo.code.extend([
+                0xacd0_0155,
+                4,
+                0xacd0_0156,
+                0x0800_0000,
+                0xacd0_0156,
+                0x0c00_0000,
+                0xacd0_0156,
+                0x1000_0000,
+                DLOAD,
+                4,
+                0x1400_4000,
+                0x1800_4000,
+                0x1c00_4000,
+                DURATION | 240,
+                0xacd0_0186,
+                0,
+                0xffff_0000,
+                0,
+                0xffff_0000,
+                0,
+                0,
+                0,
+                0,
+                0x0001_0000,
+            ]),
+            "ddr1" => self
+                .receiver
+                .initialize(scan, self.points, elements, &mut fifo),
+            "lock1" => {}
+            _ => bail!("Unsupported 400-MR controller {node}"),
+        }
+        fifo.code.extend([IL_MODE, 0, super::NEXTCODESET]);
+        Ok(Record::from_words(2, 0, fifo.code))
+    }
+
+    pub fn low_core(&self, scan: Scan, elements: u32, tppi: u32) -> Record {
+        // nvpsg/lc.h. Acqparams has 93 words, followed by the autodata
+        // structure initialized with the original acquisition sentinels.
+        let mut words = vec![0; 104];
+        for (index, value) in [
+            (0, self.points),
+            (1, scan.nt),
+            (10, 12),
+            (11, 93),
+            (12, 4),
+            (14, scan.active_bs),
+            (18, scan.phase_cycle),
+            (23, elements - 1),
+            (27, 1),
+            (28, 2),
+            (29, 3),
+            (39, tppi),
+            (94, 0x21839),
+            (95, 0x21839),
+            (97, 0x21839),
+            (99, 0x21839),
+            (100, 0x21839),
+            (101, 0x21839),
+            (102, 0x21832),
+            (103, 0x21833),
+        ] {
+            words[index] = value;
+        }
+        Record::from_words(1, 0, words)
+    }
+
+    pub fn is_shared_rf(&self) -> bool {
+        self.shared_rf
+    }
+}
+
+pub(super) fn sync(node: &str) -> &'static [u32] {
+    if node == "master1" {
+        &[MSYNC, 320, 0]
+    } else {
+        &[SYNC, 320]
+    }
+}
+
+fn wait_segment(node: &str, fifo: &mut Fifo) {
+    if node != "lock1" {
+        fifo.code.extend([DLOAD, 1, DURATION | 8_000_000]);
+    }
+}
+
+struct Site<'a> {
+    system: &'a Parameters,
+    globals: &'a Parameters,
+}
+
+impl Site<'_> {
+    fn text(&self, name: &str) -> Option<&str> {
+        self.globals.text(name).or_else(|| self.system.text(name))
+    }
+
+    fn number(&self, name: &str) -> Option<f64> {
+        self.globals
+            .number(name)
+            .or_else(|| self.system.number(name))
+    }
+
+    fn disabled(&self, name: &str) -> bool {
+        self.globals
+            .values(name)
+            .is_some_and(|_| !self.globals.is_active(name))
+            || self.number(name) == Some(0.0)
+    }
+
+    fn range(&self, name: &str, min: f64, max: f64) -> Result<f64> {
+        let value = self
+            .number(name)
+            .with_context(|| format!("Missing 400-MR site parameter {name}"))?;
+        ensure!(
+            (min..=max).contains(&value),
+            "400-MR site {name}={value} is outside {min}–{max}"
+        );
+        Ok(value)
+    }
+
+    fn word_or(&self, name: &str, default: u32, max: u32) -> Result<u32> {
+        self.number(name).map_or(Ok(default), |value| {
+            ensure!(
+                (0.0..=f64::from(max)).contains(&value),
+                "400-MR site {name}={value} is outside the controller range"
+            );
+            Ok(value.round() as u32)
+        })
+    }
+
+    fn lock(&self, runtime: &Path, params: &Parameters) -> Result<[u32; 8]> {
+        let source = fs::read_to_string(runtime.join("nuctables/lockfreqtab"))
+            .context("Read 400-MR nuctables/lockfreqtab")?;
+        let [_, intermediate, sign, reference, ..] = source
+            .lines()
+            .map(|line| {
+                line.split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+            })
+            .find(|fields| fields.first() == Some(&"400"))
+            .context("No 400 MHz lock frequency table entry")?[..]
+        else {
+            bail!("Incomplete 400 MHz lock frequency table entry");
+        };
+        let intermediate: f64 = intermediate.parse()?;
+        let reference: f64 = reference.parse()?;
+        ensure!(
+            intermediate.is_finite() && reference.is_finite(),
+            "Invalid 400-MR lock frequency table"
+        );
+        let frequency = self.range("lockfreq", 60.0, 63.0)?;
+        let frequency = match sign {
+            "+" => frequency + intermediate,
+            "-" => frequency - intermediate,
+            _ => bail!("Invalid 400-MR lock mixing direction"),
+        };
+        let [high, low] = double((frequency - reference).abs());
+        let time_constant = |name, default: u32| {
+            params
+                .number(name)
+                .or_else(|| self.number(name))
+                .map_or(default, |value| {
+                    let rounded = value.round() as u32;
+                    if (1..=4).contains(&rounded) {
+                        rounded
+                    } else {
+                        default
+                    }
+                })
+        };
+        let fast = time_constant("locktc", 1) - 1;
+        let slow = time_constant("lockacqtc", 4) - 1;
+        let shimset = self.range("shimset", 1.0, 27.0)?;
+        Ok([
+            shimset as u32,
+            self.range("z0", -0x80_0000 as f64, 0x7f_ffff as f64)?
+                .round() as i32 as u32,
+            self.range("lockgain", 0.0, 70.0)?.round() as u32,
+            self.range("lockpower", 0.0, 63.0)?.round() as u32,
+            self.range("lockphase", 0.0, 360.0)?.round() as u32,
+            high,
+            low,
+            0xa500_0000 | slow << 16 | fast << 8 | slow,
+        ])
+    }
+}
+
+pub(super) struct Rf {
+    fine: u32,
+    gate: u32,
+    flags: u32,
+    mixer_high: bool,
+    high_amp: bool,
+    tune_power: u32,
+    temperature_compensation: u32,
+    attenuator: u32,
+    tuning: [u32; 19],
+}
+
+impl Rf {
+    fn read(params: &Parameters, site: &Site<'_>, index: usize, nucleus: &str) -> Result<Self> {
+        let observe = index == 0;
+        let [freq, offset, power, fine, legacy_fine, tune] = if observe {
+            ["sfrq", "tof", "tpwr", "tpwrf", "tpwrm", "tupwr"]
+        } else {
+            ["dfrq", "dof", "dpwr", "dpwrf", "dpwrm", "dutupwr"]
+        };
+        let parked = !observe
+            && params.text("tn") == Some("H1")
+            && params
+                .number(freq)
+                .is_some_and(|frequency| (98.0..=103.0).contains(&frequency));
+        let (low, high) = if nucleus == "H1" && !parked {
+            (395.0, 405.0)
+        } else {
+            (98.0, 103.0)
+        };
+        let frequency = bounded(params, freq, low, high)?;
+        let offset = params.number(offset).unwrap_or(0.0);
+        ensure!(
+            offset.abs() <= 200_000.0,
+            "400-MR {nucleus} offset is outside the supported band"
+        );
+        let frequency_base = frequency - offset / 1e6;
+        let coarse = bounded(params, power, -16.0, 63.0)?;
+        let limit_name = format!("maxattench{}", index + 1);
+        let limit = params
+            .number(&limit_name)
+            .filter(|_| params.is_active(&limit_name))
+            .or_else(|| site.number(&limit_name))
+            .unwrap_or(63.0);
+        ensure!(
+            (-16.0..=63.0).contains(&limit),
+            "Invalid {limit_name} RF power limit"
+        );
+        ensure!(
+            coarse <= limit,
+            "400-MR {power}={coarse} exceeds {limit_name}={limit}"
+        );
+        let fine = params
+            .number(fine)
+            .or_else(|| params.number(legacy_fine))
+            .unwrap_or(4095.0);
+        ensure!(
+            (0.0..=4095.0).contains(&fine),
+            "Invalid 400-MR {power} fine power"
+        );
+        let fine = (fine * (65535.0 / 4095.0)) as u32;
+        let mixer_high = frequency_base > 150.0;
+        let high_amp = frequency_base > site.number("amphbmin").unwrap_or(310.0);
+        let mode = params
+            .text("ampmode")
+            .and_then(|modes| modes.as_bytes().get(index))
+            .copied()
+            .unwrap_or(b'd');
+        ensure!(
+            matches!(mode, b'd' | b'c' | b'p' | b'i'),
+            "Unsupported 400-MR amplifier mode on RF{}",
+            index + 1
+        );
+        let cw = mode == b'c' || !observe && matches!(mode, b'd' | b'i');
+        let flags = if cw { 0x80 } else { 0 };
+        let mask = if observe { 0xf6 } else { 0xf7 };
+        let gate = 0x0800_0000
+            | mask << 12
+            | 0x10
+            | if mixer_high { 0x40 } else { 0 }
+            | if observe { 0 } else { 1 }
+            | if !observe && cw { 0x20 } else { 0 }
+            | flags;
+        let temperature_compensation = match site.text("rftempcomp") {
+            Some("y") => 1,
+            Some("c") => 2,
+            _ => 0,
+        };
+        let tune_power = params
+            .number(tune)
+            .map_or(u32::MAX, |power| power as i32 as u32);
+        Ok(Self {
+            fine: 0x1c00_0000 | fine,
+            gate,
+            flags,
+            mixer_high,
+            high_amp,
+            tune_power,
+            temperature_compensation,
+            attenuator: AUX | 0x600 | attenuator(coarse),
+            tuning: tuning(frequency_base + offset / 1e6 + site.range("iffreq", 20.0, 20.0)?)?,
+        })
+    }
+
+    fn initialize(&self, observe: bool, shared: bool, fifo: &mut Fifo) {
+        fifo.code
+            .extend([TEMPCOMP, self.temperature_compensation, DLOAD, 4, self.fine]);
+        fifo.code.extend(RF_REGISTER_DEFAULTS);
+
+        // RFController::initAmpLinearization, the identity-map case. Supply
+        // three complete 256-entry maps even when linearization is inactive.
+        fifo.code.extend([AMPTBLS, 1, 64, 1]);
+        fifo.code.extend(std::iter::repeat_n(0, 256));
+        fifo.code.extend(0..256);
+        fifo.code.extend(std::iter::repeat_n(0x1_0000, 256));
+        let scale = 65534.0 / 65535.0 / 64.0;
+        fifo.code
+            .extend((1..=64).map(|index| (((f64::from(index) * scale) * 65535.0) as u32) << 16));
+
+        fifo.pending.extend(if observe && shared {
+            Some(0x0802_9029)
+        } else {
+            None
+        });
+        fifo.pending.extend([self.gate, DURATION | 4]);
+        fifo.flush();
+        fifo.code.extend([SAFESTATE, self.flags]);
+        fifo.pending.extend(self.tuning);
+        fifo.pending
+            .extend([self.attenuator, AUX | 0x700 | u32::from(!observe && shared)]);
+        fifo.flush();
+        fifo.code.extend([
+            0xacd0_0137,
+            0,
+            TINFO,
+            u32::from(self.high_amp),
+            u32::from(self.mixer_high),
+            self.tune_power,
+            DLOAD,
+            1,
+            DURATION | 4,
+        ]);
+    }
+
+    pub fn increment(&self, fifo: &mut Fifo) {
+        fifo.pending.extend([DURATION | 13, self.fine]);
+        fifo.pending.extend(RF_REGISTER_DEFAULTS);
+        fifo.pending.extend([self.gate, DURATION | 4]);
+        fifo.pending.extend(self.tuning);
+        fifo.pending
+            .extend([self.attenuator, DURATION | 4, DURATION | 223]);
+    }
+
+    pub fn default_gate(&self) -> u32 {
+        self.gate
+    }
+}
+
+fn attenuator(power: f64) -> u32 {
+    let loss = 63 - power as i32;
+    let (loss, pad) = if loss > 63 {
+        (loss - 16, 0x80)
+    } else {
+        (loss, 0)
+    };
+    !(pad | ((loss as u8 & 63).reverse_bits() >> 1)) as u32
+}
+
+fn tuning(mhz: f64) -> Result<[u32; 19]> {
+    // Synthesizer.cpp VARDDS breakpoints, ftw1_base, ftw2_base, format_dds.
+    let hz = mhz * 1e6;
+    let high = hz as f32 > 325e6_f32;
+    let folded = if high { 720e6 - hz } else { hz };
+    let rf_switch: u32 = if high { 0x0355_5555 } else { 0x00aa_aaaa };
+    let mut word2 = (65536.0 * folded / 782.5e6) as u32 & 0xff00;
+    let clk = |word| 65536.0 * folded / f64::from(word);
+    for _ in 0..15 {
+        if clk(word2) <= 819e6 {
+            break;
+        }
+        word2 += 16;
+    }
+    ensure!(
+        clk(word2) <= 819e6,
+        "400-MR DDS tuning word is out of range"
+    );
+    let word1 = ((((clk(word2) / 3.0) - 240e6) / 240e6) * 4294967296.0) as i32;
+    let [a, b, c, d] = word1.to_le_bytes().map(u32::from);
+    let rounded = mhz.round() as u32;
+    Ok([
+        18,
+        1,
+        0,
+        0,
+        a,
+        b,
+        c,
+        d,
+        0,
+        0,
+        word2 & 255,
+        word2 >> 8,
+        rf_switch & 255,
+        (rf_switch >> 8) & 255,
+        (rf_switch >> 16) & 255,
+        0,
+        rounded & 255,
+        rounded >> 8,
+        0x1ff,
+    ]
+    .map(|word| AUX | word))
+}
+
+pub(super) struct Receiver {
+    pub acquire: u64,
+    pub alfa: u64,
+    sample_rate: f64,
+    sw1: f64,
+    sw2: f64,
+    oversample1: f64,
+    oversample2: f64,
+    xs1: f64,
+    data_first: u32,
+    data_block: u32,
+    corrections: [f64; 4],
+    sample_offset: f64,
+    phase_step: f64,
+}
+
+impl Receiver {
+    fn read(params: &Parameters, site: &Site<'_>, points: u32) -> Result<Self> {
+        ensure!(
+            [
+                "ddrsr",
+                "ddrcr",
+                "ddrstages",
+                "ddrm1",
+                "ddrm2",
+                "ddro1",
+                "ddro2",
+                "ddrx1",
+                "ddrx2",
+                "ddrfw1",
+                "ddrfw2",
+                "ddrsd",
+                "ascale",
+            ]
+            .into_iter()
+            .all(|name| !params.is_active(name))
+                && params
+                    .values("ddrtc")
+                    .is_none_or(|_| params.is_active("ddrtc"))
+                && params.text("interp").is_none_or(|value| value == "n")
+                && params.text("expargs").is_none_or(str::is_empty)
+                && site.text("clr_at_blksize").is_none_or(|value| value == "n")
+                && !params.is_active("rof3"),
+            "Unsupported custom 400-MR DDR filtering or receiver timing setup"
+        );
+        let sweep = bounded(params, "sw", 1_000.0, 50_000.0)?;
+        let at = bounded(params, "at", 1e-6, 0.82)?;
+        ensure!(
+            (at - f64::from(points) / (2.0 * sweep)).abs() <= 0.5 / CLOCK,
+            "400-MR at does not match np / (2 * sw)"
+        );
+        let alfa = if params.is_active("alfa") {
+            bounded(params, "alfa", 2.0, 1000.0)? * 1e-6
+        } else {
+            6e-6
+        };
+        let sample_rate = 5.0e6;
+        let decimation2 = if sweep > 5000.0 { 4.0 } else { 8.0 };
+        let decimation1 = (sample_rate / decimation2 / sweep + 0.5) as u32;
+        let raw_sw1 = sample_rate / f64::from(decimation1);
+        let raw_sw2 = raw_sw1 / decimation2;
+        let sw1 = raw_sw1 + 0.5;
+        let sw2 = raw_sw2 + 0.5;
+        let max_correction = if decimation1 > 50 {
+            3.6 * f64::from(decimation1) + 100.0
+        } else {
+            6.8 * f64::from(decimation1) - 80.0
+        };
+        let oversample2 = if params.values("ddrmaxcr").is_some() && !params.is_active("ddrmaxcr") {
+            75.0
+        } else {
+            max_correction.min(75.0)
+        };
+        let group_delay = if params.is_active("ddrtc") {
+            bounded(params, "ddrtc", 0.0, 1000.0)? * 1e-6
+        } else {
+            alfa
+        };
+        let acquired = ((f64::from(points) / 2.0) * sample_rate / sweep) as u32;
+        let block = if acquired > 5000 { 1000 } else { 500 };
+        let (data_first, data_block) = if block >= acquired {
+            (acquired, acquired)
+        } else {
+            let expected = block + (acquired % block) / (acquired / block);
+            (expected + acquired % expected, expected)
+        };
+        let rcvr = |name, min: f64, max: f64, default| -> Result<f64> {
+            let value = site.number(name).unwrap_or(default);
+            ensure!(
+                (min..=max).contains(&value),
+                "400-MR receiver correction {name} is out of range"
+            );
+            Ok(value)
+        };
+        let corrections = [
+            rcvr("rcvrp", -360.0, 360.0, 0.0)?,
+            rcvr("rcvra", 0.0, 10.0, 1.0)?,
+            0.0,
+            0.0,
+        ];
+        let sample_offset =
+            params.number("roff").unwrap_or(0.0) + rcvr("rcvrf", -50000.0, 50000.0, 0.0)?;
+        ensure!(
+            sample_offset.abs() <= 50_000.0,
+            "400-MR receiver offset is outside supported range"
+        );
+        let phase_step = 1.0 + rcvr("rcvrp1", -360.0, 360.0, 0.0)?;
+        Ok(Self {
+            acquire: delay_ticks(at),
+            alfa: delay_ticks(alfa),
+            sample_rate,
+            sw1,
+            sw2,
+            oversample1: 7.0,
+            oversample2,
+            xs1: -group_delay * sample_rate,
+            data_first,
+            data_block,
+            corrections,
+            sample_offset,
+            phase_step,
+        })
+    }
+
+    fn initialize(&self, scan: Scan, points: u32, elements: u32, fifo: &mut Fifo) {
+        let pairs = points / 2;
+        let buffers = scan.receiver_buffers(super::DDR_DATA_BYTES / 8 / pairs, elements);
+        fifo.code.extend([
+            INITDDR,
+            42,
+            elements,
+            buffers,
+            8 * pairs,
+            1,
+            1,
+            0x0880_0380,
+            self.data_first,
+            self.data_block,
+            buffers,
+            pairs,
+            pairs,
+            0,
+            8,
+            200,
+            200,
+        ]);
+        for value in self.corrections.into_iter().chain([
+            self.sample_rate * 1e-6,
+            self.sw1,
+            self.oversample1,
+            self.xs1,
+            1.0,
+            self.sw2,
+            self.oversample2,
+            0.0,
+            1.0,
+        ]) {
+            fifo.code.extend(double(value));
+        }
+        fifo.code.extend([DLOAD, 2, 0x0807_f001, DURATION | 4]);
+    }
+
+    pub fn sample(&self, fifo: &mut Fifo, index: u32, delay: u64, explicit: bool) {
+        fifo.flush();
+        fifo.code
+            .extend([NEXTSCANDDR, 9, index, 0, 0x42, MIN_DELAY as u32]);
+        fifo.code.extend(double(self.sample_offset));
+        fifo.code.extend(double(self.phase_step));
+        fifo.pending
+            .extend([0x0804_7000, DURATION | (160 - 4), 0x0800_9009]);
+        fifo.delay(delay - 160);
+        fifo.pending
+            .push(if explicit { 0x0800_1001 } else { 0x0800_9009 });
+        fifo.flush();
+        fifo.code.extend([SETACQ_DDR, 1]);
+        fifo.delay(self.acquire);
+        if explicit {
+            fifo.pending.push(0x0800_1000);
+        }
+        fifo.pending.push(0x0800_d000);
+    }
+}
+
+fn double(value: f64) -> [u32; 2] {
+    let value = value.to_bits();
+    [(value >> 32) as u32, value as u32]
+}
+
+pub(super) fn integral(params: &Parameters, name: &str, min: u32, max: u32) -> Result<u32> {
+    let number = bounded(params, name, f64::from(min), f64::from(max))?;
+    ensure!(
+        number.fract() == 0.0,
+        "400-MR {name} must be a whole number"
+    );
+    Ok(number as u32)
+}
+
+fn bounded(params: &Parameters, name: &str, min: f64, max: f64) -> Result<f64> {
+    let value = params
+        .number(name)
+        .with_context(|| format!("Missing 400-MR parameter {name}"))?;
+    ensure!(
+        (min..=max).contains(&value),
+        "400-MR {name}={value} is outside {min}–{max}"
+    );
+    Ok(value)
+}

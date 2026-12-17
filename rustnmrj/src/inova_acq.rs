@@ -125,8 +125,9 @@ impl Job {
                                 experiment.procpar.display()
                             ));
                             log(format!(
-                                "400-MR s2pul calibration {}",
-                                experiment.reference.display()
+                                "400-MR site parameters {} and {}",
+                                experiment.runtime.join("conpar").display(),
+                                experiment.globals.display()
                             ));
                             return crate::ddr::run_mr_experiment(
                                 address,

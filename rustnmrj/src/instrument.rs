@@ -69,7 +69,6 @@ pub struct Profile {
     pub inova_globals: PathBuf,
     pub inova_mas_port: PathBuf,
     pub inova_spinner_limit_hz: u16,
-    pub mr_s2pul_reference: PathBuf,
 }
 
 impl Default for Profile {
@@ -83,7 +82,6 @@ impl Default for Profile {
             inova_globals: PathBuf::new(),
             inova_mas_port: PathBuf::new(),
             inova_spinner_limit_hz: 0,
-            mr_s2pul_reference: PathBuf::new(),
         }
     }
 }
@@ -142,7 +140,6 @@ impl Profile {
             inova_globals: self.inova_globals.clone(),
             inova_mas_port: self.inova_mas_port.clone(),
             inova_spinner_limit_hz: self.inova_spinner_limit_hz,
-            mr_s2pul_reference: self.mr_s2pul_reference.clone(),
         };
         detected.validate()?;
         Ok(detected)
@@ -180,7 +177,7 @@ impl Profile {
         }
     }
 
-    pub(crate) fn inova_globals_file(&self) -> Result<PathBuf> {
+    pub(crate) fn vnmr_globals_file(&self) -> Result<PathBuf> {
         if !self.inova_globals.as_os_str().is_empty() {
             return Ok(self.inova_globals.clone());
         }
@@ -197,15 +194,11 @@ impl Profile {
         }
         ensure!(
             self.inova_globals.as_os_str().is_empty() || self.inova_globals.is_absolute(),
-            "Use an absolute path to the INOVA global parameters"
+            "Use an absolute path to the VNMR global parameters"
         );
         ensure!(
             self.inova_mas_port.as_os_str().is_empty() || self.inova_mas_port.is_absolute(),
             "Use an absolute device path for the CM MAS serial controller"
-        );
-        ensure!(
-            self.mr_s2pul_reference.as_os_str().is_empty() || self.mr_s2pul_reference.is_absolute(),
-            "Use an absolute directory for the 400-MR s2pul calibration"
         );
         ensure!(
             self.runtime.is_absolute(),

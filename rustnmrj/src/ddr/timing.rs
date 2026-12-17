@@ -1,17 +1,21 @@
 // 400-MR scan code for a calibrated two-channel, six-controller profile.
 // Opcodes and FIFO word formats follow nvpsg/ACode32.h, Controller.cpp,
-// RFController.cpp and nvacq/A32Interp.c. Startup calibration remains opaque.
+// RFController.cpp and nvacq/A32Interp.c.
 use super::{COMBO_BYTES, Program, Record, acquisition_timeout, read};
 use crate::fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "native.rs"]
+mod native;
 #[path = "pattern.rs"]
 mod pattern;
 #[path = "sequence.rs"]
 mod sequence;
 #[path = "solids.rs"]
 mod solids;
+#[path = "startup.rs"]
+mod startup;
 use pattern::Patterns;
 use sequence::{Element, Event, Sequence};
 
@@ -51,8 +55,14 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
     crate::psg::editable_parameter(name)
         || matches!(
             name,
-            "aX90"
+            "sfrq"
+                | "dfrq"
+                | "aX90"
                 | "pwX90"
+                | "aXecho"
+                | "pwXecho"
+                | "t1Xecho"
+                | "t2Xecho"
                 | "rd"
                 | "ad"
                 | "aHtppm"
@@ -596,6 +606,12 @@ fn observe_rf(
             && pulse[11] == 0x0801_0010,
         "Unexpected 400-MR observe pulse or receiver gate layout"
     );
+    emit_observe_events(element, fifo, &pulse[5..8]);
+    fifo.pending.extend_from_slice(&pulse[8..]);
+    Ok(after)
+}
+
+fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
     for event in &element.events {
         match *event {
             Event::Delay(ticks) => fifo.delay(ticks),
@@ -607,10 +623,10 @@ fn observe_rf(
                 phase,
                 ref shape,
             } => {
-                fifo.pending.push(prefix[1]);
+                fifo.pending.push(0x0803_9039);
                 fifo.phase(phase);
                 fifo.delay(before);
-                fifo.pending.push(pulse[1]);
+                fifo.pending.push(0x0800_6006);
                 if let Some(shape) = shape {
                     // Latch on the first waveform state rather than its duration word.
                     fifo.pending.push(0x0400_0000 | shape.state_ticks);
@@ -619,14 +635,12 @@ fn observe_rf(
                 } else {
                     fifo.delay(width);
                 }
-                fifo.pending.push(pulse[3]);
+                fifo.pending.push(0x0800_6000);
                 fifo.delay(after);
-                fifo.pending.extend_from_slice(&pulse[5..8]);
+                fifo.pending.extend_from_slice(restore);
             }
         }
     }
-    fifo.pending.extend_from_slice(&pulse[8..]);
-    Ok(after)
 }
 
 fn delay_ticks(seconds: f64) -> u64 {
@@ -671,6 +685,20 @@ impl Fifo {
 }
 
 impl Record {
+    fn from_words(kind: u32, number: u32, words: Vec<u32>) -> Self {
+        let header = [kind << 28 | number, words.len() as u32 * 4, 0, 0, 0, 0];
+        let bytes = header
+            .into_iter()
+            .chain(words)
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        Self {
+            kind,
+            number,
+            bytes,
+        }
+    }
+
     fn replace_words(&mut self, edit: impl FnOnce(&mut Vec<u32>) -> Result<()>) -> Result<()> {
         let payload = &self.bytes[COMBO_BYTES..];
         ensure!(
@@ -779,6 +807,97 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compiles_400mr_site_settings_without_controller_assets() {
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostecho.c",
+            "psglib/hostshape.c",
+            "psglib/hostloop.c",
+            "shapelib/MRExcite.RF",
+        ] {
+            let dest = site.path().join(file);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), dest).unwrap();
+        }
+        for case in [
+            "400mr-s2pul.par",
+            "400mr-site-edited.par",
+            "400mr-hahnecho1d.par",
+            "400mr-dqcosy.par",
+            "400mr-hostloop.par",
+            "400mr-s2pul-mixed.par",
+            "400mr-s2pul-long.par",
+            "400mr-cosy-native.par",
+            "400mr-cosy.par",
+            "400mr-cosy-five.par",
+            "400mr-hostecho.par",
+            "400mr-hostshape.par",
+            "400mr-onepul-tppm.par",
+            "400mr-onepul-spinal.par",
+        ] {
+            let folder = fixture(case);
+            let source = tempfile::tempdir().unwrap();
+            let procpar = source.path().join("procpar");
+            std::fs::copy(folder.join("procpar"), &procpar).unwrap();
+            let native = Program::from_mr_site(
+                &procpar,
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let original = Program::open(&folder).unwrap();
+            for (node, records) in original.controllers {
+                assert_eq!(records.len(), native.controllers[&node].len());
+                for (expected, actual) in records.iter().zip(&native.controllers[&node]) {
+                    let prefix = format!("{case} {node} {}:{}", expected.kind, expected.number);
+                    assert_eq!(expected.bytes.len(), actual.bytes.len(), "{prefix}");
+                    for (index, (left, right)) in expected
+                        .bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(actual.bytes.as_chunks::<4>().0)
+                        .enumerate()
+                    {
+                        assert_eq!(left, right, "{prefix} word {index}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_400mr_rejects_unsafe_rf_settings_before_download() {
+        for (case, name, value, reason) in [
+            ("400mr-s2pul.par", "tpwr", 64.0, "tpwr=64"),
+            ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
+            ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
+            (
+                "400mr-hahnecho1d.par",
+                "d1",
+                0.1,
+                "above the original 10% limit",
+            ),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(case).join("procpar"),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe RF settings must fail before download");
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
     }
 

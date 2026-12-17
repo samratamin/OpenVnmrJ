@@ -186,22 +186,31 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if first.as_deref().and_then(std::ffi::OsStr::to_str) == Some("--inspect-mr-experiment") {
+    if let Some(command @ ("--inspect-mr-experiment" | "--inspect-mr-site")) =
+        first.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
         let result = (|| {
-            let (Some(experiment), Some(reference)) = (args.next(), args.next()) else {
+            let (Some(experiment), Some(second)) = (args.next(), args.next()) else {
                 anyhow::bail!(
-                    "Usage: rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION [VNMR_DIRECTORY]"
+                    "Usage: rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS"
                 );
             };
             let mut procpar = PathBuf::from(experiment);
             if procpar.is_dir() {
                 procpar.push("procpar");
             }
+            if command == "--inspect-mr-site" {
+                let globals = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| anyhow::anyhow!("Specify the VNMR global parameter file"))?;
+                return ddr::inspect_mr_site(&procpar, &PathBuf::from(second), &globals);
+            }
             let runtime = args
                 .next()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/vnmr"));
-            ddr::inspect_mr_experiment(&procpar, &PathBuf::from(reference), &runtime)
+            ddr::inspect_mr_experiment(&procpar, &PathBuf::from(second), &runtime)
         })();
         match result {
             Ok(report) => println!("{report}"),
@@ -620,14 +629,10 @@ impl App {
                     })
                     .collect();
                 if console == ConsoleFamily::Mr {
-                    ensure!(
-                        !self.profile.mr_s2pul_reference.as_os_str().is_empty(),
-                        "Set the 400-MR calibration directory in Instrument Configuration before go"
-                    );
                     native_acquisition::Source::MrExperiment(ddr::MrExperiment {
                         procpar,
-                        reference: self.profile.mr_s2pul_reference.clone(),
                         runtime: self.profile.runtime.clone(),
+                        globals: self.profile.vnmr_globals_file()?,
                         edits,
                         decoupling: self
                             .recipe
@@ -644,7 +649,7 @@ impl App {
                     native_acquisition::Source::Experiment {
                         procpar,
                         runtime: self.profile.runtime.clone(),
-                        globals: self.profile.inova_globals_file()?,
+                        globals: self.profile.vnmr_globals_file()?,
                         edits,
                     }
                 }
@@ -1228,17 +1233,6 @@ impl App {
                         );
                         ui.end_row();
                     }
-                    if self.draft.console == ConsoleFamily::Mr {
-                        ui.label("400-MR calibration directory");
-                        let mut reference = self.draft.mr_s2pul_reference.to_string_lossy().into_owned();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut reference).desired_width(290.0))
-                            .changed()
-                        {
-                            self.draft.mr_s2pul_reference = reference.into();
-                        }
-                        ui.end_row();
-                    }
                     if self.draft.console == ConsoleFamily::Inova {
                         ui.label("Spinner limit (Hz)");
                         ui.add(egui::DragValue::new(&mut self.draft.inova_spinner_limit_hz)
@@ -1258,6 +1252,8 @@ impl App {
                             self.draft.inova_mas_port = port.into();
                         }
                         ui.end_row();
+                    }
+                    if matches!(self.draft.console, ConsoleFamily::Inova | ConsoleFamily::Mr) {
                         ui.label("VNMR globals");
                         let mut globals = self.draft.inova_globals.to_string_lossy().into_owned();
                         if ui

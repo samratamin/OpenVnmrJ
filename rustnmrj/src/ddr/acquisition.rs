@@ -465,6 +465,15 @@ impl Transfer {
             .map_err(|error| anyhow::anyhow!("DDS download {node}, message {command}: {error}"))
     }
 
+    fn finish_download(&self, node: &str) -> Result<()> {
+        self.download_command(node, TRANSFER_COMPLETE, 0, "Transfer Cmplt")?;
+        ensure!(
+            self.control[node].wait_for_acknowledgments(REQUEST_TIMEOUT)?,
+            "{node} did not acknowledge DDS transfer completion"
+        );
+        Ok(())
+    }
+
     fn capacity(&mut self, node: &str, peer: GUID) -> Result<i16> {
         self.download_command(node, BUFFER_QUERY, 0, "Query for NBufs")?;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -490,13 +499,13 @@ impl Transfer {
         basename: &str,
         record: &Record,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let kind = ["", "lc", "f", "p", "t"][record.kind as usize];
         let label = format!("{basename}{kind}{}", record.number);
         let crc = crc32(&record.bytes);
         for (fragment, data) in record.bytes.chunks(MAX_FRAGMENT).enumerate() {
             if cancel.load(Ordering::Acquire) {
-                bail!("DDS download canceled");
+                return Ok(false);
             }
             self.control[node]
                 .write(
@@ -531,7 +540,7 @@ impl Transfer {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn signal_receiver(&self, command: i32) -> Result<()> {
@@ -572,6 +581,11 @@ pub(crate) fn inspect_mr_experiment(
     runtime: &Path,
 ) -> Result<String> {
     let program = Program::from_mr_experiment(procpar, reference, runtime, &BTreeMap::new(), None)?;
+    Ok(describe(&program))
+}
+
+pub(crate) fn inspect_mr_site(procpar: &Path, runtime: &Path, globals: &Path) -> Result<String> {
+    let program = Program::from_mr_site(procpar, runtime, globals, &BTreeMap::new(), None)?;
     Ok(describe(&program))
 }
 
@@ -618,17 +632,20 @@ pub(crate) fn run_mr_experiment(
     log: &impl Fn(String),
     observe: &impl Fn(Snapshot),
 ) -> Result<Outcome> {
-    let program = Program::from_mr_experiment(
+    let program = Program::from_mr_site(
         &experiment.procpar,
-        &experiment.reference,
         &experiment.runtime,
+        &experiment.globals,
         &experiment.edits,
         experiment.decoupling.as_deref(),
     )?;
     let parameters = Parameters::load_bytes(&program.procpar)?;
     log(format!(
-        "Compiled 400-MR {}\n{}",
+        "Compiled 400-MR {} from {}\nSite conpar: {}\nVNMR globals: {}\n{}",
         parameters.text("seqfil").unwrap_or("experiment"),
+        experiment.procpar.display(),
+        experiment.runtime.join("conpar").display(),
+        experiment.globals.display(),
         describe(&program)
     ));
     Acquisition {
@@ -643,8 +660,8 @@ pub(crate) fn run_mr_experiment(
 
 pub(crate) struct MrExperiment {
     pub procpar: PathBuf,
-    pub reference: PathBuf,
     pub runtime: PathBuf,
+    pub globals: PathBuf,
     pub edits: BTreeMap<String, f64>,
     pub decoupling: Option<String>,
 }
@@ -679,7 +696,7 @@ impl Acquisition<'_> {
         let mut output = File::create(staging.path().join("fid"))?;
         self.header(&mut output)?;
         let mut completed = 0;
-        let result = (|| -> Result<bool> {
+        let mut result = (|| -> Result<bool> {
             for (node, peer) in &controllers {
                 if self.cancel.load(Ordering::Acquire) {
                     return Ok(false);
@@ -695,12 +712,17 @@ impl Acquisition<'_> {
             }
             transfer.monitor.verify_master(master)?;
             for node in controllers.keys() {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 transfer.download_command(node, TRANSFER_START, 60, "Start of Transfer")?;
                 announced.push(node);
             }
             for (node, records) in &self.program.controllers {
                 for record in records {
-                    transfer.send_record(node, &label, record, self.cancel)?;
+                    if !transfer.send_record(node, &label, record, self.cancel)? {
+                        return Ok(false);
+                    }
                 }
                 (self.log)(format!("{node} received {} DDS records", records.len()));
             }
@@ -720,12 +742,18 @@ impl Acquisition<'_> {
                 "The DDS master left idle state during download"
             );
             transfer.monitor.verify_master(master)?;
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             ready = true;
             transfer.signal_receiver(UPLINK_READY)?;
             let tables = self.program.controllers["master1"]
                 .iter()
                 .filter(|record| record.kind == 4)
                 .count();
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             transfer.monitor.send(MonitorCommand {
                 cmd: APARSER,
                 arg1: self.program.elements as i32 + 1,
@@ -751,8 +779,14 @@ impl Acquisition<'_> {
             )
         })();
 
+        let incomplete_transfer = !announced.is_empty();
         for node in announced {
-            let _ = transfer.download_command(node, TRANSFER_COMPLETE, 0, "Transfer Cmplt");
+            if let Err(error) = transfer.finish_download(node) {
+                (self.log)(format!("DDS transfer cleanup for {node}: {error:#}"));
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
         }
         if result.is_err() && running && !abort_sent {
             match transfer
@@ -764,8 +798,11 @@ impl Acquisition<'_> {
                 Err(error) => (self.log)(format!("DDS abort could not be sent: {error:#}")),
             }
         }
-        let completion = if ready {
-            transfer.signal_receiver(UPLINK_DONE).and_then(|()| {
+        let completion = if ready || incomplete_transfer && !running {
+            (|| {
+                if ready {
+                    transfer.signal_receiver(UPLINK_DONE)?;
+                }
                 let (_, idle) = transfer
                     .monitor
                     .request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, status)| {
@@ -776,7 +813,7 @@ impl Acquisition<'_> {
                     .context("DDS master did not confirm idle state after receiver completion")?;
                 (self.observe)(Snapshot::from_ddr(&idle));
                 Ok(())
-            })
+            })()
         } else {
             Ok(())
         };
@@ -1157,17 +1194,22 @@ mod tests {
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
+            (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-site-edited.par"),
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
             (0, ConsoleFamily::Mr, true, "400mr-cosy-five.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostshape.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hostloop.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dqcosy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hahnecho1d.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
         ] {
             let rust_psg = domain == 0;
+            let cancel_before_start = domain == 120;
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
-            let is_solid = fixture_name.starts_with("400mr-onepul");
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -1176,6 +1218,8 @@ mod tests {
                 let (points, elements) = match fixture_name {
                     "400mr-cosy.par" => (128, 3),
                     "400mr-cosy-five.par" => (1024, 5),
+                    "400mr-dqcosy.par" => (1024, 4),
+                    "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
                 (
@@ -1292,10 +1336,18 @@ mod tests {
                 let mut sent = false;
                 let mut aborted = false;
                 let mut operations = 0i16;
+                let mut client_finished = false;
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while Instant::now() < deadline {
-                    if stop.try_recv().is_ok() && ended && sent {
-                        return;
+                    client_finished |= stop.try_recv().is_ok();
+                    if client_finished {
+                        if cancel_before_start && complete.len() == nodes.len() {
+                            assert!(!ready && !running && !sent && !aborted);
+                            return;
+                        }
+                        if ended && sent {
+                            return;
+                        }
                     }
                     // Drain status events to keep discovery available under load.
                     use rustdds::StatusEvented;
@@ -1359,6 +1411,7 @@ mod tests {
                     {
                         match command.sequence {
                             10 => {
+                                assert!(!cancel_before_start);
                                 assert_eq!(command.element, 0);
                                 ready = true;
                             }
@@ -1389,6 +1442,7 @@ mod tests {
                                     .unwrap();
                             }
                             3 => {
+                                assert!(!cancel_before_start);
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
                                 assert_eq!(chunks.len(), expected.len());
                                 for ((node, name), bytes) in &expected {
@@ -1427,12 +1481,14 @@ mod tests {
                     thread::sleep(POLL);
                 }
                 panic!(
-                    "DDS acquisition simulator timed out: ready={ready}, running={running}, sent={sent}, ended={ended}"
+                    "DDS acquisition simulator timed out: ready={ready}, running={running}, sent={sent}, ended={ended}, client_finished={client_finished}, recipients={recipients:?}, complete={complete:?}"
                 );
             });
             let log = |message: String| {
                 eprintln!("{family:?}: {message}");
-                if abort && message.starts_with("Saved DDR FID 1") {
+                if (abort && message.starts_with("Saved DDR FID 1"))
+                    || (cancel_before_start && message.starts_with("ddr1 received"))
+                {
                     request_abort.store(true, Ordering::Release);
                 }
             };
@@ -1440,6 +1496,14 @@ mod tests {
                 use crate::inova::acquisition::{Event, Job, Source};
                 let (procpar, edited, decoupling): (&str, &[&str], Option<&str>) =
                     match fixture_name {
+                        "400mr-site-edited.par" => (
+                            "400mr-s2pul.par",
+                            &[
+                                "np", "sw", "gain", "sfrq", "dfrq", "tpwr", "dpwr", "pad", "d1",
+                                "d2", "p1", "pw", "rof1", "rof2", "alfa",
+                            ],
+                            None,
+                        ),
                         "400mr-s2pul-mixed.par" => (
                             "400mr-s2pul.par",
                             &["d1", "d2", "nt", "pw", "p1", "rof1", "rof2"],
@@ -1475,12 +1539,8 @@ mod tests {
                     family,
                     Source::MrExperiment(MrExperiment {
                         procpar: fixtures.join(procpar).join("procpar"),
-                        reference: fixtures.join(if is_solid {
-                            "400mr-carbon-cal.par"
-                        } else {
-                            "400mr-s2pul.par"
-                        }),
                         runtime: fixtures.clone(),
+                        globals: fixtures.join("global"),
                         edits: edited
                             .iter()
                             .map(|&name| (name.to_owned(), saved.number(name).unwrap()))
@@ -1515,12 +1575,16 @@ mod tests {
             let _ = done.send(());
             let result = result.unwrap();
             assert!(!result.failed, "{}", result.message);
-            assert!(
-                result
-                    .message
-                    .contains(if abort { "canceled" } else { "complete" })
-            );
+            assert!(result.message.contains(if abort || cancel_before_start {
+                "canceled"
+            } else {
+                "complete"
+            }));
             peer.join().unwrap();
+            if cancel_before_start {
+                assert!(result.archive.is_none());
+                continue;
+            }
             let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
             assert_eq!(
                 dataset.header.trace_count(),

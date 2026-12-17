@@ -17,6 +17,7 @@ pub(super) struct Cosy {
     start: f64,
     sweep: f64,
     multiplier: f64,
+    double_quantum: bool,
 }
 
 pub(super) struct Element {
@@ -57,8 +58,9 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
-            Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params)?)),
-            Some("onepul") => Ok(Self::Onepul),
+            Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false)?)),
+            Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true)?)),
+            Some("onepul" | "hahnecho1d") => Ok(Self::Onepul),
             Some(name) => custom::Program::open(name, runtime).map(Self::Custom),
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
@@ -68,6 +70,13 @@ impl Sequence {
         match self {
             Self::Cosy(cosy) => cosy.increments,
             _ => 1,
+        }
+    }
+
+    pub fn final_tppi(&self) -> u32 {
+        match self {
+            Self::Cosy(cosy) => cosy.tppi(cosy.increments - 1),
+            _ => 0,
         }
     }
 
@@ -128,42 +137,14 @@ impl Sequence {
                 });
             }
             Self::Cosy(cosy) => {
-                let second_width = delay_ticks(
-                    params.number("pw").context("Missing COSY pulse width")?
-                        * 1e-6
-                        * cosy.multiplier,
-                );
+                let pulse_seconds = params.number("pw").context("Missing COSY pulse width")? * 1e-6;
+                let second_width = delay_ticks(pulse_seconds * cosy.multiplier);
                 ensure!(
                     (80..=8_000).contains(&second_width),
                     "400-MR COSY second pulse must be 1–100 µs"
                 );
                 for increment in 0..cosy.increments {
-                    let d2 = cosy.start + f64::from(increment) / cosy.sweep;
-                    let phase_code = cosy_phase_code(((d2 * cosy.sweep + 0.5) as u32 % 2) * 2);
-                    let events = vec![
-                        Event::Delay(delay_ticks(50e-6)),
-                        Event::Delay(scan.d1),
-                        Event::Pulse {
-                            width: scan.pw,
-                            before: scan.rof1,
-                            after: scan.rof1,
-                            phase: 30,
-                            shape: None,
-                        },
-                        Event::Delay(delay_ticks(d2)),
-                        Event::Pulse {
-                            width: second_width,
-                            before: scan.rof1,
-                            after: scan.rof2,
-                            phase: 31,
-                            shape: None,
-                        },
-                    ];
-                    elements.push(Element {
-                        events,
-                        phase_code,
-                        solid: None,
-                    });
+                    elements.push(cosy.element(increment, scan, pulse_seconds, second_width)?);
                 }
             }
             Self::Onepul => elements.push(Element {
@@ -249,7 +230,7 @@ impl Sequence {
 }
 
 impl Cosy {
-    fn read(params: &Parameters) -> Result<Self> {
+    fn read(params: &Parameters, double_quantum: bool) -> Result<Self> {
         for flag in ["prgflg", "satmode", "sspul", "slpsat", "wet", "cpmgflg"] {
             ensure!(
                 params
@@ -294,12 +275,64 @@ impl Cosy {
             increments: count as u32,
             start,
             sweep,
-            multiplier: bounded("cmult", 0.01, 10.0)?,
+            multiplier: if double_quantum {
+                1.0
+            } else {
+                bounded("cmult", 0.01, 10.0)?
+            },
+            double_quantum,
+        })
+    }
+
+    fn tppi(&self, increment: u32) -> u32 {
+        let d2 = self.start + f64::from(increment) / self.sweep;
+        ((d2 * self.sweep + 0.5) as u32 % 2) * 2
+    }
+
+    fn element(&self, increment: u32, scan: Scan, pw: f64, second_width: u64) -> Result<Element> {
+        let d2 = self.start + f64::from(increment) / self.sweep;
+        let tppi = self.tppi(increment);
+        let mut events = vec![Event::Delay(delay_ticks(50e-6)), Event::Delay(scan.d1)];
+        let pulse = |width, before, after, phase| Event::Pulse {
+            width,
+            before,
+            after,
+            phase,
+            shape: None,
+        };
+        if self.double_quantum {
+            let recovery = delay_ticks(2e-6);
+            let evolution = if d2 > 0.0 {
+                d2 - 4.0 * pw / std::f64::consts::PI - 4e-6
+            } else {
+                0.0
+            };
+            ensure!(
+                evolution >= 0.0,
+                "400-MR DQCOSY indirect delay is shorter than pulse correction"
+            );
+            events.extend([
+                pulse(scan.pw, scan.rof1, recovery, 30),
+                Event::Delay(delay_ticks(evolution)),
+                pulse(scan.pw, recovery, scan.rof1, 31),
+                pulse(scan.pw, scan.rof1, scan.rof2, 32),
+            ]);
+        } else {
+            events.extend([
+                pulse(scan.pw, scan.rof1, scan.rof1, 30),
+                Event::Delay(delay_ticks(d2)),
+                pulse(second_width, scan.rof1, scan.rof2, 31),
+            ]);
+        }
+        Ok(Element {
+            events,
+            phase_code: cosy_phase_code(tppi, self.double_quantum),
+            solid: None,
         })
     }
 }
 
-fn cosy_phase_code(tppi: u32) -> Vec<u32> {
+fn cosy_phase_code(tppi: u32, double_quantum: bool) -> Vec<u32> {
     // COSY.c, nvpsg/aptable.c and lc.h. Code for assign, getelem, and
     // the TPPI correction is broadcast to every controller.
     const RT2OP: u32 = 0xacd0_0065;
@@ -312,34 +345,49 @@ fn cosy_phase_code(tppi: u32) -> Vec<u32> {
     const CT: u32 = 2;
     const V1: u32 = 30;
     const V2: u32 = 31;
+    const V3: u32 = 32;
     const V4: u32 = 33;
+    const V6: u32 = 35;
     const V10: u32 = 39;
     const V17: u32 = 46;
     const V18: u32 = 47;
     const V19: u32 = 48;
     let mut code = Vec::new();
-    for (src, dst) in [
-        (CT, V17),
-        (PHASE_ZERO, V18),
-        (PHASE_ZERO, V19),
-        (PHASE_ZERO, V4),
-    ] {
+    for (src, dst) in [(CT, V17), (PHASE_ZERO, V18), (PHASE_ZERO, V19)] {
         code.extend([RT2OP, ASSIGN, src, dst]);
     }
-    for (index, dst, phases) in [
-        (0, V1, [0, 0, 1, 1, 2, 2, 3, 3]),
-        (1, V2, [0, 1, 3, 0, 2, 3, 1, 2]),
-        (2, PHASE_OPH, [0, 2, 1, 3, 2, 0, 3, 1]),
-    ] {
-        code.extend([TABLE, 0x4000_0000 | index, 8, 0, 1, 0, 32, 15]);
-        code.extend(phases);
+    let tables: &[(u32, u32, &[u32])] = if double_quantum {
+        &[
+            (0, V1, &[0, 0, 0, 0, 1, 1, 1, 1]),
+            (1, V2, &[1, 1, 1, 1, 0, 0, 0, 0, 3, 3, 3, 3, 2, 2, 2, 2]),
+            (5, V6, &[0]),
+            (2, V3, &[1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2, 0, 1, 2, 3]),
+            (3, PHASE_OPH, &[0, 3, 2, 1, 3, 2, 1, 0]),
+        ]
+    } else {
+        code.extend([RT2OP, ASSIGN, PHASE_ZERO, V4]);
+        &[
+            (0, V1, &[0, 0, 1, 1, 2, 2, 3, 3]),
+            (1, V2, &[0, 1, 3, 0, 2, 3, 1, 2]),
+            (2, PHASE_OPH, &[0, 2, 1, 3, 2, 0, 3, 1]),
+        ]
+    };
+    for &(index, dst, phases) in tables {
+        let size = phases.len() as u32;
+        if size > 1 && phases.iter().all(|&phase| phase <= 1) {
+            let bits = phases.iter().enumerate().map(|(i, phase)| phase << i).sum();
+            code.extend([TABLE, 0x4000_0000 | index, size, 0, 1, 0, 1, 8, bits]);
+        } else {
+            code.extend([TABLE, 0x4000_0000 | index, size, 0, 1, 0, 32, size + 7]);
+            code.extend_from_slice(phases);
+        }
         code.extend([TABLE_GET, index, V17, dst]);
     }
     for src in [V18, V19] {
         code.extend([RT3OP, ADD, PHASE_OPH, src, PHASE_OPH]);
     }
     code.extend([RTINIT, tppi, V10]);
-    for dst in [V1, V4, PHASE_OPH] {
+    for dst in [V1, if double_quantum { V6 } else { V4 }, PHASE_OPH] {
         code.extend([RT3OP, ADD, dst, V10, dst]);
     }
     code

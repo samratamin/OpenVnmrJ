@@ -15,28 +15,34 @@ and returns three FIDs for Rust's native 2D processing.
 `400mr-s2pul-mixed.par` and `400mr-s2pul-long.par` were compiled by the same
 offline NVPSG. The mixed experiment uses `d1=0.43`, `d2=0.016`, `nt=24`,
 `p1=10`, `pw=14`, `rof1=8`, and `rof2=12`. The long-delay experiment uses
-`d1=1.2`, `d2=0.9`, `nt=19`, `p1=4.1`, and `bs=0`. The Rust timing compiler
-uses the base fixture's static calibration. Tests compare the resulting
-startup, per-scan, and low-core buffers for all six controllers with the
-originals before an RTPS simulator test downloads the mixed sequence.
+`d1=1.2`, `d2=0.9`, `nt=19`, `p1=4.1`, and `bs=0`. The tests compare the startup, per-scan, and low-core buffers for all six
+controllers with the originals. The RTPS simulator also downloads the
+mixed sequence.
 
-The native 400-MR compiler uses `400mr-s2pul.par` as the H1 calibration for
-`400mr-cosy-native.par` (three indirect increments), `400mr-cosy-five.par`
-(five increments and different timing and block settings), and the saved
-custom `hostecho` and `hostshape` sequences. `400mr-128-cal.par` is the
-matching H1 calibration for the 128-point `400mr-cosy.par` experiment.
+The native 400-MR tests use only the site `conpar`, `global`,
+`nuctables/lockfreqtab`, and the applicable source or shape files. The
+original compiled files in each experiment directory are comparison data.
+The compatibility test for the legacy bundle inspection command uses
+`400mr-s2pul.par`, `400mr-128-cal.par`, and `400mr-carbon-cal.par` as references.
 
-`400mr-carbon-cal.par` is the matching C13 startup calibration for
-`400mr-onepul-tppm.par` and `400mr-onepul-spinal.par`. The firmware buffers
-came from the stock `solidspack/psglib/onepul.c` and the shipped
-`solidspack/parlib/Onepul.par` with reference RF powers, widths, and delays.
-The TPPM example uses fine powers 2200 and 1000 for observe and decouple.
-The independent SPINAL example uses 1800 and 860 and a different pulse,
-decoupler clock, receiver timing, and transient count. The simulator also
-reproduces these records by changing the TPPM experiment's saved settings
-to SPINAL when it starts the job.
+- `400mr-site-edited.par` covers changed observe and decoupler frequencies
+  and coarse powers, receiver gain and delay, sweep width, sample count,
+  pad, and hard pulse widths. The simulator applies these changes to the
+  base experiment's saved settings.
+- `400mr-cosy-native.par` and `400mr-cosy-five.par` cover three and five
+  indirect increments. `400mr-dqcosy.par` covers four indirect increments,
+  the DQCOSY pulse-delay correction, and an odd final TPPI increment.
+- `400mr-hostecho.par`, `400mr-hostshape.par`, and `400mr-hostloop.par`
+  come from the source in `psglib` and applicable waveform in `shapelib`.
+  The loop fixture covers scalar C declarations, a branch, and repeated
+  pulses with a host-side loop.
+- `400mr-onepul-tppm.par`, `400mr-onepul-spinal.par`, and
+  `400mr-hahnecho1d.par` use the stock solidspack sequences. The original
+  compiler generated the Hahn echo with 5 and 12 µs hard pulses and TPPM
+  running before the first pulse through the end of acquisition.
 
-The custom fixtures use the exact source in `psglib` and waveform in
-`shapelib`. The test compares all firmware bytes, including DDS pattern
-records, and decodes the corresponding uploaded FIDs. The COSY abort case
-uses the original master1 exception encoding in the FID status block.
+The simulator compares all controller records, including both decoupling
+and shaped observe patterns, and decodes the corresponding uploaded FIDs.
+The running abort cases use the original master1 exception encoding in
+the FID status block. The transfer cancellation case checks that the
+parser and receiver remain inactive.

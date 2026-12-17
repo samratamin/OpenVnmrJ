@@ -153,32 +153,34 @@ and detected failure stage. The equivalent CLI is
 `rustnmrj --probe-dds HOST_INTERFACE_IPV4`. Native DDS uses domain 0 and the
 firmware's existing monitor, controller-download, and FID-upload topics.
 
-Set **400-MR calibration directory** once in Instrument Configuration, open a
-saved parameter set or FID, and type `go`. The directory holds a trusted
-original six-controller `s2pul` reference for the site's startup, coarse RF
-power, and receiver settings. A parent directory with `H1` and `C13`
-subdirectories selects the appropriate calibration by the experiment's `tn`.
-The experiment's receiver settings must match the selected calibration.
-Rust generates the experiment's scan code and waveform buffers from the
-saved parameters and VNMR command-line assignments.
+Set **VNMR directory** to the site installation containing `conpar` and
+`nuctables/lockfreqtab`. Set **VNMR globals** to the site's saved VNMR
+`global` file, open a parameter set or FID, and type `go`. Rust uses those
+settings and the experiment's `procpar` to build startup, RF, receiver,
+and scan records for all six controllers. A compiled `s2pul` calibration
+bundle is no longer required.
 
-- `s2pul` supports the two-pulse H1 sequence with adjustable delay, pulse,
-  recovery, transient, and block settings.
-- `COSY` supports absolute-value H1 COSY (`phase=1`) with one indirect axis,
-  the stock phase tables and TPPI correction, and saved `ni`, `sw1`, `d2`,
-  and `cmult`. Returned FIDs open in the existing VNMR 2D workflow.
-- Custom H1 `pulsesequence()` source can use status blocks, delays, hard and
-  `.RF`-shaped observe pulses, fixed phases or `oph`, `getval` expressions,
-  local scalar variables, and `obspwrf`. Use the configured installation or
-  user `psglib` and `shapelib` directories.
-- Stock carbon `onepul` supports proton TPPM and SPINAL. `Hseq='tppm'` and
-  `Hseq='spinal'` select the waveform. The compiler uses the saved fine
-  powers, pulse widths, and receiver delays and enforces the original
-  10% duty-cycle limit before download.
+- `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
+  power, sweep width, sample count, delay, recovery, and scan settings.
+- Stock H1 `COSY` and `DQCOSY` support absolute-value acquisition
+  (`phase=1`) with one indirect axis, stock phase tables, and TPPI
+  correction. The saved FIDs use the existing VNMR 2D workflow.
+- Custom H1 `pulsesequence()` source supports status blocks, delays, hard
+  and `.RF`-shaped observe pulses, fixed phases or `oph`, `obspwrf`,
+  and scalar C expressions, variables, branches, and bounded loops.
+  Use the configured installation or user `psglib` and `shapelib`
+  directories. Additional headers, general C libraries, and other PSG
+  hardware operations require further support.
+- Stock carbon `onepul` and `hahnecho1d` support proton TPPM and SPINAL.
+  `Hseq='tppm'` and `Hseq='spinal'` select the waveform. The compiler uses
+  the saved fine powers, pulse widths, and receiver delays and enforces
+  the original 10% duty-cycle limit before download.
 
-`rustnmrj --inspect-mr-experiment EXPERIMENT CALIBRATION [VNMR_DIRECTORY]`
-compiles and checks the inputs offline. The fixtures in `tests/fixtures/ddr`
-provide sample calibrations and saved experiments for the simulator.
+`rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
+compiles the native input offline. This path covers the two-channel VARDDS
+and single DDR receiver 400-MR configuration. Measured amplifier
+corrections and additional controller or accessory configurations need
+further validation.
 
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
@@ -190,8 +192,10 @@ firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
 The RTPS simulator compares all six controller payloads and the custom
 observe and solids decoupler waveforms with original NVPSG output. It tests
-the firmware's controller-tagged abort acknowledgement, retains the first
-complete FID during a canceled COSY, and processes a complete COSY in Rust.
+cancellation during transfer before starting firmware execution and the
+firmware's controller-tagged abort acknowledgement during COSY and DQCOSY.
+An abort after the first FID retains that FID. A separate complete COSY
+run tests native 2D processing. Acquisition writes require loopback.
 
 ### Mercury-VX and Mercuryplus
 

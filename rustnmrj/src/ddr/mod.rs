@@ -2,7 +2,7 @@
 mod acquisition;
 pub(crate) use acquisition::{
     MrExperiment, editable_parameter, inspect as inspect_bundle, inspect_mr_experiment,
-    run as acquire, run_mr_experiment,
+    inspect_mr_site, run as acquire, run_mr_experiment,
 };
 mod wire;
 pub(crate) use wire::ConsoleStatus;

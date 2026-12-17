@@ -12,10 +12,13 @@ const MAX_SOURCE: u64 = 64 * 1024;
 pub(crate) struct Program(Vec<Statement>);
 
 enum Statement {
-    Local(String, Expr),
-    Status {
-        acquire: bool,
-    },
+    Local(String, Kind, Expr),
+    Assign(String, Expr),
+    Update(String, i32),
+    If(Expr, Vec<Statement>, Vec<Statement>),
+    For(Box<Statement>, Expr, Box<Statement>, Vec<Statement>),
+    While(Expr, Vec<Statement>),
+    Status(u8),
     Delay(Expr),
     ObserveFinePower(Expr),
     Pulse {
@@ -26,12 +29,27 @@ enum Statement {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Int,
+    Double,
+}
+
+#[derive(Clone, Copy)]
+enum Scalar {
+    Int(i32),
+    Double(f64),
+}
+
 enum Expr {
-    Number(f64),
+    Number(Scalar),
     Name(String),
     Parameter(String),
+    Flag(String),
+    Cast(Kind, Box<Expr>),
     Negate(Box<Expr>),
-    Compute(char, Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compute(String, Box<Expr>, Box<Expr>),
 }
 
 pub(crate) enum Event<'a> {
@@ -77,7 +95,7 @@ impl Program {
             "Pulse sequence source exceeds {MAX_SOURCE} bytes"
         );
         Self::parse(&source)
-            .with_context(|| format!("Read custom INOVA sequence {}", path.display()))
+            .with_context(|| format!("Read custom VNMR sequence {}", path.display()))
     }
 
     fn parse(source: &str) -> Result<Self> {
@@ -89,89 +107,10 @@ impl Program {
         }
         parser.consume("void");
         parser.expect(")")?;
-        parser.expect("{")?;
-
-        let mut statements = Vec::new();
-        let mut last_status = None;
-        while !parser.consume("}") {
-            ensure!(
-                statements.len() < 128,
-                "Custom PSG supports at most 128 statements"
-            );
-            let command = parser.next()?;
-            if command == "double" {
-                let name = parser.next()?;
-                ensure!(identifier(name), "Invalid local parameter {name:?}");
-                parser.expect("=")?;
-                statements.push(Statement::Local(name.into(), parser.expression(0, 0)?));
-            } else {
-                parser.expect("(")?;
-                let statement = match command {
-                    "status" => {
-                        let status = parser.next()?;
-                        ensure!(
-                            matches!(status, "A" | "B" | "C")
-                                && last_status.is_none_or(|last| status > last),
-                            "Expected increasing VNMR status blocks A, B, C"
-                        );
-                        last_status = Some(status);
-                        Statement::Status {
-                            acquire: status == "C",
-                        }
-                    }
-                    "delay" | "hsdelay" => Statement::Delay(parser.expression(0, 0)?),
-                    "obspwrf" => Statement::ObserveFinePower(parser.expression(0, 0)?),
-                    "pulse" | "rgpulse" | "shaped_pulse" => {
-                        let shape = if command == "shaped_pulse" {
-                            let name = parser.next()?;
-                            let shape = name
-                                .strip_prefix('"')
-                                .and_then(|name| name.strip_suffix('"'))
-                                .context("shaped_pulse requires a quoted RF shape name")?;
-                            parser.expect(",")?;
-                            Some(shape.to_owned())
-                        } else {
-                            None
-                        };
-                        let width = parser.expression(0, 0)?;
-                        parser.expect(",")?;
-                        let phase = match parser.next()? {
-                            "zero" => 18,
-                            "one" => 19,
-                            "two" => 20,
-                            "three" => 21,
-                            "oph" => 6,
-                            phase => bail!("Unsupported INOVA pulse phase {phase:?}"),
-                        };
-                        let recovery = if command != "pulse" {
-                            parser.expect(",")?;
-                            let before = parser.expression(0, 0)?;
-                            parser.expect(",")?;
-                            Some([before, parser.expression(0, 0)?])
-                        } else {
-                            None
-                        };
-                        Statement::Pulse {
-                            width,
-                            phase,
-                            shape,
-                            recovery,
-                        }
-                    }
-                    _ => bail!("Native custom INOVA PSG does not support {command}()"),
-                };
-                parser.expect(")")?;
-                statements.push(statement);
-            }
-            parser.expect(";")?;
-        }
+        let statements = parser.block(0)?;
         ensure!(
             parser.tokens.next().is_none(),
             "Expected a single pulsesequence() function"
-        );
-        ensure!(
-            last_status.is_some(),
-            "Custom sequence requires a VNMR status block"
         );
         Ok(Self(statements))
     }
@@ -183,53 +122,276 @@ impl Program {
         d2: f64,
         rof: [f64; 2],
     ) -> Result<Vec<Event<'_>>> {
-        let mut locals = BTreeMap::new();
-        let mut events = Vec::new();
-        for code in &self.0 {
-            let evaluate = |expr: &Expr| expr.evaluate(params, &locals, d1, d2);
-            match code {
-                Statement::Local(name, expr) => {
-                    let value = evaluate(expr)?;
-                    ensure!(
-                        locals.insert(name.as_str(), value).is_none(),
-                        "Repeated custom local {name}"
-                    );
+        let mut context = Evaluate {
+            params,
+            d1,
+            d2,
+            rof,
+            scopes: Vec::new(),
+            events: Vec::new(),
+            status: None,
+            budget: 8192,
+        };
+        context.block(&self.0)?;
+        ensure!(
+            context.status.is_some(),
+            "Custom sequence requires a VNMR status block"
+        );
+        Ok(context.events)
+    }
+}
+
+struct Evaluate<'a, 'p> {
+    params: &'p Parameters,
+    d1: f64,
+    d2: f64,
+    rof: [f64; 2],
+    scopes: Vec<BTreeMap<&'a str, Scalar>>,
+    events: Vec<Event<'a>>,
+    status: Option<u8>,
+    budget: usize,
+}
+
+impl<'a> Evaluate<'a, '_> {
+    fn tick(&mut self) -> Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .context("Custom PSG control flow exceeded its execution limit")?;
+        Ok(())
+    }
+
+    fn block(&mut self, statements: &'a [Statement]) -> Result<()> {
+        self.scopes.push(BTreeMap::new());
+        for statement in statements {
+            self.statement(statement)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn local(&mut self, name: &str) -> Result<&mut Scalar> {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(name))
+            .with_context(|| format!("Custom PSG assignment requires a local variable {name}"))
+    }
+
+    fn statement(&mut self, statement: &'a Statement) -> Result<()> {
+        self.tick()?;
+        match statement {
+            Statement::Local(name, kind, expr) => {
+                let value = self.eval(expr)?.cast(*kind)?;
+                ensure!(
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name, value)
+                        .is_none(),
+                    "Repeated custom local {name}"
+                );
+            }
+            Statement::Assign(name, expr) => {
+                let value = self.eval(expr)?;
+                let target = self.local(name)?;
+                *target = value.cast(target.kind())?;
+            }
+            Statement::Update(name, step) => {
+                let target = self.local(name)?;
+                *target = target.binary("+", Scalar::Int(*step))?;
+            }
+            Statement::If(test, yes, no) => {
+                self.block(if self.eval(test)?.truth() { yes } else { no })?
+            }
+            Statement::For(init, test, step, body) => {
+                self.scopes.push(BTreeMap::new());
+                self.statement(init)?;
+                while self.eval(test)?.truth() {
+                    self.tick()?;
+                    self.block(body)?;
+                    self.statement(step)?;
                 }
-                Statement::Status { acquire } => events.push(Event::Status { acquire: *acquire }),
-                Statement::Delay(expr) => {
-                    let seconds = evaluate(expr)?;
-                    validate_time(seconds, 8190.0, "delay")?;
-                    events.push(Event::Delay(seconds));
-                }
-                Statement::ObserveFinePower(expr) => {
-                    events.push(Event::ObserveFinePower(evaluate(expr)?))
-                }
-                Statement::Pulse {
-                    width,
-                    phase,
-                    shape,
-                    recovery,
-                } => {
-                    let width = evaluate(width)?;
-                    let [before, after] = match recovery {
-                        Some([before, after]) => [evaluate(before)?, evaluate(after)?],
-                        None => rof,
-                    };
-                    validate_time(width, 1.0, "pulse width")?;
-                    for seconds in [before, after] {
-                        validate_time(seconds, 1.0, "receiver recovery delay")?;
-                    }
-                    events.push(Event::Pulse {
-                        width,
-                        phase: *phase,
-                        shape: shape.as_deref(),
-                        before,
-                        after,
-                    });
+                self.scopes.pop();
+            }
+            Statement::While(test, body) => {
+                while self.eval(test)?.truth() {
+                    self.tick()?;
+                    self.block(body)?;
                 }
             }
+            Statement::Status(status) => {
+                ensure!(
+                    self.status.is_none_or(|last| *status > last),
+                    "Expected increasing VNMR status blocks A, B, C"
+                );
+                self.status = Some(*status);
+                self.events.push(Event::Status {
+                    acquire: *status == b'C',
+                });
+            }
+            Statement::Delay(expr) => {
+                let seconds = self.eval(expr)?.as_double();
+                validate_time(seconds, 8190.0, "delay")?;
+                self.events.push(Event::Delay(seconds));
+            }
+            Statement::ObserveFinePower(expr) => {
+                let value = self.eval(expr)?.as_double();
+                self.events.push(Event::ObserveFinePower(value));
+            }
+            Statement::Pulse {
+                width,
+                phase,
+                shape,
+                recovery,
+            } => {
+                let width = self.eval(width)?.as_double();
+                let [before, after] = match recovery {
+                    Some([before, after]) => [
+                        self.eval(before)?.as_double(),
+                        self.eval(after)?.as_double(),
+                    ],
+                    None => self.rof,
+                };
+                validate_time(width, 1.0, "pulse width")?;
+                for seconds in [before, after] {
+                    validate_time(seconds, 1.0, "receiver recovery delay")?;
+                }
+                self.events.push(Event::Pulse {
+                    width,
+                    phase: *phase,
+                    shape: shape.as_deref(),
+                    before,
+                    after,
+                });
+            }
         }
-        Ok(events)
+        Ok(())
+    }
+
+    fn eval(&self, expr: &Expr) -> Result<Scalar> {
+        let parameter = |name: &str| {
+            match name {
+                "d1" => Some(self.d1),
+                "d2" => Some(self.d2),
+                _ => self.params.number(name).map(|value| {
+                    if self.params.is_pulse(name) {
+                        value * 1e-6
+                    } else {
+                        value
+                    }
+                }),
+            }
+            .map(Scalar::Double)
+            .with_context(|| format!("Missing numeric pulse parameter {name}"))
+        };
+        match expr {
+            Expr::Number(number) => Ok(*number),
+            Expr::Name(name) => self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name.as_str()).copied())
+                .map_or_else(|| parameter(name), Ok),
+            Expr::Parameter(name) => parameter(name),
+            Expr::Flag(name) => Ok(Scalar::Int(i32::from(
+                self.params
+                    .text(name)
+                    .is_some_and(|value| value.starts_with(['y', 'Y'])),
+            ))),
+            Expr::Cast(kind, value) => self.eval(value)?.cast(*kind),
+            Expr::Negate(value) => Scalar::Int(0).binary("-", self.eval(value)?),
+            Expr::Not(value) => Ok(Scalar::Int(i32::from(!self.eval(value)?.truth()))),
+            Expr::Compute(op, lhs, rhs) => {
+                let left = self.eval(lhs)?;
+                if op == "&&" && !left.truth() {
+                    return Ok(Scalar::Int(0));
+                }
+                if op == "||" && left.truth() {
+                    return Ok(Scalar::Int(1));
+                }
+                left.binary(op, self.eval(rhs)?)
+            }
+        }
+    }
+}
+
+impl Scalar {
+    fn kind(self) -> Kind {
+        if matches!(self, Self::Int(_)) {
+            Kind::Int
+        } else {
+            Kind::Double
+        }
+    }
+
+    fn as_double(self) -> f64 {
+        match self {
+            Self::Int(value) => f64::from(value),
+            Self::Double(value) => value,
+        }
+    }
+
+    fn truth(self) -> bool {
+        self.as_double() != 0.0
+    }
+
+    fn cast(self, kind: Kind) -> Result<Self> {
+        let value = self.as_double();
+        match kind {
+            Kind::Double => Ok(Self::Double(value)),
+            Kind::Int => {
+                let value = value.trunc();
+                ensure!(
+                    (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value),
+                    "Custom PSG integer conversion overflow"
+                );
+                Ok(Self::Int(value as i32))
+            }
+        }
+    }
+
+    fn binary(self, operation: &str, other: Self) -> Result<Self> {
+        let (left, right) = (self.as_double(), other.as_double());
+        let comparison = match operation {
+            "==" => Some(left == right),
+            "!=" => Some(left != right),
+            "<" => Some(left < right),
+            "<=" => Some(left <= right),
+            ">" => Some(left > right),
+            ">=" => Some(left >= right),
+            "&&" => Some(self.truth() && other.truth()),
+            "||" => Some(self.truth() || other.truth()),
+            _ => None,
+        };
+        if let Some(result) = comparison {
+            return Ok(Self::Int(i32::from(result)));
+        }
+        if let (Self::Int(left), Self::Int(right)) = (self, other) {
+            let result = match operation {
+                "+" => left.checked_add(right),
+                "-" => left.checked_sub(right),
+                "*" => left.checked_mul(right),
+                "/" => left.checked_div(right),
+                "%" => left.checked_rem(right),
+                _ => unreachable!(),
+            };
+            return result
+                .map(Self::Int)
+                .context("Custom PSG integer overflow or zero divisor");
+        }
+        let result = match operation {
+            "+" => left + right,
+            "-" => left - right,
+            "*" => left * right,
+            "/" => left / right,
+            _ => bail!("Custom PSG remainder requires two integers"),
+        };
+        ensure!(
+            result.is_finite(),
+            "The pulse expression produced a nonfinite number"
+        );
+        Ok(Self::Double(result))
     }
 }
 
@@ -239,57 +401,6 @@ fn validate_time(seconds: f64, max: f64, label: &str) -> Result<()> {
         "Invalid {label} {seconds} seconds"
     );
     Ok(())
-}
-
-impl Expr {
-    fn evaluate(
-        &self,
-        params: &Parameters,
-        locals: &BTreeMap<&str, f64>,
-        d1: f64,
-        d2: f64,
-    ) -> Result<f64> {
-        let parameter = |name: &str| {
-            match name {
-                "d1" => Some(d1),
-                "d2" => Some(d2),
-                _ => params.number(name).map(|value| {
-                    if params.is_pulse(name) {
-                        value * 1e-6
-                    } else {
-                        value
-                    }
-                }),
-            }
-            .with_context(|| format!("Missing numeric pulse parameter {name}"))
-        };
-        let eval = |value: &Self| value.evaluate(params, locals, d1, d2);
-        let result = match self {
-            Self::Number(number) => *number,
-            Self::Name(name) => locals
-                .get(name.as_str())
-                .copied()
-                .map_or_else(|| parameter(name), Ok)?,
-            Self::Parameter(name) => parameter(name)?,
-            Self::Negate(value) => -eval(value)?,
-            Self::Compute(op, lhs, rhs) => {
-                let left = eval(lhs)?;
-                let right = eval(rhs)?;
-                match op {
-                    '+' => left + right,
-                    '-' => left - right,
-                    '*' => left * right,
-                    '/' => left / right,
-                    _ => unreachable!(),
-                }
-            }
-        };
-        ensure!(
-            result.is_finite(),
-            "The pulse expression produced a nonfinite number"
-        );
-        Ok(result)
-    }
 }
 
 struct Parser<'a> {
@@ -316,40 +427,223 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn block(&mut self, depth: u8) -> Result<Vec<Statement>> {
+        self.expect("{")?;
+        let mut result = Vec::new();
+        while !self.consume("}") {
+            ensure!(
+                result.len() < 128,
+                "Too many statements in a custom PSG block"
+            );
+            result.push(self.statement(depth)?);
+        }
+        Ok(result)
+    }
+
+    fn body(&mut self, depth: u8) -> Result<Vec<Statement>> {
+        if self.tokens.peek() == Some(&"{") {
+            self.block(depth)
+        } else {
+            Ok(vec![self.statement(depth)?])
+        }
+    }
+
+    fn statement(&mut self, depth: u8) -> Result<Statement> {
+        ensure!(depth < 24, "Custom PSG control flow is nested too deeply");
+        let command = self.next()?;
+        if command == "if" || command == "while" {
+            self.expect("(")?;
+            let test = self.expression(0, 0)?;
+            self.expect(")")?;
+            let yes = self.body(depth + 1)?;
+            if command == "while" {
+                return Ok(Statement::While(test, yes));
+            }
+            let no = if self.consume("else") {
+                self.body(depth + 1)?
+            } else {
+                Vec::new()
+            };
+            return Ok(Statement::If(test, yes, no));
+        }
+        if command == "for" {
+            self.expect("(")?;
+            let name = self.next()?;
+            let init = self.assignment(name)?;
+            self.expect(";")?;
+            let test = self.expression(0, 0)?;
+            self.expect(";")?;
+            let name = self.next()?;
+            let step = self.assignment(name)?;
+            self.expect(")")?;
+            let body = self.body(depth + 1)?;
+            return Ok(Statement::For(Box::new(init), test, Box::new(step), body));
+        }
+        let statement = if self.consume("(") {
+            let call = self.call(command)?;
+            self.expect(")")?;
+            call
+        } else {
+            self.assignment(command)?
+        };
+        self.expect(";")?;
+        Ok(statement)
+    }
+
+    fn assignment(&mut self, name: &str) -> Result<Statement> {
+        if matches!(name, "double" | "int") {
+            let kind = if name == "int" {
+                Kind::Int
+            } else {
+                Kind::Double
+            };
+            let name = self.next()?;
+            ensure!(identifier(name), "Invalid local parameter {name:?}");
+            self.expect("=")?;
+            return Ok(Statement::Local(name.into(), kind, self.expression(0, 0)?));
+        }
+        if matches!(name, "++" | "--") {
+            let label = self.next()?;
+            ensure!(identifier(label), "Invalid pulse counter {label:?}");
+            return Ok(Statement::Update(
+                label.into(),
+                if name == "++" { 1 } else { -1 },
+            ));
+        }
+        ensure!(identifier(name), "Invalid local parameter {name:?}");
+        if self.consume("++") {
+            return Ok(Statement::Update(name.into(), 1));
+        }
+        if self.consume("--") {
+            return Ok(Statement::Update(name.into(), -1));
+        }
+        self.expect("=")?;
+        Ok(Statement::Assign(name.into(), self.expression(0, 0)?))
+    }
+
+    fn call(&mut self, command: &str) -> Result<Statement> {
+        Ok(match command {
+            "status" => match self.next()? {
+                "A" => Statement::Status(b'A'),
+                "B" => Statement::Status(b'B'),
+                "C" => Statement::Status(b'C'),
+                status => bail!("Unsupported VNMR status block {status:?}"),
+            },
+            "delay" | "hsdelay" => Statement::Delay(self.expression(0, 0)?),
+            "obspwrf" => Statement::ObserveFinePower(self.expression(0, 0)?),
+            "pulse" | "rgpulse" | "shaped_pulse" => {
+                let shape = if command == "shaped_pulse" {
+                    let name = self.quoted()?;
+                    self.expect(",")?;
+                    Some(name.to_owned())
+                } else {
+                    None
+                };
+                let width = self.expression(0, 0)?;
+                self.expect(",")?;
+                let phase = match self.next()? {
+                    "zero" => 18,
+                    "one" => 19,
+                    "two" => 20,
+                    "three" => 21,
+                    "oph" => 6,
+                    phase => bail!("Unsupported VNMR pulse phase {phase:?}"),
+                };
+                let recovery = if command != "pulse" {
+                    self.expect(",")?;
+                    let before = self.expression(0, 0)?;
+                    self.expect(",")?;
+                    Some([before, self.expression(0, 0)?])
+                } else {
+                    None
+                };
+                Statement::Pulse {
+                    width,
+                    phase,
+                    shape,
+                    recovery,
+                }
+            }
+            _ => bail!("Native custom PSG does not support {command}()"),
+        })
+    }
+
+    fn quoted(&mut self) -> Result<&'a str> {
+        self.next()?
+            .strip_prefix('"')
+            .and_then(|name| name.strip_suffix('"'))
+            .context("Expected a double-quoted PSG string")
+    }
+
     fn expression(&mut self, precedence: u8, depth: u8) -> Result<Expr> {
         ensure!(depth < 32, "Pulse expression is nested too deeply");
         let token = self.next()?;
         let mut value = match token {
-            "-" => Expr::Negate(Box::new(self.expression(3, depth + 1)?)),
-            "+" => self.expression(3, depth + 1)?,
+            "-" => Expr::Negate(Box::new(self.expression(8, depth + 1)?)),
+            "!" => Expr::Not(Box::new(self.expression(8, depth + 1)?)),
+            "+" => self.expression(8, depth + 1)?,
             "(" => {
-                let expression = self.expression(0, depth + 1)?;
-                self.expect(")")?;
-                expression
+                let cast = if self.consume("int") {
+                    Some(Kind::Int)
+                } else if self.consume("double") {
+                    Some(Kind::Double)
+                } else {
+                    None
+                };
+                if let Some(kind) = cast {
+                    self.expect(")")?;
+                    Expr::Cast(kind, Box::new(self.expression(8, depth + 1)?))
+                } else {
+                    let expression = self.expression(0, depth + 1)?;
+                    self.expect(")")?;
+                    expression
+                }
             }
-            "getval" => {
+            "getval" | "getflag" => {
                 self.expect("(")?;
-                let arg = self.next()?;
-                let name = arg
-                    .strip_prefix('"')
-                    .and_then(|name| name.strip_suffix('"'))
-                    .filter(|name| identifier(name))
-                    .context("Expected a quoted numeric VNMR parameter name")?;
+                let name = self.quoted()?;
+                ensure!(identifier(name), "Expected a VNMR parameter name");
                 self.expect(")")?;
-                Expr::Parameter(name.into())
+                if token == "getval" {
+                    Expr::Parameter(name.into())
+                } else {
+                    Expr::Flag(name.into())
+                }
             }
             name if identifier(name) => Expr::Name(name.into()),
-            number => Expr::Number(
-                number
-                    .parse()
-                    .with_context(|| format!("Invalid pulse expression token {number:?}"))?,
-            ),
+            number => {
+                let value = if number.bytes().all(|byte| byte.is_ascii_digit()) {
+                    ensure!(
+                        number.len() == 1 || !number.starts_with('0'),
+                        "Octal PSG literals are unsupported"
+                    );
+                    Scalar::Int(
+                        number
+                            .parse()
+                            .with_context(|| format!("Invalid integer pulse value {number:?}"))?,
+                    )
+                } else {
+                    let value: f64 = number
+                        .parse()
+                        .with_context(|| format!("Invalid pulse value {number:?}"))?;
+                    ensure!(
+                        value.is_finite(),
+                        "Custom PSG requires a finite pulse value"
+                    );
+                    Scalar::Double(value)
+                };
+                Expr::Number(value)
+            }
         };
         let mut terms = 0;
         while let Some(op) = self.tokens.peek().copied() {
             let rank = match op {
-                "+" | "-" => 1,
-                "*" | "/" => 2,
+                "||" => 1,
+                "&&" => 2,
+                "==" | "!=" => 3,
+                "<" | "<=" | ">" | ">=" => 4,
+                "+" | "-" => 5,
+                "*" | "/" | "%" => 6,
                 _ => break,
             };
             if rank < precedence {
@@ -358,8 +652,11 @@ impl<'a> Parser<'a> {
             terms += 1;
             ensure!(terms <= 32, "Pulse expression has too many terms");
             self.next()?;
-            let right = self.expression(rank + 1, depth + 1)?;
-            value = Expr::Compute(op.chars().next().unwrap(), Box::new(value), Box::new(right));
+            value = Expr::Compute(
+                op.into(),
+                Box::new(value),
+                Box::new(self.expression(rank + 1, depth + 1)?),
+            );
         }
         Ok(value)
     }
@@ -408,6 +705,8 @@ fn tokenize(mut source: &str) -> Result<Vec<&str>> {
         let bytes = source.as_bytes();
         let first = bytes[0];
         let length = match first {
+            b'=' | b'!' | b'<' | b'>' if bytes.get(1) == Some(&b'=') => 2,
+            b'+' | b'-' | b'&' | b'|' if bytes.get(1) == Some(&first) => 2,
             b'"' => {
                 source[1..]
                     .find('"')
@@ -432,7 +731,8 @@ fn tokenize(mut source: &str) -> Result<Vec<&str>> {
                 .iter()
                 .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
                 .count(),
-            b'(' | b')' | b'{' | b'}' | b';' | b',' | b'=' | b'+' | b'-' | b'*' | b'/' => 1,
+            b'(' | b')' | b'{' | b'}' | b';' | b',' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%'
+            | b'!' | b'<' | b'>' => 1,
             _ => bail!(
                 "Unsupported character {:?} in native pulse source",
                 source.chars().next().unwrap()

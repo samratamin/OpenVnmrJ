@@ -55,18 +55,7 @@ impl Patterns {
 }
 
 pub(super) fn record(number: u32, words: Vec<u32>) -> Record {
-    let kind = 3;
-    let header = [kind << 28 | number, words.len() as u32 * 4, 0, 0, 0, 0];
-    let bytes = header
-        .into_iter()
-        .chain(words)
-        .flat_map(u32::to_be_bytes)
-        .collect();
-    Record {
-        kind,
-        number,
-        bytes,
-    }
+    Record::from_words(3, number, words)
 }
 
 impl RfPattern {
