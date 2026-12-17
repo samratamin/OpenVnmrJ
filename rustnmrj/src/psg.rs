@@ -1,0 +1,593 @@
+// Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Native PSG for unshaped, single-receiver s2pul on the INOVA AP-bus console.
+//! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
+mod emit;
+
+use crate::fid::Parameters;
+use anyhow::{Context, Result, bail, ensure};
+use std::{fs, path::Path};
+
+const MINIMUM_DELAY: f64 = 0.0995e-6;
+const MINIMUM_PAD: f64 = 0.2000001e-6;
+
+pub(crate) fn editable_parameter(name: &str) -> bool {
+    matches!(
+        name,
+        "nt" | "np"
+            | "sw"
+            | "fb"
+            | "gain"
+            | "bs"
+            | "ss"
+            | "d1"
+            | "d2"
+            | "p1"
+            | "pw"
+            | "rof1"
+            | "rof2"
+            | "alfa"
+            | "pad"
+            | "tpwr"
+            | "dpwr"
+    )
+}
+
+pub(crate) struct CompiledPulse {
+    pub acodes: Vec<Vec<u8>>,
+    pub rtpars: Vec<u8>,
+    pub tables: Vec<Vec<u8>>,
+}
+
+struct LockCalibration {
+    power: u16,
+    phase: u16,
+    gain: u16,
+    z0: i16,
+    frequency: u32,
+}
+
+struct PsgParameters {
+    points: u32,
+    sample_bytes: u32,
+    elements: u32,
+    transients: u32,
+    block_size: u32,
+    buffers: u32,
+    steady_scans: u32,
+    observe_hz: f64,
+    decoupler_hz: f64,
+    standby_high_band: bool,
+    observe_power: u16,
+    decoupler_power: u16,
+    gain: u16,
+    receiver_gain_bits: u16,
+    receiver_filter: u16,
+    lock: LockCalibration,
+    temperature: i16,
+    temperature_cutoff: i16,
+    autogain: bool,
+    pad: f64,
+    p1: f64,
+    pw: f64,
+    rof1: f64,
+    rof2: f64,
+    acquisition_delay: f64,
+    dwell: f64,
+}
+
+pub(crate) fn compile(
+    params: &Parameters,
+    runtime: &Path,
+    globals: &Path,
+) -> Result<CompiledPulse> {
+    ensure!(
+        params.text("seqfil") == Some("s2pul"),
+        "Native INOVA PSG supports s2pul; this experiment uses {}",
+        params.text("seqfil").unwrap_or("an unspecified sequence")
+    );
+    let conpar = Parameters::open(&runtime.join("conpar"))
+        .context("Read the console's INOVA system parameters")?;
+    let globals = Parameters::open(globals).context("Read the INOVA lock and shim settings")?;
+    let table = fs::read_to_string(runtime.join("nuctables/lockfreqtab"))
+        .context("Read the INOVA lock-frequency table")?;
+    let delays = array_delays(params)?;
+    let recipe = PsgParameters::read(params, &conpar, &globals, &table, delays.len() as u32)?;
+    recipe.compile(&delays)
+}
+
+// Unarrayed acquisition uses the first saved value. This path also
+// supports the VNMR form array='d1' or array='d2', in saved order.
+fn array_delays(params: &Parameters) -> Result<Vec<(f64, f64)>> {
+    let d1 = bounded(params, "d1", 0.0, 8190.0)?;
+    let d2 = bounded(params, "d2", 0.0, 8190.0)?;
+    let name = params.text("array").unwrap_or_default().trim();
+    if name.is_empty() {
+        ensure!(
+            params.number("arraydim") == Some(1.0),
+            "Unarrayed s2pul requires arraydim=1"
+        );
+        return Ok(vec![(d1, d2)]);
+    }
+    ensure!(
+        matches!(name, "d1" | "d2"),
+        "Native s2pul supports a single d1 or d2 array"
+    );
+    let values = params.values(name).context("Missing s2pul delay array")?;
+    let elements = integer(params, "arraydim", 1, u16::MAX.into())?;
+    ensure!(
+        elements as usize == values.len()
+            && params.number("acqcycles").unwrap_or(f64::from(elements)) == f64::from(elements),
+        "s2pul delay count does not agree with arraydim and acqcycles"
+    );
+    values
+        .iter()
+        .map(|value| {
+            let delay: f64 = value.parse().context("Invalid numeric s2pul array delay")?;
+            ensure!(
+                (0.0..=8190.0).contains(&delay),
+                "s2pul array delay is out of range"
+            );
+            Ok(if name == "d1" {
+                (delay, d2)
+            } else {
+                (d1, delay)
+            })
+        })
+        .collect()
+}
+
+impl PsgParameters {
+    fn read(
+        params: &Parameters,
+        system: &Parameters,
+        globals: &Parameters,
+        lock_table: &str,
+        elements: u32,
+    ) -> Result<Self> {
+        // These values select the digital RF, amplifier, waveform and gradient
+        // initialization emitted by this port. Other board layouts require
+        // their own initialization routines.
+        for (name, expected) in [
+            ("Console", "inova"),
+            ("rftype", "dd"),
+            ("amptype", "aa"),
+            ("rfwg", "yy"),
+            ("gradtype", "nnc"),
+            ("latch", "yy"),
+        ] {
+            require_text(system, name, expected)?;
+        }
+        for (name, expected) in [("numrfch", 2.0), ("fifolpsize", 2048.0), ("vttype", 0.0)] {
+            ensure!(
+                system.number(name) == Some(expected),
+                "Native INOVA setup requires {name}={expected}"
+            );
+        }
+        for (name, expected) in [("cattn", ["79", "79"]), ("fattn", ["4095", "4095"])] {
+            ensure!(
+                system.values(name).is_some_and(|values| values == expected),
+                "Unsupported INOVA {name} attenuator configuration"
+            );
+        }
+        ensure!(
+            system.number("numrcvrs").unwrap_or(1.0) == 1.0,
+            "Native PSG requires a single INOVA receiver"
+        );
+        ensure!(
+            globals
+                .text("probeConnect")
+                .is_none_or(|mapping| mapping.trim().len() < 3)
+                && params
+                    .text("rfchannel")
+                    .is_none_or(|mapping| mapping.is_empty() || mapping == "12"),
+            "Native INOVA s2pul currently supports the default observe-channel mapping"
+        );
+        ensure!(
+            params.text("dn") == Some("H1"),
+            "Native INOVA s2pul requires the calibrated H1 standby channel"
+        );
+        ensure!(
+            !globals.is_active("loc"),
+            "Sample changer control is pending in native INOVA PSG"
+        );
+        ensure!(
+            globals.text("dsp").is_none_or(|dsp| dsp == "n"),
+            "Host DSP is pending in native INOVA PSG"
+        );
+        ensure!(
+            globals.text("interLocks").is_none_or(str::is_empty),
+            "Configured interlock modes are pending in native INOVA PSG"
+        );
+        for (name, expected) in [
+            ("tn", "H1"),
+            ("rfband", "hh"),
+            ("cp", "y"),
+            ("dmm", "c"),
+            ("homo", "n"),
+            ("il", "n"),
+        ] {
+            require_text(params, name, expected)?;
+        }
+        for name in ["dm", "hs", "alock", "wshim", "hdwshim", "load", "xm"] {
+            ensure!(
+                params
+                    .text(name)
+                    .is_none_or(|value| value.bytes().all(|byte| byte == b'n' || byte == b'N')),
+                "Native s2pul requires {name} to be off"
+            );
+        }
+        ensure!(
+            !params.is_active("spin"),
+            "Spinner control is pending in native INOVA PSG"
+        );
+        ensure!(
+            !params.is_active("d0"),
+            "An explicit d0 is pending in native INOVA PSG"
+        );
+        ensure!(
+            ["ni", "ni2", "ni3", "nf", "oversamp"]
+                .iter()
+                .all(|name| params.number(name).unwrap_or(1.0) <= 1.0),
+            "Native s2pul supports one-dimensional acquisitions with no DSP decimation"
+        );
+        ensure!(
+            params.number("dmf") == Some(200.0),
+            "Native s2pul supports the 200 Hz decoupler standby configuration"
+        );
+        for name in ["tpwrm", "tpwrf", "dpwrm", "dpwrf"] {
+            ensure!(
+                params.number(name).unwrap_or(4095.0) == 4095.0,
+                "Native s2pul currently supports full-scale {name}"
+            );
+        }
+        let sample_bytes = match params.text("dp") {
+            Some("y") => 4,
+            Some("n") => 2,
+            _ => bail!("Missing INOVA data precision dp"),
+        };
+        ensure!(
+            system
+                .values("ptsval")
+                .is_some_and(|values| values == ["620", "0"]),
+            "Unsupported INOVA PTS synthesizer configuration"
+        );
+        ensure!(
+            globals.text("qcomp").is_none_or(|value| value == "n"),
+            "Acquisition quadrature compensation is pending in native INOVA PSG"
+        );
+        let field = bounded(system, "h1freq", 200.0, 950.0)?;
+        let iff = bounded(system, "iffreq", 1.0, 40.0)?;
+        let observe = bounded(params, "sfrq", field - 3.0, field + 3.0)?;
+        let decoupler = bounded(params, "dfrq", 1.0, 950.0)?;
+        let standby_high_band = (field - 3.0..=field + 3.0).contains(&decoupler);
+        ensure!(
+            standby_high_band || decoupler <= 150.0,
+            "Unsupported standby RF band for dfrq={decoupler}"
+        );
+        // Channel 1 is the high-band observe path on this configuration.
+        // Offsets affect the synthesizer's stored reference through C PSG's
+        // initial offset handling, so the base frequencies come from sfrq/dfrq.
+        let bandwidth = match system.text("audiofilter").unwrap_or("e") {
+            "5" => (256_000.0, 1.29),
+            "2" => (102_400.0, 3.8),
+            "e" => (51_200.0, 1.29),
+            "b" => (51_200.0, 2.0),
+            other => bail!("Unsupported INOVA audiofilter {other}"),
+        };
+        let fb = bounded(params, "fb", bandwidth.0 / 256.0, bandwidth.0)?;
+        let sw = bounded(
+            params,
+            "sw",
+            10.0,
+            system.number("maxsw_loband").unwrap_or(100_000.0),
+        )?;
+        let gain = integer(params, "gain", 0, 60)? as u16;
+        let points = integer(params, "np", 2, 512_000)?;
+        ensure!(
+            points.is_multiple_of(2),
+            "INOVA np must contain real/imaginary pairs"
+        );
+        let transients = integer(params, "nt", 1, i32::MAX as u32)?;
+        let block_size = if params.is_active("bs") {
+            integer(params, "bs", 0, 32767)?
+        } else {
+            0
+        };
+        let steady_scans = if params.is_active("ss") {
+            integer(params, "ss", 0, 32767)?
+        } else {
+            0
+        };
+        let blocks_per_fid = if block_size > 0 {
+            transients.div_ceil(block_size).max(1)
+        } else {
+            1
+        };
+        let buffers = blocks_per_fid
+            .checked_mul(elements)
+            .and_then(|blocks| blocks.checked_add(1))
+            .filter(|&buffers| buffers <= i32::MAX as u32)
+            .context("INOVA block count exceeds the firmware limit")?;
+        let time = |name| bounded(params, name, 0.0, 8190.0);
+        let pulse = |name| bounded(params, name, 0.0, 1_000_000.0).map(|value| value * 1e-6);
+        let observe_power = integer(params, "tpwr", 0, 63)? as u16;
+        let decoupler_power = integer(params, "dpwr", 0, 63)? as u16;
+        let [p1, pw, rof1, rof2] = [pulse("p1")?, pulse("pw")?, pulse("rof1")?, pulse("rof2")?];
+        Ok(Self {
+            points,
+            sample_bytes,
+            elements,
+            transients,
+            block_size,
+            buffers,
+            steady_scans,
+            observe_hz: (observe + iff) * 1e6,
+            decoupler_hz: (decoupler + iff) * 1e6,
+            standby_high_band,
+            observe_power: (observe_power + 16) << 9,
+            decoupler_power: (decoupler_power + 16) << 9,
+            gain,
+            receiver_gain_bits: receiver_gain_bits(gain),
+            receiver_filter: (fb / (bandwidth.0 / 256.0) - 1.0).round() as u16,
+            lock: LockCalibration::read(system, globals, lock_table, field)?,
+            temperature: if params.is_active("temp") {
+                (bounded(params, "temp", -150.0, 200.0)? * 10.0).round() as i16
+            } else {
+                30_000
+            },
+            temperature_cutoff: (bounded(params, "vtc", 0.0, 255.0)? * 10.0).round() as i16,
+            autogain: !params.is_active("gain"),
+            pad: if params.is_active("pad") {
+                time("pad")?
+            } else {
+                0.0
+            },
+            p1,
+            pw,
+            rof1,
+            rof2,
+            acquisition_delay: pulse("alfa")? + 1.0 / (bandwidth.1 * fb) - 1.0e-6,
+            dwell: 1.0 / sw,
+        })
+    }
+}
+
+impl LockCalibration {
+    fn read(system: &Parameters, globals: &Parameters, table: &str, field: f64) -> Result<Self> {
+        let row = table
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                match fields.as_slice() {
+                    [proton, lock_if, sign, reference]
+                        if proton.parse::<f64>().ok() == Some(field) =>
+                    {
+                        Some((
+                            lock_if.parse::<f64>().ok()?,
+                            *sign,
+                            reference.parse::<f64>().ok()?,
+                        ))
+                    }
+                    _ => None,
+                }
+            })
+            .next()
+            .context("No entry for h1freq in the INOVA lock-frequency table")?;
+        let offset = match row.1 {
+            "+" => row.0,
+            "-" => -row.0,
+            _ => bail!("Invalid INOVA lock-frequency offset sign"),
+        };
+        let frequency =
+            bounded(system, "lockfreq", 1.0, 160.0)? + globals.number("lkof").unwrap_or(0.0) * 1e-6;
+        let tuning = (frequency + offset - row.2).abs();
+        ensure!(
+            tuning.is_finite() && tuning < 40.0,
+            "INOVA lock synthesizer frequency is out of range"
+        );
+        Ok(Self {
+            power: integer(globals, "lockpower", 0, 68)? as u16,
+            phase: integer(globals, "lockphase", 0, 360)? as u16,
+            gain: integer(globals, "lockgain", 0, 48)? as u16,
+            z0: bounded(globals, "z0", i16::MIN as f64, i16::MAX as f64)?.round() as i16,
+            frequency: (tuning * 16_777_216.0 + 0.5) as u32 / 40,
+        })
+    }
+}
+
+// Probe model from miscfuncs.c. An RF event adds energy, and energy
+// decays exponentially during both RF events and intervening delays.
+fn check_probe_power(power: u16, first: f64, second: f64, between: f64) -> Result<()> {
+    let watts = 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
+    let mut energy = 0.0;
+    for (pulse, recovery) in [(first, between), (second, 0.0)] {
+        if pulse < MINIMUM_DELAY {
+            continue;
+        }
+        let mut remaining = pulse;
+        while remaining > 0.0 {
+            let interval = remaining.min(0.2);
+            energy = energy * 10_f64.powf(-interval / 10.0) + interval * watts;
+            ensure!(
+                energy <= 15.0,
+                "INOVA probe power limit exceeded at tpwr={power}"
+            );
+            remaining -= interval;
+        }
+        energy *= 10_f64.powf(-recovery / 10.0);
+    }
+    Ok(())
+}
+
+fn receiver_gain_bits(gain: u16) -> u16 {
+    let mut remaining = if gain < 18 { gain % 6 } else { gain - 18 };
+    let mut bits = 0x3e;
+    for (db, mask) in [(14, 2), (14, 4), (8, 8), (4, 16), (2, 32)] {
+        if remaining >= db {
+            remaining -= db;
+            bits &= !mask;
+        }
+    }
+    bits
+}
+
+fn require_text(params: &Parameters, name: &str, expected: &str) -> Result<()> {
+    ensure!(
+        params.text(name) == Some(expected),
+        "Native INOVA s2pul currently requires {name}={expected}"
+    );
+    Ok(())
+}
+
+fn bounded(params: &Parameters, name: &str, min: f64, max: f64) -> Result<f64> {
+    let value = params
+        .number(name)
+        .with_context(|| format!("Missing or invalid INOVA parameter {name}"))?;
+    ensure!(
+        (min..=max).contains(&value),
+        "INOVA {name} is outside {min} to {max}"
+    );
+    Ok(value)
+}
+
+fn integer(params: &Parameters, name: &str, min: u32, max: u32) -> Result<u32> {
+    let value = bounded(params, name, f64::from(min), f64::from(max))?;
+    ensure!(value.fract() == 0.0, "INOVA {name} must be a whole number");
+    Ok(value as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s2pul_matches_the_c_psg_byte_for_byte() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let saved = Parameters::open(&root.join("s2pul.par/procpar")).unwrap();
+        for (variant, edits) in [
+            ("base", &[] as &[(&str, f64)]),
+            ("h1-standby", &[("dfrq", 499.7)]),
+            (
+                "long-delays",
+                &[("d1", 4.1), ("d2", 2.6), ("pad", 3.4), ("np", 64.0)],
+            ),
+            (
+                "timings",
+                &[
+                    ("d1", 1.25),
+                    ("d2", 0.0),
+                    ("p1", 0.0),
+                    ("pw", 11.11),
+                    ("rof1", 7.5),
+                    ("rof2", 24.875),
+                    ("pad", 0.1),
+                ],
+            ),
+            (
+                "acq",
+                &[
+                    ("nt", 24.0),
+                    ("np", 2048.0),
+                    ("sw", 4777.4),
+                    ("ss", 4.0),
+                    ("bs", 6.0),
+                ],
+            ),
+            (
+                "power",
+                &[
+                    ("gain", 34.0),
+                    ("tpwr", 58.0),
+                    ("dpwr", 25.0),
+                    ("fb", 4000.0),
+                ],
+            ),
+            (
+                "frequency",
+                &[
+                    ("sfrq", 499.6961869),
+                    ("tof", 700.25),
+                    ("dfrq", 125.6598603),
+                    ("dof", -120.5),
+                ],
+            ),
+            (
+                "no-pad",
+                &[("pad", 0.0), ("p1", 0.0), ("rof1", 0.0), ("rof2", 0.0)],
+            ),
+        ] {
+            let mut params = saved.clone();
+            for (name, value) in edits {
+                params.set(name, value.to_string());
+                params.set_active(name, saved.is_active(name));
+            }
+            let output = compile(&params, &root, &root.join("global"))
+                .unwrap_or_else(|error| panic!("{variant}: {error:#}"));
+            let expected = std::fs::read(root.join(variant).join("run.Code")).unwrap();
+            let length = u32::from_le_bytes(expected[..4].try_into().unwrap()) as usize;
+            assert_bytes(variant, &expected[8..8 + length], &output.acodes[0]);
+            let rtpars = std::fs::read(root.join(variant).join("run.RTpars")).unwrap();
+            assert_bytes(variant, &rtpars, &output.rtpars);
+            let tables = std::fs::read(root.join("base/run.Tables")).unwrap();
+            assert_bytes(variant, &tables[12..], &output.tables.concat());
+        }
+    }
+
+    #[test]
+    fn s2pul_preserves_saved_16_bit_precision() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let mut params = Parameters::open(&root.join("s2pul.par/procpar")).unwrap();
+        let original = compile(&params, &root, &root.join("global")).unwrap();
+        params.set("dp", "n".into());
+        let short = compile(&params, &root, &root.join("global")).unwrap();
+        assert_eq!(original.acodes, short.acodes);
+        assert_bytes(
+            "16-bit",
+            &std::fs::read(root.join("16-bit/run.RTpars")).unwrap(),
+            &short.rtpars,
+        );
+    }
+
+    #[test]
+    fn s2pul_keeps_the_saved_d2_array_in_firmware_order() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let params = Parameters::open(&root.join("d2-array.par/procpar")).unwrap();
+        let result = compile(&params, &root, &root.join("global")).unwrap();
+        let files = root.join("d2-array");
+        let expected = std::fs::read(files.join("run.Code")).unwrap();
+        assert_eq!(result.acodes.len(), 2);
+        let mut offset = 0;
+        for code in &result.acodes {
+            let len = u32::from_le_bytes(expected[offset..offset + 4].try_into().unwrap()) as usize;
+            let start = offset + 8;
+            assert_bytes("d2 array", &expected[start..start + len], code);
+            offset = start + len;
+        }
+        assert_bytes(
+            "d2 array",
+            &std::fs::read(files.join("run.RTpars")).unwrap(),
+            &result.rtpars,
+        );
+    }
+
+    fn assert_bytes(variant: &str, expected: &[u8], actual: &[u8]) {
+        let offset = expected
+            .iter()
+            .zip(actual)
+            .position(|(want, got)| want != got);
+        assert!(
+            offset.is_none() && expected.len() == actual.len(),
+            "{variant}: first different byte {offset:?}, expected length {}, actual length {}{}",
+            expected.len(),
+            actual.len(),
+            offset
+                .map(|index| format!(
+                    " (expected {:02x}, actual {:02x})",
+                    expected[index], actual[index]
+                ))
+                .unwrap_or_default()
+        );
+    }
+}

@@ -7,6 +7,7 @@ mod macro_task;
 mod magic;
 mod native;
 mod prediction;
+mod psg;
 mod signal;
 mod two_d;
 mod workspace;
@@ -139,6 +140,25 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-inova-experiment")) {
+        let paths: Vec<_> = args.map(PathBuf::from).collect();
+        let result = match paths.as_slice() {
+            [experiment, runtime, globals] => {
+                native_acquisition::inspect_experiment(experiment, runtime, globals)
+            }
+            _ => Err(anyhow::anyhow!(
+                "Usage: rustnmrj --inspect-inova-experiment EXPERIMENT VNMR_SYSTEM GLOBALS"
+            )),
+        };
+        match result {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-inova-bundle")) {
         let result = args
             .next()
@@ -240,6 +260,7 @@ struct App {
     other_domain_range: Option<[f64; 2]>,
     template: Option<PathBuf>,
     inova_program: Option<PathBuf>,
+    inova_template: Option<(PathBuf, fid::Parameters)>,
     inova_job: Option<native_acquisition::Job>,
     latest_native_fid: Option<PathBuf>,
     close_after_abort: bool,
@@ -292,6 +313,7 @@ impl App {
             other_domain_range: None,
             template: None,
             inova_program: None,
+            inova_template: None,
             inova_job: None,
             latest_native_fid: None,
             close_after_abort: false,
@@ -312,7 +334,55 @@ impl App {
         if self.processing() {
             return;
         }
+        if path.extension().is_some_and(|extension| extension == "par") && path.is_dir() {
+            let procpar = path.join("procpar");
+            match fid::Parameters::open(&procpar) {
+                Ok(parameters) => {
+                    self.inova_template = Some((procpar, parameters));
+                    self.inova_program = None;
+                    self.recipe.clear();
+                    self.recipe_active.clear();
+                    self.loaded = None;
+                    self.contours = None;
+                    self.contour_visible = false;
+                    self.curve = Curve::default();
+                    self.workspace.follow_archive(&path);
+                    self.workspace.show_acquisition_parameters();
+                    self.notice = Some(format!(
+                        "Opened {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    self.last_error = None;
+                }
+                Err(error) => self.data_error(format!("{error:#}")),
+            }
+            return;
+        }
         self.load_view(path, index, None, None, true);
+    }
+
+    fn current_parameters(&self) -> Option<&fid::Parameters> {
+        self.inova_template
+            .as_ref()
+            .map(|(_, parameters)| parameters)
+            .or_else(|| self.loaded.as_ref().map(|view| &view.dataset.params))
+    }
+
+    fn current_procpar(&self) -> Option<PathBuf> {
+        self.inova_template
+            .as_ref()
+            .map(|(procpar, _)| procpar.clone())
+            .or_else(|| {
+                self.loaded.as_ref().map(|view| {
+                    let directory = &view.dataset.directory;
+                    let root = if directory.ends_with("datdir") {
+                        directory.parent().unwrap_or(directory)
+                    } else {
+                        directory
+                    };
+                    root.join("procpar")
+                })
+            })
     }
 
     fn load_view(
@@ -440,14 +510,33 @@ impl App {
             "An acquisition operation is already in progress"
         );
         if self.profile.console == ConsoleFamily::Inova {
-            let program = program.or_else(|| self.inova_program.clone()).context(
-                "Select a compiled INOVA PSG bundle in Acquire or use go('bundle directory')",
-            )?;
             let address = self.profile.inova_target()?;
             let folder = instrument::native_acquisition_directory()?;
+            let source = if let Some(bundle) = program.or_else(|| self.inova_program.clone()) {
+                self.inova_program = Some(bundle.clone());
+                native_acquisition::Source::Bundle(bundle)
+            } else {
+                native_acquisition::Source::Experiment {
+                    procpar: self
+                        .current_procpar()
+                        .context("Open a VNMR experiment or parameter set before go")?,
+                    runtime: self.profile.runtime.clone(),
+                    globals: self.profile.inova_globals_file()?,
+                    edits: self
+                        .recipe
+                        .iter()
+                        .filter_map(|(key, value)| match value {
+                            Value::Real(number) if psg::editable_parameter(key) => {
+                                Some((key.clone(), *number))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                }
+            };
             self.acquisition_output.clear();
-            self.inova_program = Some(program.clone());
-            self.inova_job = Some(native_acquisition::Job::start(address, program, folder));
+            self.last_error = None;
+            self.inova_job = Some(native_acquisition::Job::start(address, source, folder));
             Ok(format!(
                 "Preparing the native INOVA acquisition at {address}"
             ))
@@ -581,6 +670,8 @@ impl App {
                     match result {
                         Ok(loaded) => {
                             if loaded.new_archive {
+                                self.inova_template = None;
+                                self.inova_program = None;
                                 let params = &loaded.dataset.params;
                                 self.phase = params.number("rp").unwrap_or_default() as f32;
                                 self.first_order_phase =
@@ -929,8 +1020,10 @@ impl App {
                 if let Some(value) = override_value {
                     return Ok(format!("{name} = {value}"));
                 }
-                let loaded = self.loaded.as_ref().context("Open an experiment first")?;
-                let value = loaded.dataset.params.text(&name).with_context(|| {
+                let params = self
+                    .current_parameters()
+                    .context("Open an experiment first")?;
+                let value = params.text(&name).with_context(|| {
                     format!("There is no parameter named {name} in this experiment")
                 })?;
                 Ok(format!("{name} = {value}"))
@@ -1009,6 +1102,19 @@ impl App {
                                 .hint_text("IPv4 address of the console")
                                 .desired_width(290.0),
                         );
+                        ui.end_row();
+                        ui.label("VNMR globals");
+                        let mut globals = self.draft.inova_globals.to_string_lossy().into_owned();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut globals)
+                                    .hint_text("~/vnmrsys/global")
+                                    .desired_width(290.0),
+                            )
+                            .changed()
+                        {
+                            self.draft.inova_globals = globals.into();
+                        }
                         ui.end_row();
                     }
                 });

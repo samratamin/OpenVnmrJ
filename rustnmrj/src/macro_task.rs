@@ -130,7 +130,9 @@ impl App {
     }
 
     fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
-        let data = self.loaded.as_ref().context("Open an experiment first")?;
+        let params = self
+            .current_parameters()
+            .context("Open an experiment first")?;
         if index == 1 {
             let updated = match name {
                 "rp" => Some(self.phase as f64),
@@ -146,7 +148,6 @@ impl App {
                 return Ok(value.clone());
             }
         }
-        let params = &data.dataset.params;
         let value = params
             .values(name)
             .and_then(|values| values.get(index - 1))
@@ -163,8 +164,26 @@ impl App {
     }
 
     fn assign_parameter(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
-        ensure!(self.loaded.is_some(), "Open an experiment first");
         ensure!(index == 1, "Indexed parameter assignment is pending");
+        if crate::psg::editable_parameter(name)
+            && self.profile.console == crate::instrument::ConsoleFamily::Inova
+        {
+            let params = self
+                .current_parameters()
+                .context("Open an experiment first")?;
+            ensure!(
+                params.values(name).is_some_and(|values| values.len() == 1)
+                    && !params.is_string(name),
+                "{name} must be a scalar numeric parameter in this experiment"
+            );
+            ensure!(
+                value.real()?.is_finite(),
+                "Expected a finite acquisition value"
+            );
+            self.recipe.insert(name.to_owned(), value);
+            return Ok(());
+        }
+        ensure!(self.loaded.is_some(), "Open an experiment first");
         match name {
             "rp" | "lp" | "lb" | "fn" => {
                 let command = native::parse(&format!("{name}={}", value.real()?))?;
@@ -229,12 +248,12 @@ impl App {
                 return Ok(Some(Vec::new()));
             }
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
-            "rt" => {
+            "rt" | "rtp" | "RTP" => {
                 let path = one()?.text()?;
                 ensure!(!path.is_empty(), "Provide an experiment path");
                 let mut path = PathBuf::from(path);
                 if path.extension().is_none() && !path.exists() {
-                    path.set_extension("fid");
+                    path.set_extension(if name == "rt" { "fid" } else { "par" });
                 }
                 Command::Retrieve(path)
             }
@@ -281,8 +300,9 @@ impl App {
                 } else {
                     one()?;
                 }
-                let data = self.loaded.as_ref().context("Open an experiment first")?;
-                let params = &data.dataset.params;
+                let params = self
+                    .current_parameters()
+                    .context("Open an experiment first")?;
                 let exists = params.values(key).is_some() || self.recipe.contains_key(key);
                 let result = match name {
                     "size" => params.values(key).context("Unknown VNMR parameter")?.len() as f64,

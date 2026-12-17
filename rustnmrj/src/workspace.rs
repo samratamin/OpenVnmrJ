@@ -49,6 +49,11 @@ impl WorkspaceUi {
         self.locator.directory.as_deref()
     }
 
+    pub(crate) fn show_acquisition_parameters(&mut self) {
+        self.parameters = Parameters::Acquire;
+        self.page = ParameterPage::Standard;
+    }
+
     pub(crate) fn follow_archive(&mut self, archive: &Path) {
         let archive = archive.canonicalize().unwrap_or_else(|_| archive.into());
         let folder = if archive.file_name().is_some_and(|name| name == "datdir") {
@@ -86,7 +91,9 @@ impl Locator {
                             .is_some_and(|name| name == "fid" || name == "data")
                     {
                         let is_archive = is_dir
-                            && (path.extension().is_some_and(|extension| extension == "fid")
+                            && (path
+                                .extension()
+                                .is_some_and(|extension| extension == "fid" || extension == "par")
                                 || path.join("fid").is_file());
                         self.entries.push((path, is_dir && !is_archive));
                     }
@@ -1004,7 +1011,7 @@ impl App {
         let reference_ready = cfg!(feature = "reference-runtime") && self.report.ready;
         let can_start = idle
             && if inova {
-                self.inova_program.is_some()
+                self.inova_program.is_some() || self.current_parameters().is_some()
             } else {
                 reference_ready && self.template.is_some()
             };
@@ -1057,8 +1064,8 @@ impl App {
     }
 
     fn read_parameter_grid(&self, ui: &mut Ui, id: &str, fields: &[(&str, &str, &str)]) {
-        let Some(loaded) = &self.loaded else {
-            ui.label(RichText::new("Open VNMR data to see its parameters").color(MUTED));
+        let Some(params) = self.current_parameters() else {
+            ui.label(RichText::new("Open a VNMR experiment to see its parameters").color(MUTED));
             return;
         };
         egui::Grid::new(id)
@@ -1069,8 +1076,12 @@ impl App {
                     for (label, key, units) in row {
                         ui.label(*label);
                         ui.label(RichText::new(*key).monospace().color(MUTED));
-                        let params = &loaded.dataset.params;
-                        if let Some(value) = params.number(key) {
+                        if let Some(value) = self
+                            .recipe
+                            .get(*key)
+                            .and_then(|value| value.real().ok())
+                            .or_else(|| params.number(key))
+                        {
                             ui.monospace(format!("{} {units}", concise_number(value)));
                         } else {
                             ui.monospace(

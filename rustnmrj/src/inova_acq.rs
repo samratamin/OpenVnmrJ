@@ -1,9 +1,9 @@
-// Native host-side INOVA acquisition for an existing C PSG experiment.
-// Pulse instructions are compiler output and are never derived from an archive.
+// Native host-side INOVA acquisition over the original firmware protocol.
 use super::{BROKER_PORT, Channel, connect_channel, read_exact_before, upload};
-use crate::fid::Parameters;
+use crate::fid::{Parameters, apply_numeric_overrides};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -42,6 +42,16 @@ pub(crate) enum Event {
     Complete(Result<Outcome>),
 }
 
+pub(crate) enum Source {
+    Experiment {
+        procpar: PathBuf,
+        runtime: PathBuf,
+        globals: PathBuf,
+        edits: BTreeMap<String, f64>,
+    },
+    Bundle(PathBuf),
+}
+
 pub(crate) struct Outcome {
     pub archive: Option<PathBuf>,
     pub message: String,
@@ -49,7 +59,7 @@ pub(crate) struct Outcome {
 }
 
 impl Job {
-    pub fn start(address: Ipv4Addr, bundle: PathBuf, folder: PathBuf) -> Self {
+    pub fn start(address: Ipv4Addr, source: Source, folder: PathBuf) -> Self {
         let (send, progress) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = cancel.clone();
@@ -70,14 +80,20 @@ impl Job {
                     let _ = send.send(Event::Progress(message));
                 };
                 log(format!("INOVA log {}", path.display()));
-                log(format!("PSG bundle {}", bundle.display()));
-                let result = Program::open(&bundle).and_then(|program| {
-                    program.run(
-                        SocketAddr::from((address, BROKER_PORT)),
-                        &folder,
-                        &cancellation,
-                        &log,
-                    )
+                let result = match source {
+                    Source::Experiment { procpar, runtime, globals, edits } => {
+                        log(format!("Rust PSG compiling {}", procpar.display()));
+                        log(format!("INOVA calibration {} and {}", runtime.join("conpar").display(), globals.display()));
+                        Program::from_experiment(&procpar, &runtime, &globals, edits)
+                    }
+                    Source::Bundle(bundle) => {
+                        log(format!("PSG bundle {}", bundle.display()));
+                        Program::open(&bundle)
+                    }
+                }.and_then(|program| {
+                    log(format!("Ready to download {} A-code blocks, {} tables, and {} real-time parameter words",
+                        program.acodes.len(), program.tables.len(), program.rtpars.len() / 4));
+                    program.run(SocketAddr::from((address, BROKER_PORT)), &folder, &cancellation, &log)
                 });
                 let mut file = &record;
                 let written = match &result {
@@ -112,6 +128,25 @@ pub(crate) fn inspect_bundle(bundle: &Path) -> Result<String> {
     ))
 }
 
+pub(crate) fn inspect_experiment(
+    experiment: &Path,
+    runtime: &Path,
+    globals: &Path,
+) -> Result<String> {
+    let procpar = if experiment.is_dir() {
+        experiment.join("procpar")
+    } else {
+        experiment.to_owned()
+    };
+    let program = Program::from_experiment(&procpar, runtime, globals, BTreeMap::new())?;
+    Ok(format!(
+        "Rust PSG compiled {} A-code blocks, {} phase tables, {} samples per FID",
+        program.acodes.len(),
+        program.tables.len(),
+        program.layout.samples()
+    ))
+}
+
 #[derive(Clone, Copy)]
 enum Endian {
     Little,
@@ -138,6 +173,48 @@ struct Program {
 }
 
 impl Program {
+    fn from_experiment(
+        procpar: &Path,
+        runtime: &Path,
+        globals: &Path,
+        mut edits: BTreeMap<String, f64>,
+    ) -> Result<Self> {
+        let parameters = read_asset(procpar, 8 * 1024 * 1024)?;
+        let saved = Parameters::load_bytes(&parameters)?;
+        if (edits.contains_key("np") || edits.contains_key("sw")) && saved.number("at").is_some() {
+            let points = edits
+                .get("np")
+                .copied()
+                .or_else(|| saved.number("np"))
+                .context("Missing np")?;
+            let sweep = edits
+                .get("sw")
+                .copied()
+                .or_else(|| saved.number("sw"))
+                .context("Missing sw")?;
+            ensure!(sweep > 0.0, "Acquisition sweep width must be positive");
+            edits.insert("at".into(), points / (2.0 * sweep));
+        }
+        let parameters = apply_numeric_overrides(parameters, &edits)?;
+        let params = Parameters::load_bytes(&parameters)?;
+        let layout = upload::Layout::from_parameters(&params)?;
+        let pulse = crate::psg::compile(&params, runtime, globals)?;
+        Ok(Self {
+            procpar: parameters,
+            layout,
+            buffer_size: pulse
+                .acodes
+                .iter()
+                .map(Vec::len)
+                .max()
+                .context("No A-code produced by Rust PSG")?,
+            acodes: pulse.acodes,
+            rtpars: pulse.rtpars,
+            tables: pulse.tables,
+            waveform: None,
+        })
+    }
+
     fn open(folder: &Path) -> Result<Self> {
         let mut selected = None;
         for entry in
@@ -1051,6 +1128,106 @@ mod tests {
     fn busy_or_rejected_go_keeps_the_parser_idle() {
         run_scenario(Scenario::Busy);
         run_scenario(Scenario::Reject);
+    }
+
+    #[test]
+    fn saved_s2pul_compiles_edits_and_acquires_without_a_bundle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let changes = [
+            ("d1", 1.25),
+            ("d2", 0.0),
+            ("p1", 0.0),
+            ("pw", 11.11),
+            ("rof1", 7.5),
+            ("rof2", 24.875),
+            ("pad", 0.1),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        let source = root.join("s2pul.par/procpar");
+        let program =
+            Program::from_experiment(&source, &root, &root.join("global"), changes).unwrap();
+        let fixture = fs::read(root.join("timings/run.Code")).unwrap();
+        let length = word(&fixture, 0, Endian::Little).unwrap() as usize;
+        let expected = fixture[8..8 + length].to_vec();
+        let table = fs::read(root.join("base/run.Tables")).unwrap();
+        let variables = fs::read(root.join("timings/run.RTpars")).unwrap();
+        let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = broker.local_addr().unwrap();
+        let simulator = thread::spawn(move || {
+            let (mut control, mut status) = Ports::new().accept(&broker, 1);
+            assert_eq!(text(&fixed::<512>(&mut control)), "15\n");
+            let mut heartbeat = [0; 512];
+            heartbeat[..4].copy_from_slice(&3_i32.to_be_bytes());
+            heartbeat[78..80].copy_from_slice(&ACQ_IDLE.to_be_bytes());
+            status.write_all(&heartbeat).unwrap();
+            let (_unused, mut uplink) = Ports::new().accept(&broker, 2);
+            let (mut downlink, mut replies) = Ports::new().accept(&broker, 3);
+            assert_eq!(
+                text(&fixed::<200>(&mut downlink)),
+                "startExp none none 0 1 0"
+            );
+            reply(&mut replies, "OK");
+            let command = fixed::<200>(&mut downlink);
+            let fields: Vec<_> = text(&command).split_whitespace().collect();
+            let label = fields[2].strip_suffix("rtv").unwrap();
+            assert_eq!(
+                text(&command),
+                format!("downLoad Dynamic {label}rtv 372 1 0")
+            );
+            reply(&mut replies, "OK 64");
+            assert_eq!(fixed::<372>(&mut downlink), variables.as_slice());
+            assert_eq!(
+                text(&fixed::<200>(&mut downlink)),
+                format!("downLoad Tables {label} 52 2 0")
+            );
+            reply(&mut replies, "OK 64");
+            for expected_table in table[12..].as_chunks::<52>().0 {
+                assert_eq!(fixed::<4>(&mut downlink), 52_u32.to_be_bytes());
+                assert_eq!(&fixed::<52>(&mut downlink), expected_table);
+            }
+            reply(&mut replies, "OK");
+            assert_eq!(
+                text(&fixed::<200>(&mut downlink)),
+                format!("downLoad Fixed {label} {length} 2 0")
+            );
+            reply(&mut replies, "OK 64");
+            assert_eq!(
+                text(&fixed::<512>(&mut control)),
+                format!("3\nPARSE_ACODE {label}, 1, 2, 0;")
+            );
+            let mut acode = vec![0; length];
+            downlink.read_exact(&mut acode).unwrap();
+            assert_eq!(acode, expected);
+            downlink.read_exact(&mut acode).unwrap();
+            assert_eq!(
+                &acode[..8],
+                &[ACODE_STATUS.to_be_bytes(), DOWNLOAD_COMPLETE.to_be_bytes()].concat()
+            );
+            uplink.write_all(b"UPLINK").unwrap();
+            for value in [1, 0, 8, 8, 1024, 4096, 0, 0, 0, 11, 0, 0_u32] {
+                uplink.write_all(&value.to_be_bytes()).unwrap();
+            }
+            let mut data = [0; 4096];
+            data[..4].copy_from_slice(&42_i32.to_be_bytes());
+            uplink.write_all(&data).unwrap();
+        });
+        let destination = tempfile::tempdir().unwrap();
+        let outcome = program
+            .run(
+                address,
+                destination.path(),
+                &AtomicBool::new(false),
+                &|_| {},
+            )
+            .unwrap();
+        simulator.join().unwrap();
+        let dataset = Dataset::open(&outcome.archive.unwrap()).unwrap();
+        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+        assert_eq!(dataset.params.number("d1"), Some(1.25));
+        assert_eq!(dataset.params.number("pw"), Some(11.11));
+        assert_eq!(Parameters::open(&source).unwrap().number("d1"), Some(0.5));
     }
 
     #[test]

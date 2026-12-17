@@ -2,7 +2,7 @@ use crate::{magic::Value, two_d::Options};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -26,7 +26,7 @@ pub fn parse(line: &str) -> Result<Command> {
     match line {
         "help" => Ok(Command::Help),
         "clear" => Ok(Command::Clear),
-        "go" => Ok(Command::Go(None)),
+        "go" | "go()" => Ok(Command::Go(None)),
         "aa" | "aa()" => Ok(Command::Abort),
         "df" => Ok(Command::Fid),
         "ft" => Ok(Command::Fourier { weighted: false }),

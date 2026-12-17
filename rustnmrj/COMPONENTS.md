@@ -28,8 +28,10 @@ included experiment, binary asset, or vendor device has been validated.
   `acqqueue/acqinfo2` advertises host IPC. Publication can precede a working
   DDR console connection.
 - `src/vnmr/go.c` and `src/vnmr/acqfuncs.c` implement native VNMR submission
-  and abort. The native INOVA path accepts the matching C PSG artifacts,
-  uses the original console commands, and writes the returned VNMR data.
+  and abort. `src/psg` and `src/psglib` define the original pulse compiler and
+  sequence programs. RustNMRJ compiles supported `s2pul` recipes from saved
+  parameters and console calibration, accepts compiled bundles for other
+  sequences, and writes returned VNMR data through the original INOVA protocol.
   The optional bridge retains `Vnmrbg -mback` for the reference console paths.
 - `src/vnmr/data.h` defines VNMR file and block layout. Raw FIDs use
   interleaved samples even in files whose complex status bit is absent.

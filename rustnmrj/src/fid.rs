@@ -223,7 +223,7 @@ impl Parameters {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        let mut tokens = Tokens(text.chars().peekable());
+        let mut tokens = Tokens::new(text);
         let mut values_by_name = BTreeMap::new();
         let mut active = BTreeSet::new();
         let mut strings = BTreeSet::new();
@@ -304,31 +304,105 @@ impl Parameters {
     }
 }
 
-struct Tokens<'a>(std::iter::Peekable<std::str::Chars<'a>>);
-
-impl Tokens<'_> {
-    fn next(&mut self) -> Result<Option<String>> {
-        while self.0.peek().is_some_and(|ch| ch.is_whitespace()) {
-            self.0.next();
+pub(crate) fn apply_numeric_overrides(
+    source: Vec<u8>,
+    changes: &BTreeMap<String, f64>,
+) -> Result<Vec<u8>> {
+    if changes.is_empty() {
+        return Ok(source);
+    }
+    let (mut text, legacy_encoding) = match String::from_utf8(source) {
+        Ok(text) => (text, false),
+        Err(error) => (
+            error.into_bytes().into_iter().map(char::from).collect(),
+            true,
+        ),
+    };
+    let mut tokens = Tokens::new(&text);
+    let mut edits = Vec::new();
+    while let Some(name) = tokens.next()? {
+        tokens.next()?;
+        let kind = tokens.next()?;
+        for _ in 0..8 {
+            tokens.next()?;
         }
-        let Some(first) = self.0.next() else {
+        let count = tokens.count(&name)?;
+        if let Some(value) = changes.get(&name) {
+            ensure!(
+                kind.as_deref() == Some("1") && count == 1,
+                "{name} must be a scalar numeric parameter"
+            );
+            tokens
+                .next()?
+                .with_context(|| format!("Missing current value of {name}"))?;
+            edits.push((tokens.range.clone(), value.to_string()));
+        } else {
+            for _ in 0..count {
+                tokens.next()?;
+            }
+        }
+        let enumerated = tokens.count(&name)?;
+        for _ in 0..enumerated {
+            tokens.next()?;
+        }
+    }
+    ensure!(
+        edits.len() == changes.len(),
+        "The experiment's acquisition parameters changed after it was opened"
+    );
+    for (range, value) in edits.into_iter().rev() {
+        text.replace_range(range, &value);
+    }
+    Ok(if legacy_encoding {
+        text.chars().map(|ch| ch as u8).collect()
+    } else {
+        text.into_bytes()
+    })
+}
+
+struct Tokens<'a> {
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    range: std::ops::Range<usize>,
+    length: usize,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            chars: text.char_indices().peekable(),
+            range: 0..0,
+            length: text.len(),
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<String>> {
+        while self.chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+            self.chars.next();
+        }
+        let Some((start, first)) = self.chars.next() else {
             return Ok(None);
         };
         let mut token = String::new();
         if first == '"' {
-            while let Some(ch) = self.0.next() {
+            while let Some((position, ch)) = self.chars.next() {
                 match ch {
-                    '"' => return Ok(Some(token)),
-                    '\\' if self.0.peek() == Some(&'"') => token.push(self.0.next().unwrap()),
+                    '"' => {
+                        self.range = start..position + 1;
+                        return Ok(Some(token));
+                    }
+                    '\\' if self.chars.peek().is_some_and(|(_, ch)| *ch == '"') => {
+                        token.push(self.chars.next().unwrap().1)
+                    }
                     _ => token.push(ch),
                 }
             }
             bail!("Unterminated quoted procpar value");
         }
         token.push(first);
-        while self.0.peek().is_some_and(|ch| !ch.is_whitespace()) {
-            token.push(self.0.next().unwrap());
+        while self.chars.peek().is_some_and(|(_, ch)| !ch.is_whitespace()) {
+            token.push(self.chars.next().unwrap().1);
         }
+        self.range = start..self.chars.peek().map_or(self.length, |(index, _)| *index);
         Ok(Some(token))
     }
 

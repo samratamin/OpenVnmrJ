@@ -5,8 +5,8 @@ the familiar VNMR workflow and command language with a modern Rust desktop,
 simple installation, and an open native runtime without Java. The current
 desktop opens and processes archived data in a VNMR-style workspace.
 The default desktop starts no Java or legacy VNMR processes. On macOS and Linux,
-native INOVA acquisition can run a prepared C PSG experiment over the original
-firmware protocol. The optional reference runtime covers console and workflow
+native INOVA acquisition can compile a supported `s2pul` experiment in Rust
+and submit it over the original firmware protocol. The optional reference runtime covers console and workflow
 variants that still need porting.
 
 ## Run the desktop
@@ -99,33 +99,42 @@ a blank address uses the installed INOVA subnet. **Test INOVA heartbeat**
 checks the firmware connection. A running Expproc can own the experiment
 channel, which the broker reports as occupied.
 
-The native **Acquire** panel accepts a directory containing the calibrated
-output from the INOVA C PSG for this experiment and console:
+Set **VNMR installation** to the directory with the console's `conpar` and
+`nuctables/lockfreqtab`. Set **VNMR globals** to the site's `global` parameter
+file when it lives outside `~/vnmrsys/global`. Rust PSG reads those calibration
+files directly. It requires no VNMR executables for supported sequences.
 
-- One compiled `.Code` file and its matching `.RTpars` file.
-- Matching `.Tables` and `.RF` files if the compiler generated them.
-- The experiment's matching `procpar` with the acquisition parameters.
+Open a `.par` parameter set or a compatible `.fid` experiment through **Open**
+or `rt('path')`, then enter `go` or click **Acquire**. `rtp('path')` also
+opens a `.par` parameter set. VNMR assignments such as
+`nt=16`, `d1=1`, and `pw=7.5` apply to the next compilation. Acquired data
+include the resulting parameter values. The source parameter file stays intact.
+Use **Abort** or `aa` to stop the run. **Open Latest FID** retrieves completed data,
+including FIDs saved before an abort or connection interruption. **Text Output**
+shows compilation, communication progress, and the persistent log path.
 
-`rustnmrj --inspect-inova-bundle DIRECTORY` validates the file layout and
-reports the number of code blocks, tables, and FIDs without opening a
-connection. A saved archive's `procpar` alone cannot provide the compiled
-pulse instructions and calibration tables. Pulse-sequence compilation remains
-with the site's C PSG workflow.
+The native compiler covers stock 1D `s2pul`, including saved `d1` or `d2`
+arrays, for the supported two-channel digital INOVA configuration. It handles
+calibrated lock settings, pulse timing, receiver settings, both sample widths, and
+probe-power
+checks. Configuration coverage is limited to the two-channel AP-bus routing
+and hardware options verified against the reference compiler. It reports
+unsupported sequence names or configurations before connecting. Other pulse
+sequences can use **Select Compiled PSG Bundle** in Acquire or
+`go('bundle directory')` with a calibrated `.Code`, `.RTpars`, `procpar`, and
+any compiler-generated `.Tables` or `.RF` files.
 
-Choose **Select Compiled PSG Bundle** under **Acquire** and click **Acquire**,
-or enter `go('bundle directory')` directly. Subsequent `go` commands reuse the
-selected bundle. Use **Abort** or enter `aa` to issue the firmware abort and wait
-for its terminal status. The workstation saves completed FIDs in VNMR format,
-including the completed elements of a stopped run or interrupted network stream.
-**Open Latest FID** retrieves that archive. **Text Output** shows progress and
-the persistent log path.
+Run `rustnmrj --inspect-inova-experiment EXPERIMENT VNMR_SYSTEM GLOBALS` to
+compile offline, or `rustnmrj --inspect-inova-bundle DIRECTORY` to validate an
+existing bundle. The tests compare the Rust compiler's A-code, real-time
+parameters, and phase tables with the original OpenVnmrJ C PSG. The INOVA
+simulator exercises compilation from the saved parameters, the three firmware
+channels, program downloads, FID return, and abort acknowledgement.
 
-The native path supports one receiver, full-FID transfers, and fresh,
-non-interleaved C PSG runs without host DSP decimation. It accepts ordinary
+The native transport supports one receiver, full-FID transfers, and fresh,
+non-interleaved runs without host DSP decimation. It accepts ordinary
 cumulative block-size updates. Resume, block-size clearing, sample handling,
 and live qualification remain pending.
-The INOVA simulator exercises the three firmware channels, compiled buffer
-downloads, FID return, busy and rejected starts, and abort acknowledgement.
 
 `rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays a captured FID
 stream into a new archive without opening a connection. It reports truncation
@@ -178,9 +187,9 @@ data recovery, before routine use.
 
 The client covers archived traces, phase-paired 2D processing, a subset of MAGICAL,
 instrument profiles and host status, INOVA heartbeat diagnostics and upload replay,
-native INOVA acquisition for a prepared C PSG bundle, and reference acquisition
-for other console families. Live INOVA qualification, pulse compilation in the
-Rust workflow, full console monitoring, tune/lock/shim and sample handling,
+native INOVA `s2pul` compilation and acquisition, compiled C PSG bundle support,
+and reference acquisition for other console families. Live INOVA qualification,
+additional pulse sequences, full console monitoring, tune/lock/shim and sample handling,
 other multidimensional recipes, and specialized automation remain migration work.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)

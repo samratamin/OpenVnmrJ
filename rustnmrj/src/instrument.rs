@@ -49,6 +49,7 @@ pub struct Profile {
     pub interface: String,
     pub host_ip: String,
     pub inova_address: String,
+    pub inova_globals: PathBuf,
 }
 
 impl Default for Profile {
@@ -59,6 +60,7 @@ impl Default for Profile {
             interface: String::new(),
             host_ip: String::new(),
             inova_address: String::new(),
+            inova_globals: PathBuf::new(),
         }
     }
 }
@@ -105,6 +107,7 @@ impl Profile {
             host_ip,
             runtime: self.runtime.clone(),
             inova_address: self.inova_address.clone(),
+            inova_globals: self.inova_globals.clone(),
         };
         detected.validate()?;
         Ok(detected)
@@ -126,12 +129,25 @@ impl Profile {
         Ok(format!("{subnet}.2").parse()?)
     }
 
+    pub(crate) fn inova_globals_file(&self) -> Result<PathBuf> {
+        if !self.inova_globals.as_os_str().is_empty() {
+            return Ok(self.inova_globals.clone());
+        }
+        directories::UserDirs::new()
+            .map(|user| user.home_dir().join("vnmrsys/global"))
+            .context("Set the path to the site's VNMR global parameter file")
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.inova_address.is_empty() {
             self.inova_address
                 .parse::<std::net::Ipv4Addr>()
                 .context("Use a valid INOVA console IPv4 address")?;
         }
+        ensure!(
+            self.inova_globals.as_os_str().is_empty() || self.inova_globals.is_absolute(),
+            "Use an absolute path to the INOVA global parameters"
+        );
         ensure!(
             self.runtime.is_absolute(),
             "Use an absolute path for the VNMR installation"
