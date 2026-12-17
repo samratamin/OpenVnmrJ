@@ -13,6 +13,7 @@ mod workspace;
 
 use eframe::egui::{self, Color32, Frame, RichText};
 use fid::{Dataset, Trace};
+use inova::acquisition::{self as native_acquisition, Event as NativeAcquisitionEvent};
 use instrument::{Acquisition, ConsoleFamily, Profile, Report};
 use magic::Value;
 use rustfft::num_complex::Complex32;
@@ -138,6 +139,21 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-inova-bundle")) {
+        let result = args
+            .next()
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --inspect-inova-bundle DIRECTORY"))
+            .and_then(|path| native_acquisition::inspect_bundle(&path));
+        match result {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--probe-inova")) {
         let result = args
             .next()
@@ -223,6 +239,10 @@ struct App {
     curve: Curve,
     other_domain_range: Option<[f64; 2]>,
     template: Option<PathBuf>,
+    inova_program: Option<PathBuf>,
+    inova_job: Option<native_acquisition::Job>,
+    latest_native_fid: Option<PathBuf>,
+    close_after_abort: bool,
     acquisition_output: String,
     transcript: String,
     command_input: String,
@@ -271,6 +291,10 @@ impl App {
             curve: Curve::default(),
             other_domain_range: None,
             template: None,
+            inova_program: None,
+            inova_job: None,
+            latest_native_fid: None,
+            close_after_abort: false,
             acquisition_output: String::new(),
             transcript: String::new(),
             command_input: String::new(),
@@ -409,6 +433,141 @@ impl App {
         });
     }
 
+    fn start_acquisition(&mut self, program: Option<PathBuf>) -> anyhow::Result<String> {
+        use anyhow::{Context, ensure};
+        ensure!(
+            self.inova_job.is_none() && self.acquisition_task.is_none(),
+            "An acquisition operation is already in progress"
+        );
+        if self.profile.console == ConsoleFamily::Inova {
+            let program = program.or_else(|| self.inova_program.clone()).context(
+                "Select a compiled INOVA PSG bundle in Acquire or use go('bundle directory')",
+            )?;
+            let address = self.profile.inova_target()?;
+            let folder = instrument::native_acquisition_directory()?;
+            self.acquisition_output.clear();
+            self.inova_program = Some(program.clone());
+            self.inova_job = Some(native_acquisition::Job::start(address, program, folder));
+            Ok(format!(
+                "Preparing the native INOVA acquisition at {address}"
+            ))
+        } else {
+            ensure!(
+                program.is_none(),
+                "Compiled bundles are supported only for INOVA"
+            );
+            ensure!(
+                cfg!(feature = "reference-runtime") && self.report.ready,
+                "Configure the console before acquiring data"
+            );
+            let template = self
+                .template
+                .clone()
+                .context("Select a calibrated procpar in Acquire")?;
+            self.run_background(move |profile| {
+                let result = instrument::acquire(&profile, Acquisition::Go, Some(&template))?;
+                Ok(format!("VNMR submission command returned. Check acquisition status at the console.\nExperiment {}\nLog {}\n{}",
+                           result.experiment.display(), result.log.display(), result.output))
+            });
+            Ok("Submitting through the reference runtime".into())
+        }
+    }
+
+    fn abort_acquisition(&mut self) -> anyhow::Result<String> {
+        use anyhow::ensure;
+        if let Some(job) = &self.inova_job {
+            let sent = job.abort();
+            return Ok(if sent {
+                "Abort requested"
+            } else {
+                "Abort is already pending"
+            }
+            .into());
+        }
+        ensure!(
+            self.profile.console != ConsoleFamily::Inova,
+            "No native INOVA acquisition is active"
+        );
+        ensure!(
+            cfg!(feature = "reference-runtime")
+                && self.report.ready
+                && self.acquisition_task.is_none(),
+            "No reference acquisition session is available"
+        );
+        self.run_background(|profile| {
+            let result = instrument::acquire(&profile, Acquisition::Abort, None)?;
+            Ok(format!(
+                "VNMR abort command returned. Check the instrument state.\nLog {}\n{}",
+                result.log.display(),
+                result.output
+            ))
+        });
+        Ok("Abort requested through the reference runtime".into())
+    }
+
+    fn poll_inova(&mut self, ctx: &egui::Context) {
+        for _ in 0..32 {
+            let Some(job) = &self.inova_job else { break };
+            match job.progress.try_recv() {
+                Ok(NativeAcquisitionEvent::Progress(message)) => {
+                    self.append_inova_output(&message);
+                }
+                Ok(NativeAcquisitionEvent::Complete(result)) => {
+                    self.inova_job = None;
+                    match result {
+                        Ok(result) => {
+                            if let Some(archive) = result.archive {
+                                self.append_inova_output(&format!(
+                                    "Acquired archive {}",
+                                    archive.display()
+                                ));
+                                self.latest_native_fid = Some(archive);
+                            }
+                            self.append_inova_output(&result.message);
+                            self.notice = Some(result.message);
+                        }
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            self.append_inova_output(&error);
+                            self.last_error = Some(error);
+                        }
+                    }
+                    if self.close_after_abort && self.last_error.is_none() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    self.close_after_abort = false;
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.close_after_abort = false;
+                    self.inova_job = None;
+                    self.data_error(
+                        "The INOVA worker stopped before confirming the console state".into(),
+                    );
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    fn request_close(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.inova_job {
+            self.close_after_abort = true;
+            if job.abort() {
+                self.notice = Some("Waiting for the INOVA abort acknowledgement".into());
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn append_inova_output(&mut self, message: &str) {
+        self.acquisition_output.push_str(message);
+        self.acquisition_output.push('\n');
+        self.append_transcript(message);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(task) = &self.data_task {
             match task.try_recv() {
@@ -484,6 +643,7 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        self.poll_inova(ctx);
         self.poll_macro();
         if let Some(task) = &self.report_task {
             match task.try_recv() {
@@ -516,6 +676,7 @@ impl App {
             || self.report_task.is_some()
             || self.acquisition_task.is_some()
             || self.macro_task.is_some()
+            || self.inova_job.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -587,7 +748,9 @@ impl App {
         self.append_transcript(&format!("> {line}"));
         self.last_error = None;
         self.notice = None;
-        let result = if self.macro_task.is_some() {
+        let result = if matches!(line.trim(), "aa" | "aa()") {
+            self.abort_acquisition()
+        } else if self.macro_task.is_some() {
             Err(anyhow::anyhow!("A VNMR macro is already running"))
         } else if self.processing() {
             Err(anyhow::anyhow!(
@@ -659,6 +822,8 @@ impl App {
         );
         match command {
             Command::Help => Ok(native::HELP.into()),
+            Command::Go(program) => self.start_acquisition(program),
+            Command::Abort => self.abort_acquisition(),
             Command::Clear => {
                 self.transcript.clear();
                 Ok(String::new())
@@ -833,6 +998,15 @@ impl App {
                             .desired_width(290.0),
                     );
                     ui.end_row();
+                    if self.draft.console == ConsoleFamily::Inova {
+                        ui.label("INOVA console address");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.inova_address)
+                                .hint_text("IPv4 address of the console")
+                                .desired_width(290.0),
+                        );
+                        ui.end_row();
+                    }
                 });
             ui.add_space(7.0);
             ui.horizontal(|ui| {
@@ -876,14 +1050,14 @@ impl App {
                 }
             });
             ui.label(&self.report.details);
-            if cfg!(target_os = "linux") && self.profile.console == ConsoleFamily::Inova
-                && ui.add_enabled(self.acquisition_task.is_none(), egui::Button::new("Test INOVA heartbeat"))
+            if self.profile.console == ConsoleFamily::Inova
+                && ui.add_enabled(self.acquisition_task.is_none() && self.inova_job.is_none(), egui::Button::new("Test INOVA heartbeat"))
                     .on_hover_text("Connect to the INOVA experiment channel and report the response")
                     .clicked()
             {
                 self.run_background(|profile| instrument::probe_inova(&profile));
             }
-            if cfg!(feature = "reference-runtime") && self.profile.console != ConsoleFamily::Offline && cfg!(target_os = "linux") {
+            if cfg!(feature = "reference-runtime") && !matches!(self.profile.console, ConsoleFamily::Offline | ConsoleFamily::Inova) && cfg!(target_os = "linux") {
                 if ui.add_enabled(self.acquisition_task.is_none(), egui::Button::new("Start communications")).clicked() {
                     self.run_background(|profile| instrument::start_communications(&profile));
                 }
@@ -899,6 +1073,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().close_requested()) && self.inova_job.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_close(ctx);
+        }
         self.poll(ctx);
         if let Some(path) = ctx.input(|input| {
             input

@@ -2,11 +2,13 @@ use crate::{magic::Value, two_d::Options};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Help,
+    Go(Option<PathBuf>),
+    Abort,
     Clear,
     Retrieve(PathBuf),
     Fid,
@@ -24,6 +26,8 @@ pub fn parse(line: &str) -> Result<Command> {
     match line {
         "help" => Ok(Command::Help),
         "clear" => Ok(Command::Clear),
+        "go" => Ok(Command::Go(None)),
+        "aa" | "aa()" => Ok(Command::Abort),
         "df" => Ok(Command::Fid),
         "ft" => Ok(Command::Fourier { weighted: false }),
         "wft" => Ok(Command::Fourier { weighted: true }),
@@ -149,7 +153,8 @@ mod tests {
             }
         );
         assert_eq!(parse("wft").unwrap(), Command::Fourier { weighted: true });
-        assert!(parse("go").is_err());
+        assert_eq!(parse("go").unwrap(), Command::Go(None));
+        assert_eq!(parse("aa").unwrap(), Command::Abort);
         assert!(parse("fn=1000").is_err());
         assert!(parse("lb=nan").is_err());
     }

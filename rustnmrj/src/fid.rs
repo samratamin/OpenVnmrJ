@@ -215,8 +215,11 @@ impl Parameters {
             "Parameter file is too large"
         );
         let text = fs::read(path)?;
-        Self::parse(&String::from_utf8_lossy(&text))
-            .with_context(|| format!("Reading {}", path.display()))
+        Self::load_bytes(&text).with_context(|| format!("Reading {}", path.display()))
+    }
+
+    pub(crate) fn load_bytes(text: &[u8]) -> Result<Self> {
+        Self::parse(&String::from_utf8_lossy(text))
     }
 
     fn parse(text: &str) -> Result<Self> {

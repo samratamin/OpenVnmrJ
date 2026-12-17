@@ -1,5 +1,5 @@
 use crate::{
-    ACCENT, AMBER, Acquisition, App, BORDER, Component, ConsoleFamily, Domain, INK, MUTED, SURFACE,
+    ACCENT, AMBER, App, BORDER, Component, ConsoleFamily, Domain, INK, MUTED, SURFACE,
     example_path, instrument, signal::Axis,
 };
 use eframe::egui::{
@@ -226,7 +226,7 @@ impl App {
                         }
                         ui.separator();
                         if ui.button("Exit RustNMRJ").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_close(ctx);
                         }
                     });
                     ui.menu_button("Edit", |ui| {
@@ -969,7 +969,22 @@ impl App {
                 ("Receiver gain", "gain", "dB"),
             ],
         );
-        if !cfg!(feature = "reference-runtime") || self.profile.console == ConsoleFamily::Offline {
+        if self.profile.console == ConsoleFamily::Inova {
+            if ui.button("Select Compiled PSG Bundle…").clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title("Select INOVA PSG bundle");
+                if let Some(path) = &self.inova_program {
+                    dialog = dialog.set_directory(path);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    self.inova_program = Some(path);
+                }
+            }
+            if let Some(path) = &self.inova_program {
+                ui.label(path.display().to_string());
+            }
+        } else if !cfg!(feature = "reference-runtime")
+            || self.profile.console == ConsoleFamily::Offline
+        {
             ui.label(RichText::new("Console commands unavailable").color(MUTED));
         } else if ui.button("Select Calibrated procpar…").clicked()
             && let Some(path) = rfd::FileDialog::new()
@@ -984,43 +999,57 @@ impl App {
     }
 
     fn acquisition_actions(&mut self, ui: &mut Ui) {
-        let enabled = cfg!(feature = "reference-runtime")
-            && self.report.ready
-            && self.acquisition_task.is_none();
+        let inova = self.profile.console == ConsoleFamily::Inova;
+        let idle = self.acquisition_task.is_none() && self.inova_job.is_none();
+        let reference_ready = cfg!(feature = "reference-runtime") && self.report.ready;
+        let can_start = idle
+            && if inova {
+                self.inova_program.is_some()
+            } else {
+                reference_ready && self.template.is_some()
+            };
+        let can_abort = if inova {
+            self.inova_job.is_some()
+        } else {
+            idle && reference_ready
+        };
         if ui
-            .add_enabled(enabled && self.template.is_some(), Button::new("Acquire"))
-            .on_disabled_hover_text(
-                "Requires a connected console and a calibrated procpar in the reference build",
-            )
+            .add_enabled(can_start, Button::new("Acquire"))
+            .on_hover_text("go")
             .clicked()
         {
-            let template = self.template.clone();
             self.workspace.page = ParameterPage::Text;
-            self.run_background(move |profile| {
-                let result = instrument::acquire(&profile, Acquisition::Go, template.as_deref())?;
-                Ok(format!("VNMR submission command returned. Check acquisition status at the console.\nExperiment {}\nLog {}\n{}", result.experiment.display(), result.log.display(), result.output))
-            });
+            self.run_command("go", false);
         }
-        if ui.add_enabled(enabled, Button::new("Stop")).clicked() {
+        if ui
+            .add_enabled(can_abort, Button::new("Abort"))
+            .on_hover_text("aa")
+            .clicked()
+        {
             self.workspace.page = ParameterPage::Text;
-            self.run_background(|profile| {
-                let result = instrument::acquire(&profile, Acquisition::Abort, None)?;
-                Ok(format!(
-                    "VNMR abort command returned. Check the instrument state.\nLog {}\n{}",
-                    result.log.display(),
-                    result.output
-                ))
-            });
+            self.run_command("aa", false);
         }
         if ui.button("Check Status").clicked() {
             self.refresh_report();
             self.open_config();
         }
-        if cfg!(feature = "reference-runtime")
-            && self.profile.console != ConsoleFamily::Offline
-            && ui.button("Open Latest FID").clicked()
+        let can_open = if inova {
+            self.latest_native_fid.is_some()
+        } else {
+            cfg!(feature = "reference-runtime") && self.profile.console != ConsoleFamily::Offline
+        };
+        if ui
+            .add_enabled(can_open, Button::new("Open Latest FID"))
+            .clicked()
         {
-            match instrument::latest_fid(&self.profile) {
+            let path = if inova {
+                self.latest_native_fid
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No native INOVA data yet"))
+            } else {
+                instrument::latest_fid(&self.profile)
+            };
+            match path {
                 Ok(path) => self.open_dataset(path, 0),
                 Err(error) => self.last_error = Some(format!("{error:#}")),
             }

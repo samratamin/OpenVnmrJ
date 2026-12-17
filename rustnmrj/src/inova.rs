@@ -1,3 +1,6 @@
+#[path = "inova_acq.rs"]
+pub(crate) mod acquisition;
+
 // INOVA connection broker and experiment channel. See chanLib.c, commfuncs.c,
 // conhandler.c, and hostAcqStructs.h. The wire protocol uses two TCP streams.
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +11,6 @@ use std::{
 };
 
 const BROKER_PORT: u16 = 5000;
-const CHANNEL_REQUEST: &[u8] = b"1,1\0";
 const FRAME_SIZE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,10 +24,6 @@ struct Status {
 }
 
 pub(crate) fn diagnose(address: Ipv4Addr) -> Result<String> {
-    ensure!(
-        cfg!(target_os = "linux"),
-        "INOVA probing runs on the Linux console host"
-    );
     let broker = SocketAddr::new(IpAddr::V4(address), BROKER_PORT);
     let status = heartbeat(broker, Duration::from_secs(3))?;
     let mut report =
@@ -43,14 +41,65 @@ fn open(address: SocketAddr, timeout: Duration, stage: &str) -> Result<TcpStream
     let stream = TcpStream::connect_timeout(&address, timeout)
         .with_context(|| format!("{stage}: connect to {address}"))?;
     stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
     Ok(stream)
 }
 
-fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
+struct Channel {
+    input: TcpStream,
+    output: TcpStream,
+}
+
+impl Channel {
+    fn frame(&mut self, payload: &str) -> Result<()> {
+        ensure!(
+            payload.len() < FRAME_SIZE && !payload.contains('\0'),
+            "Invalid INOVA experiment message"
+        );
+        let mut frame = [0; FRAME_SIZE];
+        frame[..payload.len()].copy_from_slice(payload.as_bytes());
+        self.output
+            .write_all(&frame)
+            .context("Write INOVA experiment message")
+    }
+
+    fn read_frame(&mut self, deadline: Instant) -> Result<[u8; FRAME_SIZE]> {
+        let mut frame = [0; FRAME_SIZE];
+        read_exact_before(&mut self.input, &mut frame, deadline)
+            .context("Read INOVA experiment message")?;
+        Ok(frame)
+    }
+
+    fn status(&mut self, timeout: Duration) -> Result<Status> {
+        self.frame("15\n")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let frame = self.read_frame(deadline)?;
+            if i32_at(&frame, 0) == 3 {
+                return Ok(Status::decode(&frame));
+            }
+        }
+    }
+}
+
+impl Status {
+    fn decode(frame: &[u8; FRAME_SIZE]) -> Self {
+        Self {
+            state: i16_at(frame, 78),
+            transients: i32_at(frame, 4),
+            fid: i32_at(frame, 8),
+            lock: i16_at(frame, 84),
+            spin: i32_at(frame, 36),
+            temperature: i16_at(frame, 100),
+        }
+    }
+}
+
+fn connect_channel(broker: SocketAddr, channel: u8, timeout: Duration) -> Result<Channel> {
     let mut broker_stream = open(broker, timeout, "INOVA connection broker")?;
     broker_stream
-        .write_all(CHANNEL_REQUEST)
-        .context("Request INOVA experiment channel 1")?;
+        .write_all(format!("{channel},1\0").as_bytes())
+        .with_context(|| format!("Request INOVA channel {channel}"))?;
     let deadline = Instant::now() + timeout;
     let mut reply = Vec::new();
     loop {
@@ -63,51 +112,49 @@ fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
         ensure!(reply.len() < 119, "INOVA broker reply exceeds 119 bytes");
         reply.push(byte[0]);
     }
-    let (console_read, host_read) = broker_ports(&reply)?;
+    let (console_read, host_read) = broker_ports(channel, &reply)?;
     drop(broker_stream);
-    let mut input = open(
+    let input = open(
         SocketAddr::new(broker.ip(), host_read),
         timeout,
-        "INOVA console-to-host stream",
+        &format!("INOVA channel {channel} console-to-host stream"),
     )?;
-    let mut output = open(
+    let output = open(
         SocketAddr::new(broker.ip(), console_read),
         timeout,
-        "INOVA host-to-console stream",
+        &format!("INOVA channel {channel} host-to-console stream"),
     )?;
-    let mut request = [0; FRAME_SIZE];
-    let payload = b"14\n2\n11";
-    request[..payload.len()].copy_from_slice(payload);
-    output.write_all(&request).context("Send INOVA heartbeat")?;
+    Ok(Channel { input, output })
+}
+
+fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
+    let mut channel = connect_channel(broker, 1, timeout)?;
+    channel.frame("14\n2\n11").context("Send INOVA heartbeat")?;
     let deadline = Instant::now() + timeout;
     let mut status = None;
     loop {
-        let mut frame = [0; FRAME_SIZE];
-        let mut bytes = frame.as_mut_slice();
-        while !bytes.is_empty() {
-            let count =
-                read_before(&mut input, bytes, deadline).context("Read INOVA heartbeat reply")?;
-            ensure!(
-                count > 0,
-                "INOVA closed the experiment channel before its heartbeat reply"
-            );
-            bytes = &mut bytes[count..];
-        }
+        let frame = channel
+            .read_frame(deadline)
+            .context("Read INOVA heartbeat reply")?;
         match i32_at(&frame, 0) {
             2 if i32_at(&frame, 4) == 11 => return Ok(status),
-            3 => {
-                status = Some(Status {
-                    state: i16_at(&frame, 78),
-                    transients: i32_at(&frame, 4),
-                    fid: i32_at(&frame, 8),
-                    lock: i16_at(&frame, 84),
-                    spin: i32_at(&frame, 36),
-                    temperature: i16_at(&frame, 100),
-                })
-            }
+            3 => status = Some(Status::decode(&frame)),
             _ => {}
         }
     }
+}
+
+fn read_exact_before(
+    stream: &mut TcpStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    while !bytes.is_empty() {
+        let count = read_before(stream, bytes, deadline)?;
+        ensure!(count > 0, "INOVA closed its stream");
+        bytes = &mut bytes[count..];
+    }
+    Ok(())
 }
 
 fn read_before(stream: &mut TcpStream, bytes: &mut [u8], deadline: Instant) -> Result<usize> {
@@ -117,14 +164,15 @@ fn read_before(stream: &mut TcpStream, bytes: &mut [u8], deadline: Instant) -> R
     Ok(stream.read(bytes)?)
 }
 
-fn broker_ports(reply: &[u8]) -> Result<(u16, u16)> {
+fn broker_ports(channel: u8, reply: &[u8]) -> Result<(u16, u16)> {
     let reply = std::str::from_utf8(reply)
         .context("INOVA broker reply is not text")?
         .trim_end();
     let fields = reply.split(',').collect::<Vec<_>>();
     ensure!(
-        fields.first() == Some(&"1") && fields.len() >= 2,
-        "Invalid INOVA channel 1 broker reply {reply:?}"
+        fields.first().and_then(|field| field.parse::<u8>().ok()) == Some(channel)
+            && fields.len() >= 2,
+        "Invalid INOVA channel {channel} broker reply {reply:?}"
     );
     match fields[1] {
         "5" => {
@@ -141,9 +189,12 @@ fn broker_ports(reply: &[u8]) -> Result<(u16, u16)> {
             );
             Ok((send, recv))
         }
-        "6" => bail!("INOVA broker is online, but channel 1 is not ready"),
-        "11" => bail!("INOVA experiment channel is already in use"),
-        _ => bail!("INOVA broker rejected channel 1 with status {}", fields[1]),
+        "6" => bail!("INOVA broker is online, but channel {channel} is not ready"),
+        "11" => bail!("INOVA channel {channel} is already in use"),
+        _ => bail!(
+            "INOVA broker rejected channel {channel} with status {}",
+            fields[1]
+        ),
     }
 }
 
@@ -208,14 +259,14 @@ mod tests {
     #[test]
     fn rejects_busy_incomplete_and_invalid_broker_replies() {
         assert!(
-            broker_ports(b"1,11")
+            broker_ports(1, b"1,11")
                 .unwrap_err()
                 .to_string()
                 .contains("in use")
         );
-        assert!(broker_ports(b"1,5,3100").is_err());
-        assert!(broker_ports(b"2,5,3100,3200").is_err());
-        assert!(broker_ports(b"1,5,3100,3100").is_err());
+        assert!(broker_ports(1, b"1,5,3100").is_err());
+        assert!(broker_ports(1, b"2,5,3100,3200").is_err());
+        assert!(broker_ports(1, b"1,5,3100,3100").is_err());
     }
 }
 
@@ -238,31 +289,7 @@ mod upload {
             output.extension().is_some_and(|ext| ext == "fid"),
             "Use a new .fid directory for output"
         );
-        let params = Parameters::open(procpar)?;
-        ensure!(
-            params.text("il") != Some("y"),
-            "Interleaved INOVA uploads are pending"
-        );
-        ensure!(
-            params
-                .text("rcvrs")
-                .is_none_or(|r| r.bytes().filter(|&b| b == b'y').count() == 1),
-            "INOVA replay currently requires one receiver"
-        );
-        ensure!(
-            params.number("nf").unwrap_or(1.0) == 1.0
-                && params.number("oversamp").unwrap_or(1.0) <= 1.0,
-            "INOVA replay currently requires one trace per FID and no DSP decimation"
-        );
-        let layout = Layout {
-            samples: parameter(&params, "np", MAX_SAMPLES)?,
-            count: parameter(&params, "arraydim", u16::MAX.into())?,
-            width: match params.text("dp") {
-                Some("y") => 4,
-                Some("n") => 2,
-                _ => bail!("Missing INOVA dp sample width"),
-            },
-        };
+        let layout = Layout::from_parameters(&Parameters::open(procpar)?)?;
         let parent = output
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -270,7 +297,8 @@ mod upload {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let stream = File::open(input)
             .with_context(|| format!("Open captured upload stream {}", input.display()))?;
-        let warnings = receive(BufReader::new(stream), staged.as_file_mut(), &layout)?;
+        let upload = receive(BufReader::new(stream), staged.as_file_mut(), &layout)?;
+        ensure!(upload.early_end.is_none(), "{}", upload.failure_message());
         staged.as_file().sync_all()?;
         fs::create_dir(output)
             .with_context(|| format!("Create new archive {}", output.display()))?;
@@ -292,7 +320,7 @@ mod upload {
             layout.count,
             output.display()
         );
-        for code in warnings {
+        for code in upload.warnings {
             use std::fmt::Write as _;
             let _ = write!(&mut report, "\nConsole warning {code}");
         }
@@ -310,13 +338,71 @@ mod upload {
         Ok(value as u32)
     }
 
-    struct Layout {
+    pub(super) struct Layout {
         samples: u32,
         count: u32,
         width: u32,
     }
 
-    fn receive(mut input: impl Read, mut output: impl Write, layout: &Layout) -> Result<Vec<i32>> {
+    impl Layout {
+        pub(super) fn elements(&self) -> u32 {
+            self.count
+        }
+
+        pub(super) fn samples(&self) -> u32 {
+            self.samples
+        }
+
+        pub(super) fn from_parameters(params: &Parameters) -> Result<Self> {
+            ensure!(
+                params.text("il") != Some("y"),
+                "Interleaved INOVA uploads are pending"
+            );
+            ensure!(
+                params
+                    .text("rcvrs")
+                    .is_none_or(|r| r.bytes().filter(|&b| b == b'y').count() == 1),
+                "Native INOVA acquisition currently requires one receiver"
+            );
+            ensure!(
+                params.number("nf").unwrap_or(1.0) == 1.0
+                    && params.number("oversamp").unwrap_or(1.0) <= 1.0,
+                "Native INOVA acquisition currently requires one trace per FID and no DSP decimation"
+            );
+            Ok(Self {
+                samples: parameter(params, "np", MAX_SAMPLES)?,
+                count: parameter(params, "arraydim", u16::MAX.into())?,
+                width: match params.text("dp") {
+                    Some("y") => 4,
+                    Some("n") => 2,
+                    _ => bail!("Missing INOVA dp sample width"),
+                },
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Upload {
+        pub(super) completed: u32,
+        pub(super) warnings: Vec<i32>,
+        pub(super) early_end: Option<(u32, u32)>,
+    }
+
+    impl Upload {
+        pub(super) fn failure_message(&self) -> String {
+            let (done, error) = self.early_end.unwrap_or_default();
+            format!(
+                "INOVA stopped after {} complete FIDs: done code {done}, error code {error}",
+                self.completed
+            )
+        }
+    }
+
+    pub(super) fn receive(
+        mut input: impl Read,
+        mut output: impl Write,
+        layout: &Layout,
+    ) -> Result<Upload> {
         ensure!(
             layout.samples.is_multiple_of(2),
             "INOVA FIDs require real/imaginary sample pairs"
@@ -359,10 +445,13 @@ mod upload {
             let field = |index: usize| super::i32_at(&header, index * 4) as u32;
             let (index, transients, samples, size, done, error) =
                 (field(0), field(2), field(4), field(5), field(9), field(10));
-            ensure!(
-                &prefix != b"ENDDAT",
-                "INOVA ended before FID {next}: done code {done}, error code {error}"
-            );
+            if &prefix == b"ENDDAT" {
+                return Ok(Upload {
+                    completed: next - 1,
+                    warnings,
+                    early_end: Some((done, error)),
+                });
+            }
             if done == WARNING {
                 ensure!(size == 0, "Unexpected payload in INOVA warning");
                 ensure!(warnings.len() < 1024, "Too many INOVA warnings");
@@ -410,7 +499,11 @@ mod upload {
                 next += 1;
             }
         }
-        Ok(warnings)
+        Ok(Upload {
+            completed: next - 1,
+            warnings,
+            early_end: None,
+        })
     }
 
     fn noise_offsets(bytes: &[u8], width: u32) -> [f32; 2] {

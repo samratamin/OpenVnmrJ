@@ -10,7 +10,7 @@ included experiment, binary asset, or vendor device has been validated.
 | Desktop and administrative UI | `vnmrj`, `admin`, `layouts`, `languages`, `dialog`, `jaccount`, `jplot`, `vjmol`, `managedb`, `vobj`, `shuffler`, `web` | Replace desktop workflows and the Java launch path. Preserve needed experiment templates and local permissions. Retire persona selection as a desktop prerequisite. |
 | Processing and data | `vnmrbg`, `vnmr`, `magic`, `yacc`, `Asp`, `aip`, `ib`, `cgl`, `3D`, `ddl`, `stat`, `bin`, `bin_image`, `backproj`, `xrecon`, `aslmirtime`, `lcpeaks`, `dicom_fdf`, `dicom_store` | VNMR files and macros form the compatibility surface. Confirm axes, phases, integrals, and numerical results against archived data before replacing scientific processing. |
 | Pulse-sequence compilation | `psg`, `nvpsg`, `kpsg`, `psglib`, `ipsglib`, `kpsglib`, `ampfit` | Use the installed compiler path to preserve timing, code generation, calibrations, and checks. Treat scientific sequence migration separately from the desktop UI. |
-| Acquisition transport and workers | `acqproc`, `expproc`, `infoproc`, `recvproc`, `sendproc`, `ncomm`, `procproc`, `nacqi`, `atproc`, `nautoproc`, `nvexpproc`, `nvinfoproc`, `nvrecvproc`, `nvsendproc`, `masproc`, `roboproc` | The Rust INOVA transport implements the original broker and heartbeat protocol and replays captured FID upload frames. Live submission uses the optional reference runtime while the remaining console and worker protocols are ported. |
+| Acquisition transport and workers | `acqproc`, `expproc`, `infoproc`, `recvproc`, `sendproc`, `ncomm`, `procproc`, `nacqi`, `atproc`, `nautoproc`, `nvexpproc`, `nvinfoproc`, `nvrecvproc`, `nvsendproc`, `masproc`, `roboproc` | Rust owns the INOVA broker, experiment control, compiled-buffer download, and FID return for the supported prepared C PSG workflow. Mercury and DDR retain the optional reference runtime. |
 | Console and firmware packaging | `inova`, `mercury`, `ddr`, `vwacq`, `vwauto`, `kvwacq`, `xracq`, `nvacq`, `nvflash`, `bootpd.rh51`, `arm` | The firmware, boot procedure, transport version, and tested console image belong to the installed family. The Rust desktop does not implement firmware flashing. |
 | Probes, shims, and accessories | `apt`, `apt_32_MMI`, `probeid`, `vjclient`, `gxyzshim`, `Gilson`, `LCNMR`, `cryo`, `cryomon` | Map available controls to each installed accessory. Confirm behavior on the configured console and probe before replacing each control panel. |
 | Experiment packs and automation | `common`, `biopack`, `biosolidspack`, `solidspack`, `IMAGE`, `DOSY`, `craft`, `autotest`, `tcl`, `veripulse`, `stars` | Include existing macros, parameter sets, experiment definitions, and calibration assets in compatibility testing. Choose representative liquid and solid-state workflows for each console configuration. |
@@ -28,7 +28,9 @@ included experiment, binary asset, or vendor device has been validated.
   `acqqueue/acqinfo2` advertises host IPC. Publication can precede a working
   DDR console connection.
 - `src/vnmr/go.c` and `src/vnmr/acqfuncs.c` implement native VNMR submission
-  and abort. The bridge uses `Vnmrbg -mback`, native `go`, and `aa`.
+  and abort. The native INOVA path accepts the matching C PSG artifacts,
+  uses the original console commands, and writes the returned VNMR data.
+  The optional bridge retains `Vnmrbg -mback` for the reference console paths.
 - `src/vnmr/data.h` defines VNMR file and block layout. Raw FIDs use
   interleaved samples even in files whose complex status bit is absent.
   The desktop displays individual traces, and its native 2D path reconstructs

@@ -4,10 +4,10 @@ RustNMRJ is a replacement workstation for OpenVnmrJ. The design goal is
 the familiar VNMR workflow and command language with a modern Rust desktop,
 simple installation, and an open native runtime without Java. The current
 desktop opens and processes archived data in a VNMR-style workspace.
-The default desktop starts no Java or legacy VNMR processes. Linux console
-status is read-only while native acquisition is developed. A separate, optional
-reference build can validate workflows through OpenVnmrJ while preserving the
-existing console firmware.
+The default desktop starts no Java or legacy VNMR processes. On macOS and Linux,
+native INOVA acquisition can run a prepared C PSG experiment over the original
+firmware protocol. The optional reference runtime covers console and workflow
+variants that still need porting.
 
 ## Run the desktop
 
@@ -89,25 +89,43 @@ quadrature schemes, multidimensional file writing, baseline correction, and
 higher dimensions remain pending. Full quadrature comparisons with OpenVnmrJ
 cover both the saved forward-LP recipes and Fourier-only runs.
 
-### Native INOVA transport
+### Native INOVA acquisition
 
-On a configured Linux INOVA host, **Tools → Instrument Configuration →
-Test INOVA heartbeat** contacts the original broker and reports its reply.
-`rustnmrj --probe-inova CONSOLE_IPV4` runs that exchange from a terminal
-with explicit targeting. The loopback tests exercise the broker, the two
-experiment channels, the heartbeat bytes, and console status decoding.
-A running legacy Expproc may already own the channel, in which case the
-broker reports it as occupied.
+On macOS or Linux, choose **INOVA** under **Tools → Instrument Configuration**
+and enter the console's IPv4 address. On a Linux host provisioned with setNIC,
+a blank address uses the installed INOVA subnet. **Test INOVA heartbeat**
+checks the firmware connection. A running Expproc can own the experiment
+channel, which the broker reports as occupied.
 
-`rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays complete
-single-receiver INOVA FID-upload frames into a new VNMR archive. It accepts
-raw integer samples, and requires a separate matching procpar and captures
-without interleaving, DSP decimation, or block-size accumulation. It reports
-truncation and console termination codes and publishes an archive only after
-all expected FIDs are decoded.
+The native **Acquire** panel accepts a directory containing the calibrated
+output from the INOVA C PSG for this experiment and console:
 
-The native transport does not yet submit experiments, attach the FID receiver
-to a live acquisition, or replace Mercury or DDR communications.
+- One compiled `.Code` file and its matching `.RTpars` file.
+- Matching `.Tables` and `.RF` files if the compiler generated them.
+- The experiment's matching `procpar` with the acquisition parameters.
+
+`rustnmrj --inspect-inova-bundle DIRECTORY` validates the file layout and
+reports the number of code blocks, tables, and FIDs without opening a
+connection. A saved archive's `procpar` alone cannot provide the compiled
+pulse instructions and calibration tables. Pulse-sequence compilation remains
+with the site's C PSG workflow.
+
+Choose **Select Compiled PSG Bundle** under **Acquire** and click **Acquire**,
+or enter `go('bundle directory')` directly. Subsequent `go` commands reuse the
+selected bundle. Use **Abort** or enter `aa` to issue the firmware abort and wait
+for its terminal status. The workstation saves completed FIDs in VNMR format,
+including the completed elements of a stopped run. **Open Latest FID** retrieves
+that archive. **Text Output** shows progress and the persistent log path.
+
+The native path supports one receiver, full-FID transfers, and fresh,
+non-interleaved C PSG runs without host DSP decimation. Resume, intermediate
+block accumulation, sample handling, and live qualification remain pending.
+The INOVA simulator exercises the three firmware channels, compiled buffer
+downloads, FID return, busy and rejected starts, and abort acknowledgement.
+
+`rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays a captured FID
+stream into a new archive without opening a connection. It reports truncation
+and publishes the archive after decoding the expected FIDs.
 
 ## Test the Linux reference acquisition adapter
 
@@ -121,7 +139,7 @@ instrument. RustNMRJ calls that installation's `setacq`, `Expproc`,
 includes the Ubuntu compatibility and acquisition logging changes.
 
 1. Start RustNMRJ as your normal workstation user. Under **Tools → Instrument Configuration**, select
-   INOVA, Mercury, or DDR, enter the installed VNMR path (normally `/vnmr`),
+   Mercury or DDR for the reference path, enter the installed VNMR path (normally `/vnmr`),
    and save the profile. **Load installed settings** can fill those fields on an
    existing acquisition host. The interface and address fields can be left blank to
    use the values recorded by OpenVnmrJ. Filled fields are checked against the
@@ -156,8 +174,9 @@ data recovery, before routine use.
 
 The client covers archived traces, phase-paired 2D processing, a subset of MAGICAL,
 instrument profiles and host status, INOVA heartbeat diagnostics and upload replay,
-and reference acquisition submission and abort. Live acquisition control,
-console monitoring, tune/lock/shim and sample handling, experiment templates,
+native INOVA acquisition for a prepared C PSG bundle, and reference acquisition
+for other console families. Live INOVA qualification, pulse compilation in the
+Rust workflow, full console monitoring, tune/lock/shim and sample handling,
 other multidimensional recipes, and specialized automation remain migration work.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)

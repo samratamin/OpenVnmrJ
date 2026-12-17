@@ -1,0 +1,999 @@
+// Native host-side INOVA acquisition for an existing C PSG experiment.
+// Pulse instructions are compiler output and are never derived from an archive.
+use super::{BROKER_PORT, Channel, connect_channel, read_exact_before, upload};
+use crate::fid::Parameters;
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    fs::{self, File},
+    io::{self, BufReader, Read, Seek, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(4);
+const RECEIVE_POLL: Duration = Duration::from_millis(150);
+const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const ACQ_IDLE: i16 = 10;
+const ACODE_BUFFER: u16 = 21_839;
+const RTVAR_BUFFER: u32 = 0x00aa_aaaa;
+const ACODE_STATUS: u32 = 123_454_321;
+const DOWNLOAD_COMPLETE: u32 = 6_543_210;
+const DOWNLOAD_ABORTED: u32 = 9_876_543;
+const MAX_BUFFER: usize = 512 * 1024;
+const MAX_PROGRAM: u64 = 64 * 1024 * 1024;
+
+pub(crate) struct Job {
+    cancel: Arc<AtomicBool>,
+    pub progress: Receiver<Event>,
+}
+
+pub(crate) enum Event {
+    Progress(String),
+    Complete(Result<Outcome>),
+}
+
+pub(crate) struct Outcome {
+    pub archive: Option<PathBuf>,
+    pub message: String,
+}
+
+impl Job {
+    pub fn start(address: Ipv4Addr, bundle: PathBuf, folder: PathBuf) -> Self {
+        let (send, progress) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancellation = cancel.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<Outcome> {
+                let log_directory = folder.join("logs");
+                fs::create_dir_all(&log_directory)
+                    .context("Create INOVA acquisition log directory")?;
+                let (record, path) = tempfile::Builder::new()
+                    .prefix("inova-")
+                    .suffix(".log")
+                    .tempfile_in(log_directory)?
+                    .keep()
+                    .context("Create persistent INOVA log")?;
+                let log = |message: String| {
+                    let mut file = &record;
+                    let _ = writeln!(file, "{message}");
+                    let _ = send.send(Event::Progress(message));
+                };
+                log(format!("INOVA log {}", path.display()));
+                log(format!("PSG bundle {}", bundle.display()));
+                let result = Program::open(&bundle).and_then(|program| {
+                    program.run(
+                        SocketAddr::from((address, BROKER_PORT)),
+                        &folder,
+                        &cancellation,
+                        &log,
+                    )
+                });
+                let mut file = &record;
+                let written = match &result {
+                    Ok(outcome) => writeln!(file, "{}", outcome.message),
+                    Err(error) => writeln!(file, "{error:#}"),
+                };
+                if let Err(error) = written.and_then(|()| record.sync_data()) {
+                    let _ = send.send(Event::Progress(format!(
+                        "Could not finish the INOVA log: {error}"
+                    )));
+                }
+                result
+            })();
+            let _ = send.send(Event::Complete(result));
+        });
+        Self { cancel, progress }
+    }
+
+    pub fn abort(&self) -> bool {
+        !self.cancel.swap(true, Ordering::Release)
+    }
+}
+
+pub(crate) fn inspect_bundle(bundle: &Path) -> Result<String> {
+    let program = Program::open(bundle)?;
+    Ok(format!(
+        "{} A-code blocks ({} bytes per fixed buffer), {} tables, {} FIDs",
+        program.acodes.len(),
+        program.buffer_size,
+        program.tables.len(),
+        program.layout.elements()
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum Endian {
+    Little,
+    Big,
+}
+
+impl Endian {
+    fn read(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(bytes),
+            Self::Big => u32::from_be_bytes(bytes),
+        }
+    }
+}
+
+struct Program {
+    procpar: Vec<u8>,
+    layout: upload::Layout,
+    acodes: Vec<Vec<u8>>,
+    rtpars: Vec<u8>,
+    tables: Vec<Vec<u8>>,
+    waveform: Option<Vec<u8>>,
+    buffer_size: usize,
+}
+
+impl Program {
+    fn open(folder: &Path) -> Result<Self> {
+        let mut selected = None;
+        for entry in
+            fs::read_dir(folder).with_context(|| format!("Open PSG bundle {}", folder.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().is_some_and(|name| name == "Code") {
+                ensure!(
+                    selected.is_none(),
+                    "The PSG bundle has more than one .Code file"
+                );
+                selected = Some(path);
+            }
+        }
+        let code = selected.context("The PSG bundle has no .Code file")?;
+        let parameters = read_asset(&folder.join("procpar"), 8 * 1024 * 1024)?;
+        let params = Parameters::load_bytes(&parameters)?;
+        let layout = upload::Layout::from_parameters(&params)?;
+        // With a single receiver and no interleaving/resume, C PSG generates
+        // one code block per acquisition cycle.
+        let cycles = params
+            .number("acqcycles")
+            .unwrap_or(f64::from(layout.elements()));
+        ensure!(
+            cycles == f64::from(layout.elements()),
+            "This PSG bundle needs one C PSG acquisition cycle per FID"
+        );
+        let data = read_asset(&code, MAX_PROGRAM)?;
+        let little = decode_acodes(&data, cycles as usize, Endian::Little);
+        let big = decode_acodes(&data, cycles as usize, Endian::Big);
+        let (acodes, endian) = match (little, big) {
+            (Ok(blocks), Err(_)) => (blocks, Endian::Little),
+            (Err(_), Ok(blocks)) => (blocks, Endian::Big),
+            (Ok(_), Ok(_)) => bail!("The PSG .Code header byte order is ambiguous"),
+            (Err(little), Err(big)) => {
+                bail!("Invalid C PSG .Code file\nLittle-endian: {little:#}\nBig-endian: {big:#}")
+            }
+        };
+        let rtpars = read_asset(&code.with_extension("RTpars"), MAX_BUFFER as u64)?;
+        ensure!(
+            rtpars.len() >= 16 && rtpars.len().is_multiple_of(4),
+            "Invalid PSG .RTpars length"
+        );
+        ensure!(
+            word(&rtpars, 4, Endian::Big)? == RTVAR_BUFFER
+                && word(&rtpars, 0, Endian::Big)? as usize == rtpars.len() / 4 - 2,
+            "Invalid INOVA real-time parameter buffer header"
+        );
+        ensure!(
+            word(&rtpars, 8, Endian::Big)? == layout.samples(),
+            "The compiled INOVA and procpar point counts differ"
+        );
+        let tables = optional_asset(&code.with_extension("Tables"))?
+            .map(|data| decode_tables(&data, endian))
+            .transpose()?
+            .unwrap_or_default();
+        let waveform = optional_asset(&code.with_extension("RF"))?;
+        let buffer_size = acodes
+            .iter()
+            .map(Vec::len)
+            .max()
+            .context("No INOVA A-codes")?;
+        Ok(Self {
+            procpar: parameters,
+            layout,
+            acodes,
+            rtpars,
+            tables,
+            waveform,
+            buffer_size,
+        })
+    }
+
+    fn run(
+        &self,
+        broker: SocketAddr,
+        save_root: &Path,
+        cancel: &AtomicBool,
+        log: &impl Fn(String),
+    ) -> Result<Outcome> {
+        fs::create_dir_all(save_root).context("Create native INOVA data directory")?;
+        let staging = tempfile::Builder::new()
+            .prefix(".inova-")
+            .tempdir_in(save_root)?;
+        let mut fid = File::create(staging.path().join("fid"))?;
+        fs::write(staging.path().join("procpar"), &self.procpar)?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(cancelled_before_start());
+        }
+
+        log(format!("Connecting to INOVA broker {broker}"));
+        let mut control = connect_channel(broker, 1, TIMEOUT)?;
+        let status = control
+            .status(TIMEOUT)
+            .context("Check the console state before go")?;
+        ensure!(
+            status.state == ACQ_IDLE,
+            "INOVA console is not idle (state {})",
+            status.state
+        );
+        log("Console reports idle".into());
+        let mut receiver = connect_channel(broker, 2, TIMEOUT)?;
+        let downloader = connect_channel(broker, 3, TIMEOUT)?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(cancelled_before_start());
+        }
+        let mut download = Download(downloader);
+        download.command("startExp none none 0 1 0")?;
+        log("INOVA channels 1, 2, and 3 connected; firmware acknowledged startExp".into());
+        let label = buffer_label();
+        let mut abort_sent = false;
+        let mut parser_sent = false;
+        let transfer = (|| -> Result<()> {
+            download.dynamic(&format!("{label}rtv"), &self.rtpars)?;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if !self.tables.is_empty() {
+                download.tables(&label, &self.tables)?;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(waveform) = &self.waveform {
+                download.dynamic(&format!("{label}wf"), waveform)?;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            // The firmware parser can wait for its first fixed buffer
+            // while the downlink task receives it.
+            let available = download
+                .command(&format!(
+                    "downLoad Fixed {label} {} {} 0",
+                    self.buffer_size,
+                    self.acodes.len() + 1
+                ))?
+                .context("Missing INOVA A-code buffer count")?;
+            ensure!(available > 0, "INOVA reports no free A-code buffers");
+            if cancel.load(Ordering::Acquire) {
+                download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                return Ok(());
+            }
+            parser_sent = true;
+            control.frame(&format!(
+                "3\nPARSE_ACODE {label}, {}, {}, 0;",
+                self.acodes.len(),
+                self.tables.len()
+            ))?;
+            log(format!(
+                "INOVA accepted the downlink; requested PARSE_ACODE for {label}"
+            ));
+            let zeros = vec![0; self.buffer_size];
+            for block in &self.acodes {
+                if cancel.load(Ordering::Acquire) {
+                    abort_console(&mut control, &mut abort_sent, log)?;
+                    download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                    return Ok(());
+                }
+                download
+                    .0
+                    .output
+                    .write_all(block)
+                    .context("Send compiled INOVA A-code")?;
+                download
+                    .0
+                    .output
+                    .write_all(&zeros[..self.buffer_size - block.len()])
+                    .context("Pad compiled INOVA A-code buffer")?;
+            }
+            download.terminal(self.buffer_size, DOWNLOAD_COMPLETE)?;
+            log(format!(
+                "Sent {} compiled A-code buffers; waiting for FIDs",
+                self.acodes.len()
+            ));
+            Ok(())
+        })();
+        if let Err(error) = transfer {
+            if parser_sent {
+                if let Err(abort_error) = abort_console(&mut control, &mut abort_sent, log) {
+                    return Err(error).context(format!(
+                        "INOVA transfer failed and abort could not be confirmed: {abort_error:#}"
+                    ));
+                }
+                return Err(error).context(
+                    "INOVA transfer failed. Abort was sent; its acknowledgement was not received",
+                );
+            }
+            let _ = download.command("endExp none none 0 1 0");
+            return Err(error).context("Prepare the INOVA experiment");
+        }
+        if !parser_sent {
+            download.command("endExp none none 0 1 0")?;
+            return Ok(cancelled_before_start());
+        }
+
+        receiver.input.set_read_timeout(Some(RECEIVE_POLL))?;
+        let mut reader = AcquisitionInput {
+            stream: &mut receiver.input,
+            control: &mut control,
+            cancel,
+            abort_sent,
+            abort_deadline: abort_sent.then(|| Instant::now() + ABORT_ACK_TIMEOUT),
+            log,
+        };
+        let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout);
+        let upload = match upload {
+            Ok(upload) => upload,
+            Err(error) => {
+                let abort = abort_console(reader.control, &mut reader.abort_sent, log);
+                return Err(error).context(match abort {
+                    Ok(()) => "The INOVA data stream failed. Abort was sent; its acknowledgement was not received".into(),
+                    Err(error) => format!("The INOVA data stream failed and abort could not be sent: {error:#}"),
+                });
+            }
+        };
+        for warning in &upload.warnings {
+            log(format!("INOVA warning {warning}"));
+        }
+        let message = if let Some((done, error)) = upload.early_end {
+            if done == 16 && reader.abort_sent {
+                format!(
+                    "INOVA confirmed abort ({done}); saved {} complete FIDs",
+                    upload.completed
+                )
+            } else {
+                format!(
+                    "INOVA stopped with done code {done}, error {error}; saved {} complete FIDs",
+                    upload.completed
+                )
+            }
+        } else {
+            format!(
+                "INOVA acquisition complete; saved {} FIDs",
+                upload.completed
+            )
+        };
+        let archive = if upload.completed == 0 {
+            None
+        } else {
+            // The file header initially reserves the full planned element count.
+            // A confirmed stop can leave fewer complete FIDs.
+            fid.rewind()?;
+            fid.write_all(&upload.completed.to_be_bytes())?;
+            fid.sync_all()?;
+            drop(fid);
+            Some(publish(staging, save_root, &label)?)
+        };
+        Ok(Outcome { archive, message })
+    }
+}
+
+fn cancelled_before_start() -> Outcome {
+    Outcome {
+        archive: None,
+        message: "INOVA acquisition cancelled before sending PARSE_ACODE".into(),
+    }
+}
+
+fn abort_console(control: &mut Channel, sent: &mut bool, log: &impl Fn(String)) -> Result<()> {
+    if !*sent {
+        control.frame("4\n").context("Send INOVA ABORTACQ")?;
+        *sent = true;
+        log("INOVA abort sent; waiting for the terminal FID status".into());
+    }
+    Ok(())
+}
+
+struct AcquisitionInput<'a, F> {
+    stream: &'a mut TcpStream,
+    control: &'a mut Channel,
+    cancel: &'a AtomicBool,
+    abort_sent: bool,
+    abort_deadline: Option<Instant>,
+    log: &'a F,
+}
+
+impl<F: Fn(String)> Read for AcquisitionInput<'_, F> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.cancel.load(Ordering::Acquire) && !self.abort_sent {
+                abort_console(self.control, &mut self.abort_sent, self.log)
+                    .map_err(io::Error::other)?;
+                self.abort_deadline = Some(Instant::now() + ABORT_ACK_TIMEOUT);
+            }
+            if self
+                .abort_deadline
+                .is_some_and(|limit| Instant::now() >= limit)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The INOVA abort acknowledgement did not arrive",
+                ));
+            }
+            match self.stream.read(bytes) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+struct Download(Channel);
+
+impl Download {
+    fn command(&mut self, command: &str) -> Result<Option<usize>> {
+        let mut bytes = [0; 200];
+        ensure!(
+            command.len() < bytes.len(),
+            "INOVA downlink command is too long"
+        );
+        bytes[..command.len()].copy_from_slice(command.as_bytes());
+        self.0
+            .output
+            .write_all(&bytes)
+            .with_context(|| format!("Send INOVA downlink command {command}"))?;
+        self.reply()
+            .with_context(|| format!("INOVA downlink command {command}"))
+    }
+
+    fn reply(&mut self) -> Result<Option<usize>> {
+        let mut reply = [0; 10];
+        read_exact_before(&mut self.0.input, &mut reply, Instant::now() + TIMEOUT)
+            .context("Read INOVA downlink reply")?;
+        let end = reply
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(reply.len());
+        let reply = std::str::from_utf8(&reply[..end]).context("Invalid INOVA downlink reply")?;
+        let mut fields = reply.split_whitespace();
+        ensure!(
+            fields.next() == Some("OK"),
+            "INOVA downlink rejected the operation ({reply})"
+        );
+        fields
+            .next()
+            .map(|value| value.parse::<usize>().context("Invalid INOVA buffer count"))
+            .transpose()
+    }
+
+    fn dynamic(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.command(&format!("downLoad Dynamic {name} {} 1 0", bytes.len()))?;
+        self.0
+            .output
+            .write_all(bytes)
+            .with_context(|| format!("Send INOVA buffer {name}"))
+    }
+
+    fn tables(&mut self, label: &str, tables: &[Vec<u8>]) -> Result<()> {
+        let width = tables
+            .iter()
+            .map(Vec::len)
+            .max()
+            .context("No INOVA tables")?;
+        let available = self
+            .command(&format!(
+                "downLoad Tables {label} {width} {} 0",
+                tables.len()
+            ))?
+            .context("INOVA table reply omitted the available buffers")?;
+        ensure!(
+            available >= tables.len(),
+            "INOVA reports room for {available} of {} tables",
+            tables.len()
+        );
+        for table in tables {
+            self.0
+                .output
+                .write_all(&(table.len() as u32).to_be_bytes())?;
+            self.0.output.write_all(table)?;
+        }
+        self.reply()
+            .context("INOVA table download acknowledgement")?;
+        Ok(())
+    }
+
+    fn terminal(&mut self, size: usize, event: u32) -> Result<()> {
+        let mut payload = vec![0; size];
+        payload[..4].copy_from_slice(&ACODE_STATUS.to_be_bytes());
+        payload[4..8].copy_from_slice(&event.to_be_bytes());
+        self.0
+            .output
+            .write_all(&payload)
+            .context("Send INOVA terminal A-code block")
+    }
+}
+
+fn read_asset(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("Open PSG artifact {}", path.display()))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() > 0 && meta.len() <= limit,
+        "Invalid size for PSG artifact {}",
+        path.display()
+    );
+    let mut content = Vec::new();
+    file.take(limit + 1).read_to_end(&mut content)?;
+    ensure!(
+        content.len() as u64 == meta.len(),
+        "PSG artifact changed while reading {}",
+        path.display()
+    );
+    Ok(content)
+}
+
+fn optional_asset(path: &Path) -> Result<Option<Vec<u8>>> {
+    if path.try_exists()? {
+        Ok(Some(read_asset(path, MAX_PROGRAM)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn word(data: &[u8], pos: usize, endian: Endian) -> Result<u32> {
+    Ok(endian.read(
+        data.get(pos..pos + 4)
+            .context("Truncated PSG header")?
+            .try_into()
+            .unwrap(),
+    ))
+}
+
+fn decode_acodes(data: &[u8], count: usize, endian: Endian) -> Result<Vec<Vec<u8>>> {
+    ensure!((1..=65535).contains(&count), "Invalid PSG A-code count");
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(count);
+    let mut references = [None; 64];
+    let mut cursor = 0;
+    let mut decoded = 0;
+    for _ in 0..count {
+        let size = word(data, cursor, endian)? as usize;
+        let flags = word(data, cursor + 4, endian)?;
+        let expanded = (flags >> 8) as usize;
+        let slot = (flags & 63) as usize;
+        cursor += 8;
+        ensure!(
+            size > 0 && (8..=MAX_BUFFER).contains(&expanded) && expanded.is_multiple_of(2),
+            "Invalid PSG A-code sizes {size}/{expanded}"
+        );
+        let payload = data
+            .get(cursor..cursor + size)
+            .context("Truncated PSG A-code payload")?;
+        cursor += size;
+        decoded += expanded;
+        ensure!(
+            decoded as u64 <= MAX_PROGRAM,
+            "Expanded PSG A-codes are too large"
+        );
+        let block = match flags & 192 {
+            kind @ (0 | 64) => {
+                ensure!(
+                    size == expanded,
+                    "Uncompressed PSG A-code size disagrees with its header"
+                );
+                if kind == 64 {
+                    ensure!(
+                        references[slot].is_none(),
+                        "Duplicate PSG compression reference"
+                    );
+                    references[slot] = Some(blocks.len());
+                }
+                payload.to_vec()
+            }
+            128 => {
+                let index: usize =
+                    references[slot].context("PSG compressed A-code has no reference")?;
+                decompress(payload, &blocks[index], expanded)?
+            }
+            _ => bail!("Unknown PSG A-code compression flag"),
+        };
+        ensure!(
+            u16::from_be_bytes(block[..2].try_into().unwrap()) == ACODE_BUFFER,
+            "PSG block has no INOVA A-code buffer marker"
+        );
+        blocks.push(block);
+    }
+    let max_size = blocks.iter().map(Vec::len).max().unwrap();
+    // C PSG appends max_acode + 8 bytes for the old mmap sender.
+    ensure!(
+        data.len() - cursor <= max_size + 8,
+        "Unexpected records after the declared PSG A-codes"
+    );
+    Ok(blocks)
+}
+
+fn decompress(stream: &[u8], reference: &[u8], expanded: usize) -> Result<Vec<u8>> {
+    ensure!(
+        reference.len() == expanded,
+        "PSG compressed A-code disagrees with its reference"
+    );
+    let mut output = Vec::with_capacity(expanded);
+    let mut data = stream.iter().copied();
+    while let Some(byte) = data.next() {
+        if byte == 0 {
+            let length = usize::from(data.next().context("Missing PSG compressed run length")?);
+            let run = reference
+                .get(output.len()..output.len() + length)
+                .context("PSG compression run exceeds its reference")?;
+            output.extend_from_slice(run);
+        } else {
+            let other = reference
+                .get(output.len())
+                .context("PSG compression exceeds its reference")?;
+            output.push(byte ^ other);
+        }
+    }
+    ensure!(
+        output.len() == expanded,
+        "PSG decompression yielded the wrong length"
+    );
+    Ok(output)
+}
+
+fn decode_tables(data: &[u8], endian: Endian) -> Result<Vec<Vec<u8>>> {
+    let count = word(data, 0, endian)? as usize;
+    ensure!(
+        (1..=4096).contains(&count) && (count + 1) * 4 <= data.len(),
+        "Invalid PSG table count"
+    );
+    let mut start = word(data, 4, endian)? as usize;
+    ensure!(
+        start == (count + 1) * 4,
+        "Unexpected start of PSG table payload"
+    );
+    let mut tables = Vec::with_capacity(count);
+    for index in 1..=count {
+        let end = if index == count {
+            data.len()
+        } else {
+            word(data, (index + 1) * 4, endian)? as usize
+        };
+        let table = data
+            .get(start..end)
+            .filter(|table| (12..=MAX_BUFFER).contains(&table.len()))
+            .context("Invalid PSG table size or offset")?;
+        tables.push(table.to_vec());
+        start = end;
+    }
+    Ok(tables)
+}
+
+fn buffer_label() -> String {
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "rn{:04x}{:08x}",
+        std::process::id() & 0xffff,
+        id.as_millis() as u32
+    )
+}
+
+fn publish(staging: tempfile::TempDir, root: &Path, label: &str) -> Result<PathBuf> {
+    let archive = root.join(format!("{label}.fid"));
+    // Keep the complete staging directory available until all files are
+    // durable and the unique final name has been reserved.
+    fs::create_dir(&archive).context("Reserve the acquired VNMR archive name")?;
+    if let Err(error) = fs::rename(staging.path(), &archive) {
+        let _ = fs::remove_dir(&archive);
+        let recoverable = staging.keep();
+        return Err(error).with_context(|| {
+            format!(
+                "Publish native INOVA acquisition; data remain at {}",
+                recoverable.display()
+            )
+        });
+    }
+    let _ = staging.keep();
+    Ok(archive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fid::Dataset;
+    use std::net::TcpListener;
+
+    const FIRST_CODE: [u8; 12] = [0x55, 0x4f, 0, 0, 0x37, 0, 0x42, 0, 0x19, 0, 0x13, 0];
+    const SECOND_CODE: [u8; 12] = [0x55, 0x4f, 0, 0, 0x36, 0, 0x42, 0, 0x19, 0, 0x13, 0];
+
+    struct Ports {
+        read: TcpListener,
+        write: TcpListener,
+    }
+
+    impl Ports {
+        fn new() -> Self {
+            Self {
+                read: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+                write: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            }
+        }
+
+        fn accept(&self, broker: &TcpListener, endpoint: u8) -> (TcpStream, TcpStream) {
+            let mut request = broker.accept().unwrap().0;
+            let request_bytes = fixed::<4>(&mut request);
+            assert_eq!(&request_bytes, &[b'0' + endpoint, b',', b'1', 0]);
+            let response = format!(
+                "{endpoint},5,{},{}\0",
+                self.read.local_addr().unwrap().port(),
+                self.write.local_addr().unwrap().port()
+            );
+            request.write_all(response.as_bytes()).unwrap();
+            let output = self.write.accept().unwrap().0;
+            let input = self.read.accept().unwrap().0;
+            input
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            output
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            (input, output)
+        }
+    }
+
+    fn fixed<const N: usize>(stream: &mut TcpStream) -> [u8; N] {
+        let mut bytes = [0; N];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn text(bytes: &[u8]) -> &str {
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        assert!(bytes[end..].iter().all(|&value| value == 0));
+        std::str::from_utf8(&bytes[..end]).unwrap()
+    }
+
+    fn reply(stream: &mut TcpStream, message: &str) {
+        let mut frame = [0; 10];
+        frame[..message.len()].copy_from_slice(message.as_bytes());
+        stream.write_all(&frame).unwrap();
+    }
+
+    fn send_fid(stream: &mut TcpStream, index: u32, samples: [i16; 4]) {
+        stream.write_all(b"UPLINK").unwrap();
+        for word in [index, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
+            stream.write_all(&word.to_be_bytes()).unwrap();
+        }
+        for sample in samples {
+            stream.write_all(&sample.to_be_bytes()).unwrap();
+        }
+    }
+
+    fn encode_record(output: &mut Vec<u8>, bytes: &[u8], flags: u32, full_size: usize) {
+        output.extend((bytes.len() as u32).to_le_bytes());
+        output.extend((flags | ((full_size as u32) << 8)).to_le_bytes());
+        output.extend(bytes);
+    }
+
+    fn test_program(folder: &Path) -> Program {
+        let mut procpar = String::new();
+        for (name, kind, value) in [("np", 1, "4"), ("arraydim", 1, "2"), ("dp", 2, "\"n\"")] {
+            use std::fmt::Write as _;
+            writeln!(
+                procpar,
+                "{name} 1 {kind} 50000 0 0 1 1 0 1 64\n1 {value}\n0"
+            )
+            .unwrap();
+        }
+        fs::write(folder.join("procpar"), procpar).unwrap();
+        let mut code = Vec::new();
+        let block_length = FIRST_CODE.len();
+        encode_record(&mut code, &FIRST_CODE, 64, block_length);
+        encode_record(&mut code, &[0, 4, 1, 0, 7], 128, block_length);
+        code.extend([0; 20]);
+        fs::write(folder.join("simulator.Code"), code).unwrap();
+        let variables = [2, RTVAR_BUFFER, 4, 8]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        fs::write(folder.join("simulator.RTpars"), variables).unwrap();
+        let mut tables = [1_u32, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        tables.extend([0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 42]);
+        fs::write(folder.join("simulator.Tables"), tables).unwrap();
+        fs::write(folder.join("simulator.RF"), [1, 2, 3, 4]).unwrap();
+        Program::open(folder).unwrap()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        Complete,
+        Abort,
+        Busy,
+        Reject,
+    }
+
+    fn simulate(broker: TcpListener, scenario: Scenario, after_first: mpsc::Sender<()>) {
+        let (mut exp_in, mut exp_out) = Ports::new().accept(&broker, 1);
+        assert_eq!(text(&fixed::<512>(&mut exp_in)), "15\n");
+        let mut status = [0; 512];
+        status[..4].copy_from_slice(&3_i32.to_be_bytes());
+        let state = if scenario == Scenario::Busy {
+            20
+        } else {
+            ACQ_IDLE
+        };
+        status[78..80].copy_from_slice(&state.to_be_bytes());
+        exp_out.write_all(&status[..101]).unwrap();
+        exp_out.write_all(&status[101..]).unwrap();
+        if scenario == Scenario::Busy {
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
+            broker.set_nonblocking(true).unwrap();
+            assert_eq!(
+                broker.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            return;
+        }
+
+        let (_fid_in, mut fid_out) = Ports::new().accept(&broker, 2);
+        let (mut down_in, mut down_out) = Ports::new().accept(&broker, 3);
+        assert_eq!(
+            text(&fixed::<200>(&mut down_in)),
+            "startExp none none 0 1 0"
+        );
+        reply(&mut down_out, "OK");
+        let dynamic = fixed::<200>(&mut down_in);
+        let fields: Vec<_> = text(&dynamic).split_whitespace().collect();
+        assert_eq!(&fields[..2], ["downLoad", "Dynamic"]);
+        let label = fields[2].strip_suffix("rtv").unwrap();
+        assert_eq!(&fields[3..], ["16", "1", "0"]);
+        if scenario == Scenario::Reject {
+            reply(&mut down_out, "2B 0");
+            assert_eq!(text(&fixed::<200>(&mut down_in)), "endExp none none 0 1 0");
+            reply(&mut down_out, "OK");
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
+            return;
+        }
+        reply(&mut down_out, "OK 64");
+        let rtpars = fixed::<16>(&mut down_in);
+        assert_eq!(word(&rtpars, 4, Endian::Big).unwrap(), RTVAR_BUFFER);
+        assert_eq!(word(&rtpars, 8, Endian::Big).unwrap(), 4);
+        assert_eq!(
+            text(&fixed::<200>(&mut down_in)),
+            format!("downLoad Tables {label} 16 1 0")
+        );
+        reply(&mut down_out, "OK 64");
+        assert_eq!(fixed::<4>(&mut down_in), 16_u32.to_be_bytes());
+        assert_eq!(fixed::<16>(&mut down_in)[15], 42);
+        reply(&mut down_out, "OK");
+        assert_eq!(
+            text(&fixed::<200>(&mut down_in)),
+            format!("downLoad Dynamic {label}wf 4 1 0")
+        );
+        reply(&mut down_out, "OK 64");
+        assert_eq!(fixed::<4>(&mut down_in), [1, 2, 3, 4]);
+        assert_eq!(
+            text(&fixed::<200>(&mut down_in)),
+            format!("downLoad Fixed {label} 12 3 0")
+        );
+        reply(&mut down_out, "OK 64");
+        assert_eq!(
+            text(&fixed::<512>(&mut exp_in)),
+            format!("3\nPARSE_ACODE {label}, 2, 1, 0;")
+        );
+        assert_eq!(fixed::<12>(&mut down_in), FIRST_CODE);
+        assert_eq!(fixed::<12>(&mut down_in), SECOND_CODE);
+        let terminal = fixed::<12>(&mut down_in);
+        assert_eq!(&terminal[..4], &ACODE_STATUS.to_be_bytes());
+        assert_eq!(&terminal[4..8], &DOWNLOAD_COMPLETE.to_be_bytes());
+        send_fid(&mut fid_out, 1, [-6, 7, 8, 9]);
+        if scenario == Scenario::Abort {
+            after_first.send(()).unwrap();
+            assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
+            fid_out.write_all(b"ENDDAT").unwrap();
+            let mut stop = [0; 48];
+            stop[36..40].copy_from_slice(&16_u32.to_be_bytes());
+            fid_out.write_all(&stop).unwrap();
+        } else {
+            send_fid(&mut fid_out, 2, [9, 8, 7, -6]);
+        }
+    }
+
+    fn run_scenario(scenario: Scenario) {
+        let bundle = tempfile::tempdir().unwrap();
+        let program = test_program(bundle.path());
+        let destination = tempfile::tempdir().unwrap();
+        let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = broker.local_addr().unwrap();
+        let (first_tx, first_rx) = mpsc::channel();
+        let simulator = thread::spawn(move || simulate(broker, scenario, first_tx));
+        let cancel = AtomicBool::new(false);
+        let cancellation = &cancel;
+        let result = thread::scope(|scope| {
+            let run =
+                scope.spawn(|| program.run(address, destination.path(), cancellation, &|_| {}));
+            if scenario == Scenario::Abort {
+                first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+                cancel.store(true, Ordering::Release);
+            }
+            run.join().unwrap()
+        });
+        simulator.join().unwrap();
+        match scenario {
+            Scenario::Complete | Scenario::Abort => {
+                let result = result.unwrap();
+                assert!(result.message.contains(if scenario == Scenario::Abort {
+                    "confirmed abort"
+                } else {
+                    "complete"
+                }));
+                let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+                assert_eq!(
+                    dataset.header.trace_count(),
+                    if scenario == Scenario::Abort { 1 } else { 2 }
+                );
+                let trace = dataset.trace(0).unwrap();
+                assert_eq!(trace.transients, 8);
+                assert_eq!(trace.points[0].re, -6.0);
+            }
+            Scenario::Busy | Scenario::Reject => {
+                let error = format!("{:#}", result.err().unwrap());
+                assert!(error.contains(if scenario == Scenario::Busy {
+                    "not idle"
+                } else {
+                    "2B 0"
+                }));
+                assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn go_sends_the_psg_buffers_and_saves_the_returned_fids() {
+        run_scenario(Scenario::Complete);
+    }
+
+    #[test]
+    fn aa_waits_for_firmware_abort_and_keeps_complete_fids() {
+        run_scenario(Scenario::Abort);
+    }
+
+    #[test]
+    fn busy_or_rejected_go_keeps_the_parser_idle() {
+        run_scenario(Scenario::Busy);
+        run_scenario(Scenario::Reject);
+    }
+
+    #[test]
+    fn refuses_invalid_psg_payloads_before_connecting() {
+        assert!(decode_acodes(&[0; 8], 1, Endian::Little).is_err());
+        let mut blocks = Vec::new();
+        encode_record(&mut blocks, &[0, 99], 128, FIRST_CODE.len());
+        assert!(decode_acodes(&blocks, 1, Endian::Little).is_err());
+        assert!(decompress(&[0, 99], &FIRST_CODE, FIRST_CODE.len()).is_err());
+        assert!(decode_tables(&[0; 4], Endian::Little).is_err());
+    }
+}

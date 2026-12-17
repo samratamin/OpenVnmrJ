@@ -48,6 +48,7 @@ pub struct Profile {
     pub runtime: PathBuf,
     pub interface: String,
     pub host_ip: String,
+    pub inova_address: String,
 }
 
 impl Default for Profile {
@@ -57,6 +58,7 @@ impl Default for Profile {
             runtime: PathBuf::from("/vnmr"),
             interface: String::new(),
             host_ip: String::new(),
+            inova_address: String::new(),
         }
     }
 }
@@ -102,12 +104,34 @@ impl Profile {
             interface,
             host_ip,
             runtime: self.runtime.clone(),
+            inova_address: self.inova_address.clone(),
         };
         detected.validate()?;
         Ok(detected)
     }
 
+    pub fn inova_target(&self) -> Result<std::net::Ipv4Addr> {
+        ensure!(
+            self.console == ConsoleFamily::Inova,
+            "Choose and save an INOVA profile first"
+        );
+        if !self.inova_address.is_empty() {
+            return self
+                .inova_address
+                .parse()
+                .context("Use a valid INOVA console IPv4 address");
+        }
+        check_host(self)?;
+        let subnet = read_setting(self, "CONSOLE_IP")?;
+        Ok(format!("{subnet}.2").parse()?)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if !self.inova_address.is_empty() {
+            self.inova_address
+                .parse::<std::net::Ipv4Addr>()
+                .context("Use a valid INOVA console IPv4 address")?;
+        }
         ensure!(
             self.runtime.is_absolute(),
             "Use an absolute path for the VNMR installation"
@@ -198,10 +222,27 @@ pub fn report(profile: &Profile) -> Report {
             ready: false,
         };
     }
-    if !cfg!(target_os = "linux") {
-        details.push_str("Acquisition runs on the Ubuntu spectrometer workstation. Archived data can be opened here.");
+    if profile.console == ConsoleFamily::Inova && !profile.inova_address.is_empty() {
+        details.push_str(&format!(
+            "Native INOVA console address: {}\nTest the heartbeat to check console communication.",
+            profile.inova_address
+        ));
         return Report {
-            summary: "Ubuntu host required".into(),
+            summary: "INOVA profile configured".into(),
+            details,
+            ready: false,
+        };
+    }
+    if !cfg!(target_os = "linux") {
+        details.push_str(
+            "Set the console IPv4 address to connect directly to INOVA from this workstation.",
+        );
+        return Report {
+            summary: if profile.console == ConsoleFamily::Inova {
+                "Console address required".into()
+            } else {
+                "Ubuntu host required".into()
+            },
             details,
             ready: false,
         };
@@ -294,14 +335,11 @@ fn check_host(profile: &Profile) -> Result<()> {
 }
 
 pub(crate) fn probe_inova(profile: &Profile) -> Result<String> {
-    ensure!(
-        profile.console == ConsoleFamily::Inova,
-        "Choose and save an INOVA profile first"
-    );
-    check_host(profile)?;
-    // setNIC.sh assigns inova to .2 on the configured console subnet.
-    let subnet = read_setting(profile, "CONSOLE_IP")?;
-    crate::inova::diagnose(format!("{subnet}.2").parse()?)
+    crate::inova::diagnose(profile.inova_target()?)
+}
+
+pub(crate) fn native_acquisition_directory() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_local_dir().join("inova-data"))
 }
 
 /// The existing setup script owns host network and service provisioning.

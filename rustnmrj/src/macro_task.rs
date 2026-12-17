@@ -200,6 +200,12 @@ impl App {
             Ok::<_, anyhow::Error>(&args[0])
         };
         let command = match name {
+            "go" if !args.is_empty() => Command::Go(Some(PathBuf::from(one()?.text()?))),
+            "aa" => {
+                ensure!(args.is_empty(), "aa takes no arguments in the native path");
+                self.abort_acquisition()?;
+                return Ok(Some(Vec::new()));
+            }
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" => {
                 let path = one()?.text()?;
