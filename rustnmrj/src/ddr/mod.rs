@@ -112,10 +112,13 @@ impl Monitor {
         while let Some(event) = self.discovery.try_recv_status() {
             self.endpoints.event(&event);
             match event {
-                DomainParticipantStatusEvent::TopicDetected { name, type_name }
-                    if self.topics.len() < 64 =>
+                DomainParticipantStatusEvent::ReaderDetected { reader: endpoint }
+                | DomainParticipantStatusEvent::WriterDetected { writer: endpoint }
+                    if self.topics.len() < 64
+                        && endpoint.guid.prefix != self.domain.guid().prefix
+                        && !endpoint.topic_name.starts_with("DCPS") =>
                 {
-                    self.topics.insert(name, type_name);
+                    self.topics.insert(endpoint.topic_name, endpoint.type_name);
                 }
                 DomainParticipantStatusEvent::RemoteReaderMatched {
                     local_writer,
@@ -156,9 +159,11 @@ impl Monitor {
                     .collect::<Vec<_>>()
                     .join(", ");
                 anyhow::bail!(
-                    "No Console_Stat reply on DDS domain {} after {} s. Discovered topics: {}",
+                    "No Console_Stat reply on DDS domain {} after {} s. Matched command readers {}, matched status writers {}. Remote topics: {}",
                     self.domain.domain_id(),
                     DISCOVERY_TIMEOUT.as_secs(),
+                    self.command_readers.len(),
+                    self.status_writers.len(),
                     if topics.is_empty() { "none" } else { &topics },
                 )
             }
@@ -211,7 +216,7 @@ impl Monitor {
         Ok(())
     }
 
-    fn middleware_version(&mut self) -> Result<Option<String>> {
+    fn middleware_version(&mut self, status_writer: GUID) -> Result<Option<String>> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut next_request = Instant::now();
         while Instant::now() < deadline {
@@ -219,9 +224,13 @@ impl Monitor {
                 self.send(MonitorCommand::new(wire::NDDS_VER_QUERY))?;
                 next_request = Instant::now() + Duration::from_millis(400);
             }
-            if let Some(reply) = self.replies.take_next_sample()? {
-                let reply = reply.into_value();
-                if reply.cmd == wire::NDDS_VER_QUERY && !reply.msgstr.is_empty() {
+            if let Some(sample) = self.replies.take_next_sample()? {
+                if sample.sample_info().publication_handle().prefix != status_writer.prefix {
+                    continue;
+                }
+                let reply = sample.into_value();
+                if reply.cmd == wire::NDDS_VER_QUERY && reply.arg1 == 1 && !reply.msgstr.is_empty()
+                {
                     return Ok(Some(reply.msgstr));
                 }
             } else {
@@ -245,7 +254,7 @@ fn diagnose_in_domain(
     expected: Option<crate::instrument::ConsoleFamily>,
 ) -> Result<String> {
     let mut monitor = Monitor::open(participant(domain, interface)?)?;
-    let (_, status) = monitor
+    let (status_writer, status) = monitor
         .initial_status()
         .with_context(|| format!("Discover the MR/DDR firmware on {interface}"))?;
     let family = status
@@ -272,7 +281,7 @@ fn diagnose_in_domain(
     if !probe.is_empty() {
         report.push_str(&format!("\nProbe {probe}"));
     }
-    match monitor.middleware_version()? {
+    match monitor.middleware_version(status_writer)? {
         Some(version) => report.push_str(&format!("\nConsole DDS version {version}")),
         None => report.push_str("\nConsole DDS version query did not reply"),
     }
