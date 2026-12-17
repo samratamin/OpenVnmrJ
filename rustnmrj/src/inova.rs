@@ -354,6 +354,10 @@ mod upload {
             self.samples
         }
 
+        pub(super) fn archive_block_size(&self) -> u64 {
+            u64::from(self.samples) * u64::from(self.width) + 28
+        }
+
         pub(super) fn from_parameters(params: &Parameters) -> Result<Self> {
             ensure!(
                 params.text("il") != Some("y"),

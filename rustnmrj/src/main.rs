@@ -524,7 +524,11 @@ impl App {
                                 self.latest_native_fid = Some(archive);
                             }
                             self.append_inova_output(&result.message);
-                            self.notice = Some(result.message);
+                            if result.failed {
+                                self.last_error = Some(result.message);
+                            } else {
+                                self.notice = Some(result.message);
+                            }
                         }
                         Err(error) => {
                             let error = format!("{error:#}");

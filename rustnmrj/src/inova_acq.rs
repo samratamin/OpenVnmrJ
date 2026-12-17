@@ -45,6 +45,7 @@ pub(crate) enum Event {
 pub(crate) struct Outcome {
     pub archive: Option<PathBuf>,
     pub message: String,
+    pub failed: bool,
 }
 
 impl Job {
@@ -352,49 +353,71 @@ impl Program {
             log,
         };
         let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout, true);
-        let upload = match upload {
-            Ok(upload) => upload,
+        let block_size = self.layout.archive_block_size();
+        let (completed, message, failed) = match upload {
+            Ok(upload) => {
+                for warning in upload.warnings {
+                    log(format!("INOVA warning {warning}"));
+                }
+                let completed = upload.completed;
+                match upload.early_end {
+                    Some((16, _)) if reader.abort_sent => (
+                        completed,
+                        format!("INOVA confirmed abort (16); saved {completed} complete FIDs"),
+                        false,
+                    ),
+                    Some((done, error)) => (
+                        completed,
+                        format!(
+                            "INOVA stopped with done code {done}, error {error}; saved {completed} complete FIDs"
+                        ),
+                        true,
+                    ),
+                    None => (
+                        completed,
+                        format!("INOVA acquisition complete; saved {completed} FIDs"),
+                        false,
+                    ),
+                }
+            }
             Err(error) => {
                 let abort = abort_console(reader.control, &mut reader.abort_sent, log);
-                return Err(error).context(match abort {
+                let error = error.context(match abort {
                     Ok(()) => "The INOVA data stream failed. Abort was sent; its acknowledgement was not received".into(),
                     Err(error) => format!("The INOVA data stream failed and abort could not be sent: {error:#}"),
                 });
+                // The receiver writes full VNMR blocks in order. Discard an
+                // unfinished tail and recover the complete preceding blocks.
+                let length = fid
+                    .metadata()
+                    .context("Measure the interrupted INOVA FID stream")?
+                    .len();
+                let completed = (length.saturating_sub(32) / block_size) as u32;
+                if completed == 0 {
+                    return Err(error);
+                }
+                (
+                    completed,
+                    format!("{error:#}\nRecovered {completed} complete FIDs"),
+                    true,
+                )
             }
         };
-        for warning in &upload.warnings {
-            log(format!("INOVA warning {warning}"));
-        }
-        let message = if let Some((done, error)) = upload.early_end {
-            if done == 16 && reader.abort_sent {
-                format!(
-                    "INOVA confirmed abort ({done}); saved {} complete FIDs",
-                    upload.completed
-                )
-            } else {
-                format!(
-                    "INOVA stopped with done code {done}, error {error}; saved {} complete FIDs",
-                    upload.completed
-                )
-            }
-        } else {
-            format!(
-                "INOVA acquisition complete; saved {} FIDs",
-                upload.completed
-            )
-        };
-        let archive = if upload.completed == 0 {
+        let archive = if completed == 0 {
             None
         } else {
-            // The file header initially reserves the full planned element count.
-            // A confirmed stop can leave fewer complete FIDs.
+            fid.set_len(32 + u64::from(completed) * block_size)?;
             fid.rewind()?;
-            fid.write_all(&upload.completed.to_be_bytes())?;
+            fid.write_all(&completed.to_be_bytes())?;
             fid.sync_all()?;
             drop(fid);
             Some(publish(staging, save_root, &label)?)
         };
-        Ok(Outcome { archive, message })
+        Ok(Outcome {
+            archive,
+            message,
+            failed,
+        })
     }
 }
 
@@ -402,6 +425,7 @@ fn cancelled_before_start() -> Outcome {
     Outcome {
         archive: None,
         message: "INOVA acquisition cancelled before sending PARSE_ACODE".into(),
+        failed: false,
     }
 }
 
@@ -844,6 +868,7 @@ mod tests {
     enum Scenario {
         Complete,
         Abort,
+        Interrupted,
         Busy,
         Reject,
     }
@@ -931,6 +956,14 @@ mod tests {
             let mut stop = [0; 48];
             stop[36..40].copy_from_slice(&16_u32.to_be_bytes());
             fid_out.write_all(&stop).unwrap();
+        } else if scenario == Scenario::Interrupted {
+            fid_out.write_all(b"UPLINK").unwrap();
+            for word in [2, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
+                fid_out.write_all(&word.to_be_bytes()).unwrap();
+            }
+            fid_out.write_all(&9_i16.to_be_bytes()).unwrap();
+            fid_out.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
         } else {
             send_fid(&mut fid_out, 2, 11, [9, 8, 7, -6]);
         }
@@ -973,6 +1006,20 @@ mod tests {
                 assert_eq!(trace.transients, 8);
                 assert_eq!(trace.points[0].re, -6.0);
             }
+            Scenario::Interrupted => {
+                let result = result.unwrap();
+                assert!(result.failed);
+                assert!(result.message.contains("Recovered 1 complete FIDs"));
+                assert!(result.message.contains("Truncated INOVA FID 2"));
+                let archive = result.archive.unwrap();
+                let dataset = Dataset::open(&archive).unwrap();
+                assert_eq!(dataset.header.trace_count(), 1);
+                assert_eq!(dataset.trace(0).unwrap().points[0].re, -6.0);
+                assert_eq!(
+                    fs::metadata(archive.join("fid")).unwrap().len(),
+                    32 + 28 + 8
+                );
+            }
             Scenario::Busy | Scenario::Reject => {
                 let error = format!("{:#}", result.err().unwrap());
                 assert!(error.contains(if scenario == Scenario::Busy {
@@ -993,6 +1040,11 @@ mod tests {
     #[test]
     fn aa_waits_for_firmware_abort_and_keeps_complete_fids() {
         run_scenario(Scenario::Abort);
+    }
+
+    #[test]
+    fn interrupted_acquisition_preserves_complete_fids_and_reports_failure() {
+        run_scenario(Scenario::Interrupted);
     }
 
     #[test]

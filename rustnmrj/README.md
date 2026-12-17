@@ -116,8 +116,9 @@ Choose **Select Compiled PSG Bundle** under **Acquire** and click **Acquire**,
 or enter `go('bundle directory')` directly. Subsequent `go` commands reuse the
 selected bundle. Use **Abort** or enter `aa` to issue the firmware abort and wait
 for its terminal status. The workstation saves completed FIDs in VNMR format,
-including the completed elements of a stopped run. **Open Latest FID** retrieves
-that archive. **Text Output** shows progress and the persistent log path.
+including the completed elements of a stopped run or interrupted network stream.
+**Open Latest FID** retrieves that archive. **Text Output** shows progress and
+the persistent log path.
 
 The native path supports one receiver, full-FID transfers, and fresh,
 non-interleaved C PSG runs without host DSP decimation. It accepts ordinary
