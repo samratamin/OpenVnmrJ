@@ -50,6 +50,8 @@ pub struct Profile {
     pub host_ip: String,
     pub inova_address: String,
     pub inova_globals: PathBuf,
+    pub inova_mas_port: PathBuf,
+    pub inova_spinner_limit_hz: u16,
 }
 
 impl Default for Profile {
@@ -61,6 +63,8 @@ impl Default for Profile {
             host_ip: String::new(),
             inova_address: String::new(),
             inova_globals: PathBuf::new(),
+            inova_mas_port: PathBuf::new(),
+            inova_spinner_limit_hz: 0,
         }
     }
 }
@@ -108,6 +112,8 @@ impl Profile {
             runtime: self.runtime.clone(),
             inova_address: self.inova_address.clone(),
             inova_globals: self.inova_globals.clone(),
+            inova_mas_port: self.inova_mas_port.clone(),
+            inova_spinner_limit_hz: self.inova_spinner_limit_hz,
         };
         detected.validate()?;
         Ok(detected)
@@ -147,6 +153,10 @@ impl Profile {
         ensure!(
             self.inova_globals.as_os_str().is_empty() || self.inova_globals.is_absolute(),
             "Use an absolute path to the INOVA global parameters"
+        );
+        ensure!(
+            self.inova_mas_port.as_os_str().is_empty() || self.inova_mas_port.is_absolute(),
+            "Use an absolute device path for the CM MAS serial controller"
         );
         ensure!(
             self.runtime.is_absolute(),

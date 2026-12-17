@@ -3,6 +3,7 @@
 
 //! Native PSG for unshaped, single-receiver pulse sequences on INOVA.
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
+mod custom;
 mod emit;
 
 use crate::fid::Parameters;
@@ -51,14 +52,14 @@ struct LockCalibration {
     frequency: u32,
 }
 
-#[derive(Clone, Copy)]
 enum Sequence {
     S2pul,
     Cosy { sw1: f64, multiplier: f64 },
+    Custom(custom::Program),
 }
 
 impl Sequence {
-    fn read(params: &Parameters) -> Result<Self> {
+    fn read(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
             Some("COSY" | "cosy") => {
@@ -79,11 +80,66 @@ impl Sequence {
                     multiplier: bounded(params, "cmult", 0.0, 2.0)?,
                 })
             }
-            other => bail!(
-                "Native INOVA PSG has no port for {}",
-                other.unwrap_or("an unspecified sequence")
-            ),
+            Some(name) => Ok(Self::Custom(custom::Program::open(name, runtime)?)),
+            None => bail!("The experiment does not specify a pulse sequence"),
         }
+    }
+}
+
+struct TemperatureControl {
+    kind: u16,
+    pid: u16,
+    target: i16,
+    cutoff: i16,
+    interlock: u16,
+    wait: Option<u16>,
+}
+
+impl TemperatureControl {
+    fn read(params: &Parameters, system: &Parameters, globals: &Parameters) -> Result<Self> {
+        let kind = integer(system, "vttype", 0, 2)? as u16;
+        // Older saved files omit the transient interLocks parameter. VNMR go
+        // builds it from the experiment's tin field when temp is controlled
+        // by the experiment.
+        let mode = params
+            .text("interLocks")
+            .and_then(|flags| flags.as_bytes().get(2).copied());
+        let mode = if kind > 0 {
+            mode.or_else(|| params.text("tin").and_then(|value| value.bytes().next()))
+        } else {
+            mode
+        };
+        let interlock = match mode.map(|flag| flag.to_ascii_lowercase()) {
+            Some(b'n') => 0,
+            Some(b'y') => 15,
+            Some(b'w') | None => 14,
+            _ => bail!("Unsupported INOVA VT interlock setting"),
+        };
+        let active = params.is_active("temp");
+        let wait = if active && kind > 0 && interlock != 0 {
+            Some(integer(params, "vtwait", 1, i16::MAX as u32)? as u16)
+        } else {
+            None
+        };
+        Ok(Self {
+            kind,
+            pid: if matches!(
+                globals.text("masvt").or_else(|| system.text("masvt")),
+                Some("y" | "Y")
+            ) {
+                171
+            } else {
+                440
+            },
+            target: if active {
+                (bounded(params, "temp", -150.0, 200.0)? * 10.0).round() as i16
+            } else {
+                30_000
+            },
+            cutoff: (bounded(params, "vtc", 0.0, 255.0)? * 10.0).round() as i16,
+            interlock,
+            wait,
+        })
     }
 }
 
@@ -97,6 +153,7 @@ struct PsgParameters {
     steady_scans: u32,
     observe_hz: f64,
     decoupler_hz: f64,
+    observe_low_band: bool,
     standby_high_band: bool,
     observe_power: u16,
     decoupler_power: u16,
@@ -104,8 +161,8 @@ struct PsgParameters {
     receiver_gain_bits: u16,
     receiver_filter: u16,
     lock: LockCalibration,
-    temperature: i16,
-    temperature_cutoff: i16,
+    lock_interlock: u16,
+    vt: TemperatureControl,
     autogain: bool,
     pad: f64,
     p1: f64,
@@ -120,21 +177,25 @@ pub(crate) fn compile(
     params: &Parameters,
     runtime: &Path,
     globals: &Path,
+    calibration: &[(&str, f64)],
 ) -> Result<CompiledPulse> {
-    let sequence = Sequence::read(params)?;
+    let sequence = Sequence::read(params, runtime)?;
     let conpar = Parameters::open(&runtime.join("conpar"))
         .context("Read the console's INOVA system parameters")?;
-    let globals = Parameters::open(globals).context("Read the INOVA lock and shim settings")?;
+    let mut globals = Parameters::open(globals).context("Read the INOVA lock and shim settings")?;
+    for (name, value) in calibration {
+        globals.set(name, value.to_string());
+    }
     let table = fs::read_to_string(runtime.join("nuctables/lockfreqtab"))
         .context("Read the INOVA lock-frequency table")?;
-    let delays = array_delays(params, sequence)?;
+    let delays = array_delays(params, &sequence)?;
     let recipe = PsgParameters::read(params, &conpar, &globals, &table, delays.len() as u32)?;
-    recipe.compile(sequence, &delays)
+    recipe.compile(&sequence, params, &delays)
 }
 
 // Unarrayed acquisition uses the first saved value. This path also
 // supports the VNMR form array='d1' or array='d2', in saved order.
-fn array_delays(params: &Parameters, sequence: Sequence) -> Result<Vec<(f64, f64)>> {
+fn array_delays(params: &Parameters, sequence: &Sequence) -> Result<Vec<(f64, f64)>> {
     let d1 = bounded(params, "d1", 0.0, 8190.0)?;
     let d2 = bounded(params, "d2", 0.0, 8190.0)?;
     let name = params.text("array").unwrap_or_default().trim();
@@ -155,13 +216,13 @@ fn array_delays(params: &Parameters, sequence: Sequence) -> Result<Vec<(f64, f64
     if name.is_empty() {
         ensure!(
             params.number("arraydim") == Some(1.0),
-            "Unarrayed s2pul requires arraydim=1"
+            "Unarrayed INOVA experiments require arraydim=1"
         );
         return Ok(vec![(d1, d2)]);
     }
     ensure!(
         matches!(name, "d1" | "d2"),
-        "Native s2pul supports a single d1 or d2 array"
+        "This INOVA pulse sequence supports a single d1 or d2 array"
     );
     let values = params.values(name).context("Missing s2pul delay array")?;
     let elements = integer(params, "arraydim", 1, u16::MAX.into())?;
@@ -226,7 +287,7 @@ impl PsgParameters {
         ] {
             require_text(system, name, expected)?;
         }
-        for (name, expected) in [("numrfch", 2.0), ("fifolpsize", 2048.0), ("vttype", 0.0)] {
+        for (name, expected) in [("numrfch", 2.0), ("fifolpsize", 2048.0)] {
             ensure!(
                 system.number(name) == Some(expected),
                 "Native INOVA setup requires {name}={expected}"
@@ -263,18 +324,19 @@ impl PsgParameters {
             globals.text("dsp").is_none_or(|dsp| dsp == "n"),
             "Host DSP is pending in native INOVA PSG"
         );
-        ensure!(
-            globals.text("interLocks").is_none_or(str::is_empty),
-            "Configured interlock modes are pending in native INOVA PSG"
-        );
-        for (name, expected) in [
-            ("tn", "H1"),
-            ("rfband", "hh"),
-            ("cp", "y"),
-            ("dmm", "c"),
-            ("homo", "n"),
-            ("il", "n"),
-        ] {
+        for flags in [globals.text("interLocks"), params.text("interLocks")]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                flags
+                    .bytes()
+                    .enumerate()
+                    .all(|(index, flag)| matches!(index, 0 | 2) || matches!(flag, b'n' | b'N')),
+                "Configured spinner and pneumatic interlocks are pending in native INOVA PSG"
+            );
+        }
+        for (name, expected) in [("cp", "y"), ("dmm", "c"), ("homo", "n"), ("il", "n")] {
             require_text(params, name, expected)?;
         }
         for name in ["dm", "hs", "alock", "wshim", "hdwshim", "load", "xm"] {
@@ -328,14 +390,20 @@ impl PsgParameters {
         );
         let field = bounded(system, "h1freq", 200.0, 950.0)?;
         let iff = bounded(system, "iffreq", 1.0, 40.0)?;
-        let observe = bounded(params, "sfrq", field - 3.0, field + 3.0)?;
+        let (observe_low_band, observe) = match (params.text("tn"), params.text("rfband")) {
+            (Some("H1"), Some("hh")) => (false, bounded(params, "sfrq", field - 3.0, field + 3.0)?),
+            (Some("C13"), Some("lh")) => {
+                let carbon = field * 0.25145;
+                (true, bounded(params, "sfrq", carbon - 3.0, carbon + 3.0)?)
+            }
+            _ => bail!("Native INOVA requires H1 on rfband='hh' or C13 on rfband='lh'"),
+        };
         let decoupler = bounded(params, "dfrq", 1.0, 950.0)?;
         let standby_high_band = (field - 3.0..=field + 3.0).contains(&decoupler);
         ensure!(
-            standby_high_band || decoupler <= 150.0,
+            standby_high_band || (!observe_low_band && decoupler <= 150.0),
             "Unsupported standby RF band for dfrq={decoupler}"
         );
-        // Channel 1 is the high-band observe path on this configuration.
         // Offsets affect the synthesizer's stored reference through C PSG's
         // initial offset handling, so the base frequencies come from sfrq/dfrq.
         let bandwidth = match system.text("audiofilter").unwrap_or("e") {
@@ -394,6 +462,7 @@ impl PsgParameters {
             steady_scans,
             observe_hz: (observe + iff) * 1e6,
             decoupler_hz: (decoupler + iff) * 1e6,
+            observe_low_band,
             standby_high_band,
             observe_power: (observe_power + 16) << 9,
             decoupler_power: (decoupler_power + 16) << 9,
@@ -401,12 +470,16 @@ impl PsgParameters {
             receiver_gain_bits: receiver_gain_bits(gain),
             receiver_filter: (fb / (bandwidth.0 / 256.0) - 1.0).round() as u16,
             lock: LockCalibration::read(system, globals, lock_table, field)?,
-            temperature: if params.is_active("temp") {
-                (bounded(params, "temp", -150.0, 200.0)? * 10.0).round() as i16
-            } else {
-                30_000
+            lock_interlock: match params
+                .text("interLocks")
+                .and_then(|flags| flags.bytes().next())
+            {
+                Some(b'n' | b'N') => 0,
+                Some(b'y' | b'Y') => 15,
+                Some(b'w' | b'W') | None => 14,
+                _ => bail!("Unsupported INOVA lock interlock"),
             },
-            temperature_cutoff: (bounded(params, "vtc", 0.0, 255.0)? * 10.0).round() as i16,
+            vt: TemperatureControl::read(params, system, globals)?,
             autogain: !params.is_active("gain"),
             pad: if params.is_active("pad") {
                 time("pad")?
@@ -592,7 +665,7 @@ mod tests {
                 params.set(name, value.to_string());
                 params.set_active(name, saved.is_active(name));
             }
-            let output = compile(&params, &root, &root.join("global"))
+            let output = compile(&params, &root, &root.join("global"), &[])
                 .unwrap_or_else(|error| panic!("{variant}: {error:#}"));
             let expected = std::fs::read(root.join(variant).join("run.Code")).unwrap();
             let length = u32::from_le_bytes(expected[..4].try_into().unwrap()) as usize;
@@ -608,9 +681,9 @@ mod tests {
     fn s2pul_preserves_saved_16_bit_precision() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         let mut params = Parameters::open(&root.join("s2pul.par/procpar")).unwrap();
-        let original = compile(&params, &root, &root.join("global")).unwrap();
+        let original = compile(&params, &root, &root.join("global"), &[]).unwrap();
         params.set("dp", "n".into());
-        let short = compile(&params, &root, &root.join("global")).unwrap();
+        let short = compile(&params, &root, &root.join("global"), &[]).unwrap();
         assert_eq!(original.acodes, short.acodes);
         assert_bytes(
             "16-bit",
@@ -623,7 +696,7 @@ mod tests {
     fn s2pul_keeps_the_saved_d2_array_in_firmware_order() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         let params = Parameters::open(&root.join("d2-array.par/procpar")).unwrap();
-        let result = compile(&params, &root, &root.join("global")).unwrap();
+        let result = compile(&params, &root, &root.join("global"), &[]).unwrap();
         let files = root.join("d2-array");
         let expected = std::fs::read(files.join("run.Code")).unwrap();
         assert_eq!(result.acodes.len(), 2);
@@ -642,11 +715,58 @@ mod tests {
     }
 
     #[test]
+    fn oxford_vt_setup_and_regulation_wait_match_the_reference() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let reference = root.join("vt-oxford");
+        let parameters = Parameters::open(&reference.join("procpar")).unwrap();
+        let pulse = PsgParameters::read(
+            &parameters,
+            &Parameters::open(&reference.join("conpar")).unwrap(),
+            &Parameters::open(&root.join("global")).unwrap(),
+            &fs::read_to_string(root.join("nuctables/lockfreqtab")).unwrap(),
+            1,
+        )
+        .unwrap()
+        .compile(
+            &Sequence::S2pul,
+            &parameters,
+            &array_delays(&parameters, &Sequence::S2pul).unwrap(),
+        )
+        .unwrap();
+        let code = fs::read(reference.join("run.Code")).unwrap();
+        let len = u32::from_le_bytes(code[..4].try_into().unwrap()) as usize;
+        assert_bytes("Oxford VT A-code", &code[8..8 + len], &pulse.acodes[0]);
+        assert_bytes(
+            "Oxford VT RTpars",
+            &fs::read(reference.join("run.RTpars")).unwrap(),
+            &pulse.rtpars,
+        );
+    }
+
+    #[test]
+    fn c13_direct_excitation_matches_the_inova_low_band_reference() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let directory = root.join("13C-direct.par");
+        let params = Parameters::open(&directory.join("procpar")).unwrap();
+        let pulse = compile(&params, &root, &root.join("global"), &[]).unwrap();
+        let code = fs::read(directory.join("run.Code")).unwrap();
+        let len = u32::from_le_bytes(code[..4].try_into().unwrap()) as usize;
+        assert_bytes("13C A-code", &code[8..8 + len], &pulse.acodes[0]);
+        assert_bytes(
+            "13C RTpars",
+            &fs::read(directory.join("run.RTpars")).unwrap(),
+            &pulse.rtpars,
+        );
+        let tables = fs::read(directory.join("run.Tables")).unwrap();
+        assert_bytes("13C firmware tables", &tables[12..], &pulse.tables.concat());
+    }
+
+    #[test]
     fn cosy_matches_the_reference_across_the_indirect_dimension() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         let directory = root.join("COSY.par");
         let parameters = Parameters::open(&directory.join("procpar")).unwrap();
-        let pulse = compile(&parameters, &root, &root.join("global")).unwrap();
+        let pulse = compile(&parameters, &root, &root.join("global"), &[]).unwrap();
         let expected = fs::read(directory.join("run.Code")).unwrap();
         let mut offset = 0;
         assert_eq!(pulse.acodes.len(), 3);

@@ -49,6 +49,7 @@ pub struct Parameters {
     values: BTreeMap<String, Vec<String>>,
     active: BTreeSet<String>,
     strings: BTreeSet<String>,
+    pulses: BTreeSet<String>,
     limits: BTreeMap<String, (f64, f64, bool)>,
 }
 
@@ -228,6 +229,7 @@ impl Parameters {
         let mut values_by_name = BTreeMap::new();
         let mut active = BTreeSet::new();
         let mut strings = BTreeSet::new();
+        let mut pulses = BTreeSet::new();
         let mut limits = BTreeMap::new();
         while let Some(name) = tokens.next()? {
             let (mut min, mut max, mut indexed) = (None, None, false);
@@ -235,6 +237,9 @@ impl Parameters {
                 let value = tokens
                     .next()?
                     .with_context(|| format!("Incomplete procpar header for {name}"))?;
+                if index == 0 && value == "6" {
+                    pulses.insert(name.clone());
+                }
                 if index == 1 && value == "2" {
                     strings.insert(name.clone());
                 }
@@ -270,6 +275,7 @@ impl Parameters {
             values: values_by_name,
             active,
             strings,
+            pulses,
             limits,
         })
     }
@@ -305,6 +311,10 @@ impl Parameters {
         } else {
             self.active.remove(key);
         }
+    }
+
+    pub(crate) fn is_pulse(&self, name: &str) -> bool {
+        self.pulses.contains(name)
     }
 
     pub fn is_string(&self, key: &str) -> bool {

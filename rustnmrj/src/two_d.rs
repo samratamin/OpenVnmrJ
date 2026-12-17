@@ -362,33 +362,38 @@ pub(crate) fn weights(
             (sweep * shift).clamp(0.0, (points - 1) as f64).trunc()
         });
         let additive = active("awc").unwrap_or_default();
-        let sine = active("sb").map(|sb| {
-            let duration = sb.abs().clamp(1.0 / sweep, 1000.0);
-            let step = std::f64::consts::FRAC_PI_2 / (sweep * duration);
-            let shift = -std::f64::consts::FRAC_PI_2
+        let mut sine = active("sb").map(|duration| {
+            let width = duration.abs().clamp(1.0 / sweep, 1000.0);
+            let step = std::f64::consts::FRAC_PI_2 / (sweep * width);
+            let phase = -std::f64::consts::FRAC_PI_2
                 * active("sbs").unwrap_or_default().clamp(-1000.0, 1000.0)
-                / duration;
-            let shift = if (0.0..std::f64::consts::PI).contains(&shift) {
-                shift
+                / width;
+            let angle = if (0.0..std::f64::consts::PI).contains(&phase) {
+                phase
             } else {
                 0.0
             };
-            (step, shift, sb < 0.0)
+            (step, phase, angle, angle.sin(), duration < 0.0)
         });
         for (i, weight) in weights.iter_mut().enumerate() {
             let i = i as f64;
             let gaussian =
                 gaussian.map_or(1.0, |gf| (-((i - center) / (sweep * gf)).powi(2)).exp());
-            let sine = sine.map_or(1.0, |(step, shift, square)| {
-                let angle = i * step + shift;
-                if (0.0..std::f64::consts::PI).contains(&angle) {
-                    angle.sin().powi(if square { 2 } else { 1 })
-                } else {
-                    0.0
-                }
-            });
+            let bell = sine
+                .as_mut()
+                .map_or(1.0, |(step, phase, angle, magnitude, square)| {
+                    let current = *magnitude;
+                    *magnitude = if *phase > 0.0 && *phase < std::f64::consts::PI {
+                        *angle += *step;
+                        angle.sin().powi(if *square { 2 } else { 1 })
+                    } else {
+                        0.0
+                    };
+                    *phase += *step;
+                    current
+                });
             *weight =
-                ((sine * (-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
+                ((bell * (-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
         }
         let maximum = weights.iter().copied().fold(0.0_f32, f32::max);
         if maximum > 0.0 {

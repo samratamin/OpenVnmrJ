@@ -40,6 +40,8 @@ impl App {
             "The INOVA experiment channel is in use"
         );
         let runtime = self.profile.runtime.clone();
+        let mas_port = self.profile.inova_mas_port.clone();
+        let spinner_limit = self.profile.inova_spinner_limit_hz;
         let parameters = self.current_parameters().cloned();
         let gui = self.ui_context.clone();
         let (send, response) = mpsc::channel();
@@ -54,8 +56,15 @@ impl App {
                     runtime.display()
                 );
             }
-            let result = control::run(address, request, &runtime, parameters.as_ref())
-                .with_context(|| format!("INOVA hardware request at {address}"));
+            let result = control::run(
+                address,
+                request,
+                &runtime,
+                parameters.as_ref(),
+                &mas_port,
+                spinner_limit,
+            )
+            .with_context(|| format!("INOVA hardware request at {address}"));
             let log = log.and_then(|(mut file, path)| {
                 writeln!(file, "Elapsed {:.2} s", stage.elapsed().as_secs_f32())?;
                 match &result {
@@ -94,7 +103,12 @@ impl App {
         let task = self.hardware_task.take().unwrap();
         let snapshot = match &result {
             Ok(response) => {
-                self.hardware_snapshot = Some((response.snapshot, Instant::now()));
+                self.hardware_snapshot =
+                    response.fresh.then(|| (response.snapshot, Instant::now()));
+                for &(name, value) in &response.lock_calibration {
+                    self.hardware_lock_calibration
+                        .insert(name.to_owned(), value);
+                }
                 &response.message
             }
             Err(_) => {

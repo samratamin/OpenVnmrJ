@@ -15,6 +15,8 @@ const VT_OFF: i16 = 30_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Snapshot {
     pub state: i16,
+    pub transients: i32,
+    pub fid: i32,
     pub lock_level: i16,
     pub spin_hz: i32,
     pub spin_target: i32,
@@ -32,9 +34,11 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn decode(frame: &[u8; FRAME_SIZE]) -> Self {
+    pub(super) fn decode(frame: &[u8; FRAME_SIZE]) -> Self {
         Self {
             state: i16_at(frame, 78),
+            transients: i32_at(frame, 4),
+            fid: i32_at(frame, 8),
             lock_level: i16_at(frame, 84),
             spin_hz: i32_at(frame, 36),
             spin_target: i32_at(frame, 32),
@@ -74,6 +78,12 @@ impl Snapshot {
             VT_OFF => "Off".into(),
             _ => format!("{:.1} °C", f64::from(raw) / 10.0),
         }
+    }
+
+    fn update_spin(&mut self, rotor: &crate::mas::Status) {
+        self.spin_hz = rotor.speed;
+        self.spin_target = rotor.target;
+        self.spin_limit = rotor.limit;
     }
 
     fn value(self, field: Field) -> f64 {
@@ -135,7 +145,10 @@ impl Field {
 pub(crate) enum Request {
     Status,
     Read(Vec<String>),
-    Set(Vec<(String, Value)>),
+    Set {
+        updates: Vec<(String, Value)>,
+        confirm: bool,
+    },
 }
 
 impl Request {
@@ -143,8 +156,8 @@ impl Request {
         match self {
             Self::Status => "Status snapshot".into(),
             Self::Read(names) => format!("readhw {}", names.join(", ")),
-            Self::Set(values) => {
-                let fields = values
+            Self::Set { updates, .. } => {
+                let fields = updates
                     .iter()
                     .map(|(name, value)| format!("{name}={}", value.display()))
                     .collect::<Vec<_>>();
@@ -180,24 +193,31 @@ impl Request {
                     !pairs.is_empty() && pairs.len().is_multiple_of(2),
                     "Usage is sethw('name', value, …)"
                 );
-                Ok(Self::Set(
-                    pairs
+                let is_nowait =
+                    |value: &Value| matches!(value, Value::Text(flag) if flag == "nowait");
+                Ok(Self::Set {
+                    updates: pairs
                         .as_chunks::<2>()
                         .0
                         .iter()
                         .map(|pair| Ok((pair[0].text()?.to_owned(), pair[1].clone())))
                         .collect::<Result<_>>()?,
-                ))
+                    confirm: !args.first().is_some_and(is_nowait)
+                        && !args.last().is_some_and(is_nowait),
+                })
             }
             "eject" | "insert" => {
                 ensure!(
                     args.is_empty() && returns == 0,
                     "{command} takes no arguments"
                 );
-                Ok(Self::Set(vec![(
-                    "eject".into(),
-                    Value::Text(if command == "eject" { "on" } else { "off" }.into()),
-                )]))
+                Ok(Self::Set {
+                    updates: vec![(
+                        "eject".into(),
+                        Value::Text(if command == "eject" { "on" } else { "off" }.into()),
+                    )],
+                    confirm: true,
+                })
             }
             _ => unreachable!(),
         }
@@ -206,8 +226,10 @@ impl Request {
 
 pub(crate) struct Response {
     pub snapshot: Snapshot,
+    pub fresh: bool,
     pub message: String,
     pub values: Vec<Value>,
+    pub lock_calibration: Vec<(&'static str, f64)>,
 }
 
 pub(crate) fn run(
@@ -215,12 +237,16 @@ pub(crate) fn run(
     request: Request,
     runtime: &Path,
     experiment: Option<&Parameters>,
+    mas_port: &Path,
+    spinner_limit: u16,
 ) -> Result<Response> {
     run_at(
         SocketAddr::from((address, BROKER_PORT)),
         request,
         runtime,
         experiment,
+        (!mas_port.as_os_str().is_empty()).then_some(mas_port),
+        spinner_limit,
     )
 }
 
@@ -229,6 +255,8 @@ fn run_at(
     request: Request,
     runtime: &Path,
     experiment: Option<&Parameters>,
+    mas_port: Option<&Path>,
+    spinner_limit: u16,
 ) -> Result<Response> {
     let mut channel = connect_channel(broker, 1, TIMEOUT)?;
     // Establish ordering with the console monitor before requesting a snapshot.
@@ -237,32 +265,86 @@ fn run_at(
     let before = baseline(&mut channel).context("Read INOVA hardware status")?;
     let mut response = Response {
         snapshot: before,
+        fresh: true,
         message: format!(
             "INOVA {broker} · state {} · status #{}",
             before.state, before.operations
         ),
         values: Vec::new(),
+        lock_calibration: Vec::new(),
     };
     match request {
-        Request::Status => {}
+        Request::Status => {
+            if let Some(port) = mas_port {
+                let rotor = crate::mas::run(port, crate::mas::Request::Read)?;
+                response.snapshot.update_spin(&rotor);
+                response.message.push_str(&format!(" · {}", rotor.report()));
+            }
+        }
         Request::Read(names) => {
+            if names
+                .iter()
+                .any(|name| matches!(name.as_str(), "spin" | "spinset"))
+                && let Some(port) = mas_port
+            {
+                let rotor = crate::mas::run(port, crate::mas::Request::Read)?;
+                response.snapshot.update_spin(&rotor);
+            }
             let system = read_system(runtime, false)?;
             let set = configured_shim_set(&system, before)?;
             let mut readings = Vec::with_capacity(names.len());
             for name in names {
                 let field = Field::resolve(&name, set)?;
-                let value = Value::Real(before.value(field));
+                let value = Value::Real(response.snapshot.value(field));
                 readings.push(format!("{name} = {}", value.display()));
                 response.values.push(value);
             }
             response.message = format!("Read hardware · {}", readings.join(", "));
         }
-        Request::Set(updates) => {
+        Request::Set { updates, confirm } => {
             ensure!(
                 before.state == IDLE,
                 "INOVA state {} is busy. Hardware changes require idle state {IDLE}.",
                 before.state
             );
+            let configured_mas = mas_port.is_some() || runtime.join("masport").exists();
+            if updates.iter().any(|(name, _)| {
+                matches!(name.as_str(), "masOn" | "masOff") || (configured_mas && name == "spin")
+            }) {
+                let port =
+                    mas_port.context("Set the CM MAS serial device in Instrument Configuration")?;
+                ensure!(
+                    updates.len() == 1,
+                    "Send the MAS spinner command separately from the INOVA console controls"
+                );
+                let (name, value) = &updates[0];
+                let request = match name.as_str() {
+                    "masOn" => crate::mas::Request::Start,
+                    "masOff" => crate::mas::Request::Stop,
+                    _ => {
+                        let hz = value.real()?;
+                        ensure!(
+                            (0.0..=f64::from(i32::MAX)).contains(&hz) && hz.fract() == 0.0,
+                            "Expected a nonnegative whole-number MAS speed"
+                        );
+                        crate::mas::Request::SetSpeed(hz as i32)
+                    }
+                };
+                let rotor = crate::mas::run(port, request)?;
+                response.snapshot.update_spin(&rotor);
+                response.message = rotor.report();
+                response.values.push(Value::Real(1.0));
+                return Ok(response);
+            }
+            if configured_mas && updates.iter().any(|(name, _)| name == "eject") {
+                let port =
+                    mas_port.context("Read the MAS rotor speed before changing the sample")?;
+                let rotor = crate::mas::run(port, crate::mas::Request::Read)?;
+                ensure!(
+                    rotor.speed == 0,
+                    "Stop sample spinning before changing the sample"
+                );
+            }
             let system = read_system(runtime, true)?;
             let set = configured_shim_set(&system, before)?;
             let mut writes = Vec::new();
@@ -272,7 +354,14 @@ fn run_at(
                     !writes.iter().any(|write: &Write| write.field == field),
                     "Hardware option {name} occurs twice"
                 );
-                writes.push(Write::new(field, &value, before, &system, experiment)?);
+                writes.push(Write::new(
+                    field,
+                    &value,
+                    before,
+                    &system,
+                    experiment,
+                    spinner_limit,
+                )?);
             }
 
             ensure!(
@@ -292,12 +381,20 @@ fn run_at(
                 .flat_map(|write| &write.words)
                 .map(ToString::to_string)
                 .collect();
-            words.push("15".into());
+            if confirm {
+                words.push("15".into());
+            }
             let payload = format!("2\n{},{}\n", words.len(), words.join(","));
             let start = Instant::now();
             channel
                 .frame(&payload)
                 .context("Send INOVA hardware change")?;
+            if !confirm {
+                response.fresh = false;
+                response.message = format!("Submitted {} INOVA hardware change(s)", writes.len());
+                response.values.push(Value::Real(1.0));
+                return Ok(response);
+            }
             let after = next_snapshot(&mut channel, start + TIMEOUT, Some(before.operations))
                 .context("INOVA did not acknowledge the hardware request. Read hardware before retrying.")?;
             for write in &writes {
@@ -308,6 +405,16 @@ fn run_at(
                     write.field,
                     write.expected
                 );
+                let global = match write.field {
+                    Field::LockPower => Some("lockpower"),
+                    Field::LockGain => Some("lockgain"),
+                    Field::LockPhase => Some("lockphase"),
+                    Field::Shim(1) => Some("z0"),
+                    _ => None,
+                };
+                if let Some(global) = global {
+                    response.lock_calibration.push((global, observed));
+                }
             }
             response.snapshot = after;
             response.message = format!(
@@ -367,6 +474,7 @@ impl Write {
         status: Snapshot,
         system: &Parameters,
         experiment: Option<&Parameters>,
+        spinner_limit: u16,
     ) -> Result<Self> {
         let mut readback = field;
         let (words, expected) = match field {
@@ -382,7 +490,7 @@ impl Write {
                 let (opcode, max) = match field {
                     Field::LockPower => (2, 68),
                     Field::LockGain => (3, 48),
-                    _ => (4, 359),
+                    _ => (4, 360),
                 };
                 let raw = whole(value, 0, max)?;
                 (vec![opcode, raw], f64::from(raw))
@@ -394,11 +502,12 @@ impl Write {
                         .and_then(|params| params.bounds("spin", system))
                         .map(|(_, hi)| hi);
                     ensure!(
-                        status.spin_limit > 0 || site_limit.is_some_and(|hi| hi > 0.0),
-                        "Set a calibrated spinner limit in the experiment before setting a nonzero speed"
+                        status.spin_limit > 0 || spinner_limit > 0,
+                        "Set a calibrated spinner limit in Instrument Configuration before setting a nonzero speed"
                     );
                     ensure!(
                         (status.spin_limit <= 0 || i32::from(raw) <= status.spin_limit)
+                            && (spinner_limit == 0 || raw as u16 <= spinner_limit)
                             && site_limit.is_none_or(|hi| f64::from(raw) <= hi),
                         "The requested speed exceeds the configured spinner limit"
                     );
@@ -726,7 +835,7 @@ mod tests {
         )
         .unwrap();
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
-        let result = run_at(address, request, &runtime, None).unwrap();
+        let result = run_at(address, request, &runtime, None, None, 0).unwrap();
         assert_eq!(result.snapshot.lock_state(), "Locked");
         assert!(result.snapshot.sample_detected());
         assert!(!result.snapshot.eject_air());
@@ -743,7 +852,7 @@ mod tests {
         let (address, simulator) = console(initial, vec![("15\n", before)]);
         let request =
             Request::parse("readhw", &[text("temp"), text("lockpower"), text("z1")], 3).unwrap();
-        let result = run_at(address, request, &runtime, None).unwrap();
+        let result = run_at(address, request, &runtime, None, None, 0).unwrap();
         assert_eq!(
             result.values,
             [Value::Real(25.3), Value::Real(31.0), Value::Real(-12.0)]
@@ -752,7 +861,9 @@ mod tests {
 
         let (address, simulator) = console(initial, vec![("15\n", before)]);
         let request = Request::parse("eject", &[], 0).unwrap();
-        let error = run_at(address, request, &runtime, None).err().unwrap();
+        let error = run_at(address, request, &runtime, None, None, 0)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("state 20 is busy"));
         simulator.join().unwrap();
     }
@@ -766,13 +877,17 @@ mod tests {
         let (address, simulator) =
             console(initial, vec![("15\n", before), ("2\n3,2,34,15\n", after)]);
         let request = Request::parse("sethw", &[text("lockpower"), Value::Real(34.0)], 0).unwrap();
-        let error = run_at(address, request, &runtime, None).err().unwrap();
+        let error = run_at(address, request, &runtime, None, None, 0)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("read back as 31, expected 34"));
         simulator.join().unwrap();
 
         let (address, simulator) = console(initial, vec![("15\n", before)]);
         let request = Request::parse("sethw", &[text("spin"), Value::Real(12_000.0)], 0).unwrap();
-        let error = run_at(address, request, &runtime, None).err().unwrap();
+        let error = run_at(address, request, &runtime, None, None, 0)
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("spinner limit"));
         simulator.join().unwrap();
     }

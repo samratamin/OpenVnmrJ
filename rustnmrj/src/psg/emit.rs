@@ -1,9 +1,11 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::custom;
 use super::{
     CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, check_probe_power,
 };
+use crate::fid::Parameters;
 use anyhow::{Result, ensure};
 
 const ACODE_BUFFER: u16 = 21839;
@@ -62,6 +64,7 @@ const LOCKZ0_I: u16 = 414;
 const LOCKCHECK: u16 = 416;
 const LOCKFREQ_I: u16 = 420;
 const SETVT: u16 = 500;
+const WAIT4VT: u16 = 501;
 
 #[derive(Clone, Copy)]
 enum Label {
@@ -81,27 +84,31 @@ enum Label {
 impl PsgParameters {
     pub(super) fn compile(
         &self,
-        sequence: Sequence,
+        sequence: &Sequence,
+        params: &Parameters,
         delays: &[(f64, f64)],
     ) -> Result<CompiledPulse> {
         let mut acodes = Vec::new();
         let mut total_bytes = 0;
         for (index, &(d1, d2)) in delays.iter().enumerate() {
-            let (first_width, second_width, gap, phase_increment) = match sequence {
-                Sequence::S2pul => (self.p1, self.pw, self.rof2 + d2 + self.rof1, None),
-                Sequence::Cosy { sw1, multiplier } => (
-                    self.pw,
-                    self.pw * multiplier,
-                    2.0 * self.rof1 + d2,
-                    Some((2 * ((d2 * sw1 + 0.5) as u32 % 2)) as u16),
-                ),
+            let power = (self.observe_power >> 9) - 16;
+            let mut events = Vec::new();
+            let (second_width, phase_increment) = match sequence {
+                Sequence::S2pul => {
+                    check_probe_power(power, self.p1, self.pw, self.rof2 + d2 + self.rof1)?;
+                    (self.pw, None)
+                }
+                Sequence::Cosy { sw1, multiplier } => {
+                    let width = self.pw * multiplier;
+                    check_probe_power(power, self.pw, width, 2.0 * self.rof1 + d2)?;
+                    (width, Some((2 * ((d2 * sw1 + 0.5) as u32 % 2)) as u16))
+                }
+                Sequence::Custom(program) => {
+                    events = program.events(params, d1, d2, [self.rof1, self.rof2])?;
+                    custom::check_probe(power, &events)?;
+                    (0.0, None)
+                }
             };
-            check_probe_power(
-                (self.observe_power >> 9) - 16,
-                first_width,
-                second_width,
-                gap,
-            )?;
             let first = index == 0;
             let last = index + 1 == delays.len();
             let mut code = Assembler::new();
@@ -118,6 +125,23 @@ impl PsgParameters {
             match sequence {
                 Sequence::S2pul => self.emit_s2pul(&mut code, d1, d2),
                 Sequence::Cosy { .. } => self.emit_cosy(&mut code, d1, d2, second_width),
+                Sequence::Custom(_) => {
+                    for event in events {
+                        match event {
+                            custom::Event::Status => {
+                                code.emit(UNMASKHSL, &[0, 2]);
+                                code.emit(UNMASKHSL, &[0, 64]);
+                            }
+                            custom::Event::Delay(seconds) => code.delay(seconds),
+                            custom::Event::Pulse {
+                                width,
+                                phase,
+                                before,
+                                after,
+                            } => code.hard_pulse(width, phase, before, after),
+                        }
+                    }
+                }
             }
             self.emit_acquire(&mut code, last);
             let acode = code.finish()?;
@@ -172,11 +196,12 @@ impl PsgParameters {
         code.emit(APBCOUT, &[32, 2, 0x3b40, self.receiver_filter << 8]);
         let [lock_high, lock_low] = long(self.lock.frequency);
         code.emit(LOCKFREQ_I, &[lock_low, lock_high]);
+        let low_band = self.observe_low_band;
         let observe = frequency_words(self.observe_hz, 1);
         let decouple = frequency_words(self.decoupler_hz, 2);
         code.emit(APBCOUT, &observe);
         if first {
-            code.tune(1, &observe, 0);
+            code.tune(1, &observe, if low_band { 17 } else { 0 });
         }
         code.emit(SETPHASE90_R, &[1, 0, 3, 18]);
         code.emit(PHASESTEP, &[0, 0x0168]);
@@ -184,9 +209,12 @@ impl PsgParameters {
         code.emit(APBCOUT, &[32, 1, 0x1b33, self.observe_power]);
         code.emit(APBCOUT, &[32, 1, 0x0b96, 0x0fff]);
         code.emit(APBCOUT, &[32, 3, 0x3b98, 0xd200, 0]);
-        code.emit(APBCOUT, &[32, 1, 0x1b90, 0x1100]);
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1b90, if low_band { 0x2100 } else { 0x1100 }],
+        );
         code.emit(APBCOUT, &[32, 1, 0x1b9b, if first { 0 } else { 0x8800 }]);
-        code.emit(APBCOUT, &[32, 1, 0x1b91, 0x8000]);
+        code.emit(APBCOUT, &[32, 1, 0x1b91, if low_band { 0 } else { 0x8000 }]);
         code.emit(APBCOUT, &[32, 1, 0x1b92, 0xa000]);
         code.emit(APBCOUT, &decouple);
         if first {
@@ -229,7 +257,9 @@ impl PsgParameters {
                 32,
                 1,
                 0x1b34,
-                if self.standby_high_band {
+                if low_band {
+                    0x5800
+                } else if self.standby_high_band {
                     0x0500
                 } else {
                     0x8500
@@ -243,7 +273,9 @@ impl PsgParameters {
                 32,
                 1,
                 0x1b4d,
-                if self.standby_high_band {
+                if low_band {
+                    0x2e00
+                } else if self.standby_high_band {
                     0x0100
                 } else {
                     0xe100
@@ -251,15 +283,20 @@ impl PsgParameters {
             ],
         );
         code.emit(APBCOUT, &[32, 1, 0x1b43, self.receiver_gain_bits << 8]);
-        code.emit(APBCOUT, &[32, 1, 0x1b4e, 0x0300]);
-        code.emit(APBCOUT, &[32, 1, 0x1b49, 0]);
+        code.emit(
+            APBCOUT,
+            &[32, 1, 0x1b4e, if low_band { 0x1000 } else { 0x0300 }],
+        );
+        code.emit(APBCOUT, &[32, 1, 0x1b49, if low_band { 0x0100 } else { 0 }]);
         code.emit(
             APBCOUT,
             &[
                 32,
                 1,
                 0x1b36,
-                if self.standby_high_band {
+                if low_band {
+                    0x0700
+                } else if self.standby_high_band {
                     0x0600
                 } else {
                     0x0400
@@ -290,13 +327,16 @@ impl PsgParameters {
             code.emit(
                 SETVT,
                 &[
-                    0,
-                    440,
-                    self.temperature as u16,
-                    self.temperature_cutoff as u16,
-                    14,
+                    self.vt.kind,
+                    self.vt.pid,
+                    self.vt.target as u16,
+                    self.vt.cutoff as u16,
+                    self.vt.interlock,
                 ],
             );
+            if let Some(wait) = self.vt.wait {
+                code.emit(WAIT4VT, &[self.vt.interlock, wait]);
+            }
         } else {
             code.mark(Label::SetTemperature);
         }
@@ -328,7 +368,9 @@ impl PsgParameters {
                 Label::StartFid,
             );
         }
-        code.emit(LOCKCHECK, &[14]);
+        if self.lock_interlock != 0 {
+            code.emit(LOCKCHECK, &[self.lock_interlock]);
+        }
     }
 
     fn blank_transmitters(code: &mut Assembler) {

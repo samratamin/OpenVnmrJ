@@ -5,9 +5,9 @@ the familiar VNMR workflow and command language with a modern Rust desktop,
 simple installation, and an open native runtime without Java. The current
 desktop opens and processes archived data in a VNMR-style workspace.
 The default desktop starts no Java or legacy VNMR processes. On macOS and Linux,
-native INOVA acquisition can compile a supported `s2pul` experiment in Rust
-and submit it over the original firmware protocol. The optional reference runtime covers console and workflow
-variants that still need porting.
+native INOVA acquisition compiles supported 1D and 2D experiments in Rust
+and submits them over the original firmware protocol. The optional reference
+runtime covers additional console families and workflows.
 
 ## Run the desktop
 
@@ -82,10 +82,10 @@ extension settings. Use the usual VNMR parameter assignments to edit the recipe.
 The shipped HSQC and zTOCSY archives run with their saved recipes. **F1 method**
 can switch the session to a Fourier-only recipe.
 
-The native path covers complete, hypercomplex phase-paired 2D FIDs with
-Fourier processing in F2, linear prediction or Fourier processing in F1,
-exponential or Gaussian weighting, first-point factors, zero-filling, and
-phased contours. As in the legacy 2D transform, F1 uses the first value of
+The native path covers complete, phase-paired hypercomplex FIDs and
+absolute-value COSY. It offers Fourier processing in F2, linear prediction
+or Fourier processing in F1, exponential, sine-bell and Gaussian weighting,
+first-point factors, zero-filling, and contours. As in the legacy 2D transform, F1 uses the first value of
 arrayed LP parameters. Other indirect quadrature schemes, multidimensional
 file writing, baseline correction, and higher dimensions remain pending. Full
 quadrature comparisons with OpenVnmrJ cover Fourier-only runs, both saved
@@ -113,16 +113,16 @@ Use **Abort** or `aa` to stop the run. **Open Latest FID** retrieves completed d
 including FIDs saved before an abort or connection interruption. **Text Output**
 shows compilation, communication progress, and the persistent log path.
 
-The native compiler covers stock 1D `s2pul`, including saved `d1` or `d2`
-arrays, for the supported two-channel digital INOVA configuration. It handles
-calibrated lock settings, pulse timing, receiver settings, both sample widths, and
-probe-power
-checks. Configuration coverage is limited to the two-channel AP-bus routing
-and hardware options verified against the reference compiler. It reports
-unsupported sequence names or configurations before connecting. Other pulse
-sequences can use **Select Compiled PSG Bundle** in Acquire or
-`go('bundle directory')` with a calibrated `.Code`, `.RTpars`, `procpar`, and
-any compiler-generated `.Tables` or `.RF` files.
+The native compiler supports stock `s2pul` with saved `d1` or `d2` arrays,
+absolute-value COSY, and custom hard-pulse source. The supported two-channel
+digital AP-bus profile covers H1 observation, low-band C13 direct excitation
+with H1 in standby, and Varian or Oxford VT setup. An acquisition with
+`tin='y'` and active `temp` programs the firmware to wait for temperature
+regulation using the saved `vtwait`. The compiler uses the saved pulse,
+receiver and lock calibration and checks probe power. Unsupported sequences
+or configurations report an error before a console connection. Existing
+compiled `.Code`, `.RTpars`, `procpar`, and any `.Tables` or `.RF` files can
+also be submitted using **Select Compiled PSG Bundle** or `go('bundle directory')`.
 
 Run `rustnmrj --inspect-inova-experiment EXPERIMENT VNMR_SYSTEM GLOBALS` to
 compile offline, or `rustnmrj --inspect-inova-bundle DIRECTORY` to validate an
@@ -133,8 +133,9 @@ channels, program downloads, FID return, and abort acknowledgement.
 
 The native transport supports one receiver, full-FID transfers, and fresh,
 non-interleaved runs without host DSP decimation. It accepts ordinary
-cumulative block-size updates. Resume, block-size clearing, sample handling,
-and live qualification remain pending.
+cumulative block-size updates and displays status frames during FID upload.
+Resume acquisition, block-size clearing, automated sample changers and
+physical-console qualification remain pending.
 
 `rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays a captured FID
 stream into a new archive without opening a connection. It reports truncation
@@ -185,12 +186,10 @@ Qualify the live bridge on the actual workstation and console with the
 site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
-The client covers archived traces, phase-paired 2D processing, a subset of MAGICAL,
-instrument profiles and host status, INOVA heartbeat diagnostics and upload replay,
-native INOVA `s2pul` compilation and acquisition, compiled C PSG bundle support,
-and reference acquisition for other console families. Live INOVA qualification,
-additional pulse sequences, full console monitoring, tune/lock/shim and sample handling,
-other multidimensional recipes, and specialized automation remain migration work.
+The migration still needs the full VNMR command and pulse-sequence libraries,
+shaped and decoupled solids acquisition, automated sample handling, tuning,
+additional board configurations, native DDR and Mercury services, and
+qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
 
@@ -226,8 +225,11 @@ insert
 
 Controls use the original INOVA monitor and X-parser. The application checks
 the console's idle state, its installed configuration, and the reported
-values after each batch. The spinner and VT show the requested and measured
-values separately. VT uses the experiment's `vtc` and temperature limits.
+values after each batch. The `nowait` form returns when the change is
+submitted. Use `readhw` for read-back after `nowait`. Ordinary nonzero
+spinner targets require a calibrated limit in Instrument Configuration
+when the firmware supplies none. The spinner and VT show the requested
+and measured values separately. VT uses the experiment's `vtc` and temperature limits.
 Manual eject and insert use the console's eject air and sample sensor.
 Use **Copy Diagnostics** for the log path and the last workstation, hardware,
 and acquisition messages. Hardware requests are also recorded under the
@@ -245,3 +247,24 @@ Use `ft2d` or `wft2d` on the completed archive.
 This path covers absolute-value COSY at `phase=1` on the supported two-channel
 INOVA AP-bus configuration with saturation, steady state, WET, CPMG, and
 explicit arrays disabled.
+
+
+### Custom VNMR pulse source and CM MAS
+
+Put trusted pulse source in `~/vnmrsys/psglib` or the configured
+installation's `psglib` directory. The experiment's `seqfil` selects the
+source by name. Rust parses the `pulsesequence()` body and generates the
+usual INOVA acquisition around supported instructions. The current subset
+covers `status`, `delay`, `hsdelay`, `pulse`, `rgpulse`, numeric `getval`
+expressions, scalar `double` assignments, and standard fixed phases and
+`oph`. See `tests/fixtures/inova/psglib/hostecho.c` for a complete example
+verified against the original C PSG.
+
+For an INOVA with a serial-connected CM MAS controller, set **CM MAS serial
+port** in Instrument Configuration. `sethw('spin',6000)` sets a speed
+within the controller's reported module limit and checks its setpoint.
+`sethw('masOn',0)` starts the rotor and `sethw('masOff',0)` issues the stop
+command. `readhw('spin','spinset')` reports measured and requested speed.
+The hardware log records both readings. The CM controller can be exercised
+independently of a pulse sequence. Automated MAS and pulse-sequence
+coordination still needs qualification.

@@ -6,6 +6,7 @@ mod inova;
 mod instrument;
 mod macro_task;
 mod magic;
+mod mas;
 mod native;
 mod prediction;
 mod psg;
@@ -253,6 +254,7 @@ struct App {
     hardware_task: Option<hardware_task::Task>,
     hardware_snapshot: Option<(inova::control::Snapshot, Instant)>,
     hardware_diagnostics: String,
+    hardware_lock_calibration: BTreeMap<String, f64>,
     report_task: Option<Receiver<Report>>,
     domain: Domain,
     component: Component,
@@ -309,6 +311,7 @@ impl App {
             hardware_task: None,
             hardware_snapshot: None,
             hardware_diagnostics: String::new(),
+            hardware_lock_calibration: BTreeMap::new(),
             report_task: None,
             domain: Domain::Spectrum,
             component: Component::Real,
@@ -540,11 +543,17 @@ impl App {
                             }
                             _ => None,
                         })
+                        .chain(
+                            self.hardware_lock_calibration
+                                .iter()
+                                .map(|(name, value)| (name.clone(), *value)),
+                        )
                         .collect(),
                 }
             };
             self.acquisition_output.clear();
             self.last_error = None;
+            self.hardware_snapshot = None;
             self.inova_job = Some(native_acquisition::Job::start(address, source, folder));
             Ok(format!(
                 "Preparing the native INOVA acquisition at {address}"
@@ -607,6 +616,9 @@ impl App {
         for _ in 0..32 {
             let Some(job) = &self.inova_job else { break };
             match job.progress.try_recv() {
+                Ok(NativeAcquisitionEvent::Status(snapshot)) => {
+                    self.hardware_snapshot = Some((snapshot, Instant::now()));
+                }
                 Ok(NativeAcquisitionEvent::Progress(message)) => {
                     self.append_inova_output(&message);
                 }
@@ -1114,6 +1126,24 @@ impl App {
                                 .desired_width(290.0),
                         );
                         ui.end_row();
+                        ui.label("Spinner limit (Hz)");
+                        ui.add(egui::DragValue::new(&mut self.draft.inova_spinner_limit_hz)
+                            .range(0..=i16::MAX as u16))
+                            .on_hover_text("Set the installed spinner's calibrated limit. Zero uses the firmware limit.");
+                        ui.end_row();
+                        ui.label("CM MAS serial port");
+                        let mut port = self.draft.inova_mas_port.to_string_lossy().into_owned();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut port)
+                                    .hint_text("Optional serial device path")
+                                    .desired_width(290.0),
+                            )
+                            .changed()
+                        {
+                            self.draft.inova_mas_port = port.into();
+                        }
+                        ui.end_row();
                         ui.label("VNMR globals");
                         let mut globals = self.draft.inova_globals.to_string_lossy().into_owned();
                         if ui
@@ -1154,6 +1184,7 @@ impl App {
                             self.profile = self.draft.clone();
                             self.hardware_snapshot = None;
                             self.hardware_diagnostics.clear();
+                            self.hardware_lock_calibration.clear();
                             self.last_error = None;
                             self.notice = Some(format!("Profile saved to {}", path.display()));
                             self.refresh_report();
@@ -1219,6 +1250,10 @@ impl App {
                 });
                 if let Some(status) = self.recent_hardware() {
                     ui.label(format!(
+                        "State {} · FID {} · transients {}",
+                        status.state, status.fid, status.transients
+                    ));
+                    ui.label(format!(
                         "Lock {} · level {}",
                         status.lock_state(),
                         status.lock_level
@@ -1268,6 +1303,20 @@ impl App {
                         }
                         if ui.add_enabled(ready, egui::Button::new("Insert")).clicked() {
                             self.run_command("insert", true);
+                        }
+                        if !self.profile.inova_mas_port.as_os_str().is_empty() {
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Start MAS"))
+                                .clicked()
+                            {
+                                self.run_command("sethw('masOn',0)", true);
+                            }
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Stop MAS"))
+                                .clicked()
+                            {
+                                self.run_command("sethw('masOff',0)", true);
+                            }
                         }
                     });
                 }

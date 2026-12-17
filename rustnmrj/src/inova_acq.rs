@@ -1,5 +1,7 @@
 // Native host-side INOVA acquisition over the original firmware protocol.
-use super::{BROKER_PORT, Channel, connect_channel, read_exact_before, upload};
+use super::{
+    BROKER_PORT, Channel, FRAME_SIZE, connect_channel, control, i32_at, read_exact_before, upload,
+};
 use crate::fid::{Parameters, apply_numeric_overrides};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -39,6 +41,7 @@ pub(crate) struct Job {
 
 pub(crate) enum Event {
     Progress(String),
+    Status(control::Snapshot),
     Complete(Result<Outcome>),
 }
 
@@ -93,7 +96,9 @@ impl Job {
                 }.and_then(|program| {
                     log(format!("Ready to download {} A-code blocks, {} tables, and {} real-time parameter words",
                         program.acodes.len(), program.tables.len(), program.rtpars.len() / 4));
-                    program.run(SocketAddr::from((address, BROKER_PORT)), &folder, &cancellation, &log)
+                    program.run(SocketAddr::from((address, BROKER_PORT)), &folder, &cancellation, &log, &|snapshot| {
+                        let _ = send.send(Event::Status(snapshot));
+                    })
                 });
                 let mut file = &record;
                 let written = match &result {
@@ -195,6 +200,10 @@ impl Program {
             ensure!(sweep > 0.0, "Acquisition sweep width must be positive");
             edits.insert("at".into(), points / (2.0 * sweep));
         }
+        let calibration = ["lockpower", "lockgain", "lockphase", "z0"]
+            .into_iter()
+            .filter_map(|name| edits.remove(name).map(|value| (name, value)))
+            .collect::<Vec<_>>();
         let parameters = apply_numeric_overrides(parameters, &edits)?;
         let params = Parameters::load_bytes(&parameters)?;
         let mut dimensions = BTreeMap::new();
@@ -202,7 +211,7 @@ impl Program {
         let parameters = apply_numeric_overrides(parameters, &dimensions)?;
         let params = Parameters::load_bytes(&parameters)?;
         let layout = upload::Layout::from_parameters(&params)?;
-        let pulse = crate::psg::compile(&params, runtime, globals)?;
+        let pulse = crate::psg::compile(&params, runtime, globals, &calibration)?;
         Ok(Self {
             procpar: parameters,
             layout,
@@ -306,6 +315,7 @@ impl Program {
         save_root: &Path,
         cancel: &AtomicBool,
         log: &impl Fn(String),
+        observe: &impl Fn(control::Snapshot),
     ) -> Result<Outcome> {
         fs::create_dir_all(save_root).context("Create native INOVA data directory")?;
         let staging = tempfile::Builder::new()
@@ -425,6 +435,7 @@ impl Program {
         }
 
         receiver.input.set_read_timeout(Some(RECEIVE_POLL))?;
+        let monitor = control.input.set_nonblocking(true).is_ok();
         let mut reader = AcquisitionInput {
             stream: &mut receiver.input,
             control: &mut control,
@@ -432,8 +443,14 @@ impl Program {
             abort_sent,
             abort_deadline: abort_sent.then(|| Instant::now() + ABORT_ACK_TIMEOUT),
             log,
+            observe,
+            status_frames: monitor.then_some(StatusFrames {
+                bytes: [0; FRAME_SIZE],
+                filled: 0,
+            }),
         };
         let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout, true);
+        reader.drain_status();
         let block_size = self.layout.archive_block_size();
         let (completed, message, failed) = match upload {
             Ok(upload) => {
@@ -519,16 +536,64 @@ fn abort_console(control: &mut Channel, sent: &mut bool, log: &impl Fn(String)) 
     Ok(())
 }
 
-struct AcquisitionInput<'a, F> {
+struct StatusFrames {
+    bytes: [u8; FRAME_SIZE],
+    filled: usize,
+}
+
+impl StatusFrames {
+    fn drain(
+        &mut self,
+        stream: &mut TcpStream,
+        observe: &impl Fn(control::Snapshot),
+    ) -> io::Result<()> {
+        // Limit work here so unsolicited status can never starve FID reads.
+        for _ in 0..16 {
+            match stream.read(&mut self.bytes[self.filled..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => {
+                    self.filled += count;
+                    if self.filled == FRAME_SIZE {
+                        if i32_at(&self.bytes, 0) == 3 {
+                            observe(control::Snapshot::decode(&self.bytes));
+                        }
+                        self.filled = 0;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+struct AcquisitionInput<'a, F, S> {
     stream: &'a mut TcpStream,
     control: &'a mut Channel,
     cancel: &'a AtomicBool,
     abort_sent: bool,
     abort_deadline: Option<Instant>,
     log: &'a F,
+    observe: &'a S,
+    status_frames: Option<StatusFrames>,
 }
 
-impl<F: Fn(String)> Read for AcquisitionInput<'_, F> {
+impl<F: Fn(String), S: Fn(control::Snapshot)> AcquisitionInput<'_, F, S> {
+    fn drain_status(&mut self) {
+        if let Some(frames) = &mut self.status_frames
+            && let Err(error) = frames.drain(&mut self.control.input, self.observe)
+        {
+            self.status_frames = None;
+            (self.log)(format!(
+                "INOVA status stream closed during FID upload: {error}"
+            ));
+        }
+    }
+}
+
+impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.cancel.load(Ordering::Acquire) && !self.abort_sent {
@@ -545,6 +610,7 @@ impl<F: Fn(String)> Read for AcquisitionInput<'_, F> {
                     "The INOVA abort acknowledgement did not arrive",
                 ));
             }
+            self.drain_status();
             match self.stream.read(bytes) {
                 Err(error)
                     if matches!(
@@ -1061,8 +1127,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let cancellation = &cancel;
         let result = thread::scope(|scope| {
-            let run =
-                scope.spawn(|| program.run(address, destination.path(), cancellation, &|_| {}));
+            let run = scope
+                .spawn(|| program.run(address, destination.path(), cancellation, &|_| {}, &|_| {}));
             if scenario == Scenario::Abort {
                 first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
                 cancel.store(true, Ordering::Release);
@@ -1171,6 +1237,40 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_lock_settings_are_compiled_without_editing_the_site_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let settings = root.join("global");
+        let before = fs::read(&settings).unwrap();
+        let program = Program::from_experiment(
+            &root.join("s2pul.par/procpar"),
+            &root,
+            &settings,
+            BTreeMap::from([("lockpower".into(), 34.0), ("z0".into(), -100.0)]),
+        )
+        .unwrap();
+        assert!(program.acodes[0].windows(6).any(|window| {
+            window
+                == [
+                    405u16.to_be_bytes(),
+                    1u16.to_be_bytes(),
+                    34u16.to_be_bytes(),
+                ]
+                .concat()
+        }));
+        assert!(program.acodes[0].windows(8).any(|window| {
+            window
+                == [
+                    414u16.to_be_bytes(),
+                    2u16.to_be_bytes(),
+                    9u16.to_be_bytes(),
+                    (-100i16).to_be_bytes(),
+                ]
+                .concat()
+        }));
+        assert_eq!(fs::read(&settings).unwrap(), before);
+    }
+
+    #[test]
     fn saved_cosy_compiles_acquires_and_processes_without_a_bundle() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         let fixture = root.join("COSY.par");
@@ -1196,6 +1296,29 @@ mod tests {
                 .unwrap();
         assert!(spectrum.f1.count >= 3);
         assert!(spectrum.f2.count >= 64);
+    }
+
+    #[test]
+    fn saved_custom_and_carbon_experiments_acquire_without_bundles() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        for (name, sequence, nucleus) in [
+            ("hostecho.par", "hostecho", "H1"),
+            ("13C-direct.par", "s2pul", "C13"),
+        ] {
+            let fixture = root.join(name);
+            let program = Program::from_experiment(
+                &fixture.join("procpar"),
+                &root,
+                &root.join("global"),
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let expected = Program::open(&fixture).unwrap();
+            let (_destination, dataset) = acquire_reference(program, expected);
+            assert_eq!(dataset.header.trace_count(), 1);
+            assert_eq!(dataset.params.text("seqfil"), Some(sequence));
+            assert_eq!(dataset.params.text("tn"), Some(nucleus));
+        }
     }
 
     fn acquire_reference(program: Program, expected: Program) -> (tempfile::TempDir, Dataset) {
@@ -1267,6 +1390,14 @@ mod tests {
                 &acode[..8],
                 &[ACODE_STATUS.to_be_bytes(), DOWNLOAD_COMPLETE.to_be_bytes()].concat()
             );
+            heartbeat[4..8].copy_from_slice(&4_i32.to_be_bytes());
+            heartbeat[8..12].copy_from_slice(&1_i32.to_be_bytes());
+            heartbeat[78..80].copy_from_slice(&20_i16.to_be_bytes());
+            status.write_all(&heartbeat[..19]).unwrap();
+            status.write_all(&heartbeat[19..]).unwrap();
+            // Command and FID channels are independent. Keep this test of
+            // unsolicited telemetry ordered before the one-FID test may end.
+            thread::sleep(Duration::from_millis(50));
             let samples = expected.layout.samples();
             let bytes = samples * 4;
             let mut data = vec![0; bytes as usize];
@@ -1280,15 +1411,22 @@ mod tests {
             }
         });
         let destination = tempfile::tempdir().unwrap();
+        let received_status = std::sync::Mutex::new(false);
         let outcome = program
             .run(
                 address,
                 destination.path(),
                 &AtomicBool::new(false),
                 &|_| {},
+                &|snapshot| {
+                    assert_eq!(snapshot.fid, 1);
+                    assert_eq!(snapshot.transients, 4);
+                    *received_status.lock().unwrap() = true;
+                },
             )
             .unwrap();
         simulator.join().unwrap();
+        assert!(*received_status.lock().unwrap());
         let dataset = Dataset::open(&outcome.archive.unwrap()).unwrap();
         (destination, dataset)
     }

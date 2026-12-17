@@ -13,3 +13,10 @@ test-only C build, optional Chempack helpers for purge, saturation, steady
 state and CPMG were replaced by abort stubs. Those branches were disabled in
 the saved parameters. The reference compares all three A-code blocks,
 including the odd-increment phase change, and both firmware data tables.
+
+
+`13C-direct.par` records the original low-band observe and high-band H1
+standby routing for a one-pulse carbon experiment. `hostecho.par` records the
+same C compiler's output for the custom source in `psglib/hostecho.c`.
+`vt-oxford` records an active 30.1 °C target with a 45-second regulation
+timeout and hard VT interlock on the Oxford configuration.

@@ -29,9 +29,10 @@ included experiment, binary asset, or vendor device has been validated.
   DDR console connection.
 - `src/vnmr/go.c` and `src/vnmr/acqfuncs.c` implement native VNMR submission
   and abort. `src/psg` and `src/psglib` define the original pulse compiler and
-  sequence programs. RustNMRJ compiles supported `s2pul` recipes from saved
-  parameters and console calibration, accepts compiled bundles for other
-  sequences, and writes returned VNMR data through the original INOVA protocol.
+  sequence programs. RustNMRJ compiles supported `s2pul`, COSY, and custom
+  hard-pulse source from saved parameters and console calibration. It accepts
+  compiled bundles and writes returned VNMR data through the INOVA protocol.
+  Its console controls use the firmware X-parser and the CM MAS serial protocol.
   The optional bridge retains `Vnmrbg -mback` for the reference console paths.
 - `src/vnmr/data.h` defines VNMR file and block layout. Raw FIDs use
   interleaved samples even in files whose complex status bit is absent.
