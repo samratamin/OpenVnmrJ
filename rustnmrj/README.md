@@ -162,9 +162,12 @@ bundle is no longer required.
 
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.
-- Stock H1 `COSY` and `DQCOSY` support absolute-value acquisition
-  (`phase=1`) with one indirect axis, stock phase tables, and TPPI
-  correction. The saved FIDs use the existing VNMR 2D workflow.
+- Stock H1 `COSY` supports absolute-value acquisition at `phase=1`.
+  `DQCOSY` supports phase-sensitive `phase=1,2` and `array='phase'`.
+  Both use one indirect dimension, stock phase tables, and TPPI
+  correction. These paths use the pulse programs with optional gradient,
+  saturation, WET, and CPMG preparation disabled. Use `wft2da` on the
+  completed DQCOSY archive to apply its saved F1 coefficients.
 - Custom H1 `pulsesequence()` source supports status blocks, delays, hard
   and `.RF`-shaped observe pulses, fixed phases or `oph`, `obspwrf`,
   and scalar C expressions, variables, branches, and bounded loops.
@@ -194,8 +197,8 @@ The RTPS simulator compares all six controller payloads and the custom
 observe and solids decoupler waveforms with original NVPSG output. It tests
 cancellation during transfer before starting firmware execution and the
 firmware's controller-tagged abort acknowledgement during COSY and DQCOSY.
-An abort after the first FID retains that FID. A separate complete COSY
-run tests native 2D processing. Acquisition writes require loopback.
+An abort after the first FID retains that FID. Complete COSY and DQCOSY
+runs test native 2D processing. Acquisition writes require loopback.
 
 ### Mercury-VX and Mercuryplus
 

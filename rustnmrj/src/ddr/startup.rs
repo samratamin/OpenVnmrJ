@@ -66,7 +66,6 @@ impl Startup {
             params.text("rfchannel").is_none_or(|v| v == "12")
                 && params.text("rcvrs").is_none_or(|v| v == "y")
                 && params.text("il").is_none_or(|v| v == "n")
-                && params.text("array").is_none_or(str::is_empty)
                 && params
                     .text("hs")
                     .is_none_or(|v| v.bytes().all(|x| x == b'n'))
@@ -347,7 +346,7 @@ impl Startup {
         Ok(Record::from_words(2, 0, fifo.code))
     }
 
-    pub fn low_core(&self, scan: Scan, elements: u32, tppi: u32) -> Record {
+    pub fn low_core(&self, scan: Scan, increments: u32, tppi: u32) -> Record {
         // nvpsg/lc.h. Acqparams has 93 words, followed by the autodata
         // structure initialized with the original acquisition sentinels.
         let mut words = vec![0; 104];
@@ -359,7 +358,7 @@ impl Startup {
             (12, 4),
             (14, scan.active_bs),
             (18, scan.phase_cycle),
-            (23, elements - 1),
+            (23, increments - 1),
             (27, 1),
             (28, 2),
             (29, 3),

@@ -32,6 +32,8 @@ The compatibility test for the legacy bundle inspection command uses
 - `400mr-cosy-native.par` and `400mr-cosy-five.par` cover three and five
   indirect increments. `400mr-dqcosy.par` covers four indirect increments,
   the DQCOSY pulse-delay correction, and an odd final TPPI increment.
+  `400mr-dqcosy-states.par` covers both phase settings for each increment
+  and verifies the native 2D transform with the saved F1 coefficients.
 - `400mr-hostecho.par`, `400mr-hostshape.par`, and `400mr-hostloop.par`
   come from the source in `psglib` and applicable waveform in `shapelib`.
   The loop fixture covers scalar C declarations, a branch, and repeated

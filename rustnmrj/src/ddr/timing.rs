@@ -103,6 +103,10 @@ impl Program {
         })?;
         let calibrated_params = Parameters::load_bytes(&program.procpar)?;
         let sequence = Sequence::open(&params, runtime)?;
+        ensure!(
+            sequence.phases() == 1,
+            "Use --inspect-mr-site for phase-paired 400-MR sequences"
+        );
         let count = sequence.count();
         if count > 1 {
             let dimensions =
@@ -831,6 +835,7 @@ mod tests {
             "400mr-site-edited.par",
             "400mr-hahnecho1d.par",
             "400mr-dqcosy.par",
+            "400mr-dqcosy-states.par",
             "400mr-hostloop.par",
             "400mr-s2pul-mixed.par",
             "400mr-s2pul-long.par",

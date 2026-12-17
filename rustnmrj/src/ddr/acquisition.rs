@@ -1202,6 +1202,7 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostshape.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostloop.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-dqcosy-states.par"),
             (0, ConsoleFamily::Mr, true, "400mr-dqcosy.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hahnecho1d.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
@@ -1219,6 +1220,7 @@ mod tests {
                     "400mr-cosy.par" => (128, 3),
                     "400mr-cosy-five.par" => (1024, 5),
                     "400mr-dqcosy.par" => (1024, 4),
+                    "400mr-dqcosy-states.par" => (1024, 8),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
@@ -1612,7 +1614,11 @@ mod tests {
                 let spectrum = crate::two_d::transform(
                     &dataset,
                     &dataset.params,
-                    &crate::two_d::Options::default(),
+                    &crate::two_d::Options {
+                        weighted: true,
+                        archive_coefficients: true,
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
                 assert!(spectrum.f1.count >= 3);

@@ -46,6 +46,7 @@ impl Program {
             "Use H1 observe for liquid/custom sequences or C13 observe with H1 decoupling for stock solids"
         );
         let count = sequence.count();
+        let phases = sequence.phases();
         if count > 1 {
             let mut changes = BTreeMap::new();
             for name in ["arraydim", "acqcycles"] {
@@ -62,7 +63,8 @@ impl Program {
         } else {
             ensure!(
                 params.number("ni").unwrap_or_default() <= 1.0
-                    && params.number("arraydim").unwrap_or(1.0) == 1.0,
+                    && params.number("arraydim").unwrap_or(1.0) == 1.0
+                    && params.text("array").is_none_or(str::is_empty),
                 "This native 400-MR sequence accepts a single unarrayed experiment"
             );
         }
@@ -70,7 +72,7 @@ impl Program {
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
         let mut waveforms = patterns.into_records();
-        let low_core = startup.low_core(scan, count, sequence.final_tppi());
+        let low_core = startup.low_core(scan, count / phases, sequence.final_tppi());
         let mut controllers = BTreeMap::new();
         let mut used = 0;
         for node in CONTROLLERS {
@@ -85,7 +87,9 @@ impl Program {
             }
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
-                let words = scan_words(&startup, node, scan, number, count, element)
+                let indirect = (count > 1 && (number - 1).is_multiple_of(phases))
+                    .then_some((number - 1) / phases);
+                let words = scan_words(&startup, node, scan, number, count, indirect, element)
                     .with_context(|| format!("Compile 400-MR controller {node}, FID {number}"))?;
                 records.push(Record::from_words(2, number, words));
             }
@@ -131,13 +135,14 @@ fn scan_words(
     scan: Scan,
     number: u32,
     count: u32,
+    indirect: Option<u32>,
     element: &Element,
 ) -> Result<Vec<u32>> {
     const ENDIFZERO: u32 = 0xacd0_0089;
     const END_PARSE: u32 = 0xacd0_00cc;
     let mut fifo = Fifo::default();
-    if count > 1 {
-        fifo.code.extend([RTINIT, number - 1, ID2]);
+    if let Some(increment) = indirect {
+        fifo.code.extend([RTINIT, increment, ID2]);
     }
     if number == 1 {
         fifo.code.extend(sync(node));

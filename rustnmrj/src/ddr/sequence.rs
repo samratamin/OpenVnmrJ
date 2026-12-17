@@ -18,6 +18,7 @@ pub(super) struct Cosy {
     sweep: f64,
     multiplier: f64,
     double_quantum: bool,
+    phases: u32,
 }
 
 pub(super) struct Element {
@@ -68,7 +69,14 @@ impl Sequence {
 
     pub fn count(&self) -> u32 {
         match self {
-            Self::Cosy(cosy) => cosy.increments,
+            Self::Cosy(cosy) => cosy.increments * cosy.phases,
+            _ => 1,
+        }
+    }
+
+    pub fn phases(&self) -> u32 {
+        match self {
+            Self::Cosy(cosy) => cosy.phases,
             _ => 1,
         }
     }
@@ -144,7 +152,15 @@ impl Sequence {
                     "400-MR COSY second pulse must be 1–100 µs"
                 );
                 for increment in 0..cosy.increments {
-                    elements.push(cosy.element(increment, scan, pulse_seconds, second_width)?);
+                    for phase in 0..cosy.phases {
+                        elements.push(cosy.element(
+                            increment,
+                            phase == 1,
+                            scan,
+                            pulse_seconds,
+                            second_width,
+                        )?);
+                    }
                 }
             }
             Self::Onepul => elements.push(Element {
@@ -239,16 +255,18 @@ impl Cosy {
                 "Native 400-MR COSY requires {flag} to be off"
             );
         }
+        let phases = match (params.text("array"), params.values("phase")) {
+            (Some(""), Some(phase)) if phase == ["1"] => 1,
+            (Some("phase"), Some(phase)) if double_quantum && phase == ["1", "2"] => 2,
+            _ => {
+                anyhow::bail!("Use phase=1 for absolute-value COSY or paired phase=1,2 for DQCOSY")
+            }
+        };
         ensure!(
-            params.number("phase") == Some(1.0)
-                && params
-                    .values("phase")
-                    .is_some_and(|values| values.len() == 1)
-                && params.text("array") == Some("")
-                && ["ni2", "ni3", "ss2"]
-                    .iter()
-                    .all(|name| params.number(name).unwrap_or(0.0) == 0.0),
-            "400-MR COSY requires phase=1 and a single indirect dimension without extra arrays"
+            ["ni2", "ni3", "ss2"]
+                .iter()
+                .all(|name| params.number(name).unwrap_or_default() == 0.0),
+            "400-MR COSY requires a single indirect dimension"
         );
         let bounded = |name, low, high| -> Result<f64> {
             let value = params
@@ -281,6 +299,7 @@ impl Cosy {
                 bounded("cmult", 0.01, 10.0)?
             },
             double_quantum,
+            phases,
         })
     }
 
@@ -289,7 +308,14 @@ impl Cosy {
         ((d2 * self.sweep + 0.5) as u32 % 2) * 2
     }
 
-    fn element(&self, increment: u32, scan: Scan, pw: f64, second_width: u64) -> Result<Element> {
+    fn element(
+        &self,
+        increment: u32,
+        quadrature: bool,
+        scan: Scan,
+        pw: f64,
+        second_width: u64,
+    ) -> Result<Element> {
         let d2 = self.start + f64::from(increment) / self.sweep;
         let tppi = self.tppi(increment);
         let mut events = vec![Event::Delay(delay_ticks(50e-6)), Event::Delay(scan.d1)];
@@ -326,13 +352,13 @@ impl Cosy {
         }
         Ok(Element {
             events,
-            phase_code: cosy_phase_code(tppi, self.double_quantum),
+            phase_code: cosy_phase_code(tppi, self.double_quantum, quadrature),
             solid: None,
         })
     }
 }
 
-fn cosy_phase_code(tppi: u32, double_quantum: bool) -> Vec<u32> {
+fn cosy_phase_code(tppi: u32, double_quantum: bool, quadrature: bool) -> Vec<u32> {
     // COSY.c, nvpsg/aptable.c and lc.h. Code for assign, getelem, and
     // the TPPI correction is broadcast to every controller.
     const RT2OP: u32 = 0xacd0_0065;
@@ -385,6 +411,11 @@ fn cosy_phase_code(tppi: u32, double_quantum: bool) -> Vec<u32> {
     }
     for src in [V18, V19] {
         code.extend([RT3OP, ADD, PHASE_OPH, src, PHASE_OPH]);
+    }
+    if quadrature {
+        const RT1OP: u32 = 0xacd0_0064;
+        const INCR: u32 = 2;
+        code.extend([RT1OP, INCR, V1, RT1OP, INCR, V6]);
     }
     code.extend([RTINIT, tppi, V10]);
     for dst in [V1, if double_quantum { V6 } else { V4 }, PHASE_OPH] {

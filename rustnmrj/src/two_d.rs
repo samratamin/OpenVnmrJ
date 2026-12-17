@@ -58,7 +58,10 @@ impl FrequencyAxis {
             .or_else(|| {
                 if indirect
                     && (params.text("refsource1") == Some("sfrq")
-                        || matches!(params.text("seqfil"), Some("COSY" | "cosy")))
+                        || matches!(
+                            params.text("seqfil"),
+                            Some("COSY" | "cosy" | "DQCOSY" | "dqcosy")
+                        ))
                 {
                     params.number("sfrq")
                 } else {
