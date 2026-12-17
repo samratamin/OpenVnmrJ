@@ -5,9 +5,10 @@ the familiar VNMR workflow and command language with a modern Rust desktop,
 simple installation, and an open native runtime without Java. The current
 desktop opens and processes archived data in a VNMR-style workspace.
 The default desktop starts no Java or legacy VNMR processes. On macOS and Linux,
-native INOVA acquisition compiles supported 1D and 2D experiments in Rust
-and submits them over the original firmware protocol. The optional reference
-runtime covers additional console families and workflows.
+Rust compiles supported INOVA experiments and exercises the original firmware
+protocols for INOVA, 400-MR, DDR, and Mercury-VX / Mercuryplus. The native
+control paths are currently limited to loopback simulators. A physical console
+can be queried for status.
 
 ## Run the desktop
 
@@ -95,7 +96,7 @@ forward-LP recipes, and backward and autoregressive HSQC runs.
 
 On macOS or Linux, choose **INOVA** under **Tools → Instrument Configuration**
 and enter the console's IPv4 address. On a Linux host provisioned with setNIC,
-a blank address uses the installed INOVA subnet. **Test INOVA heartbeat**
+a blank address uses the installed INOVA subnet. **Test console heartbeat**
 checks the firmware connection. A running Expproc can own the experiment
 channel, which the broker reports as occupied.
 
@@ -114,12 +115,14 @@ including FIDs saved before an abort or connection interruption. **Text Output**
 shows compilation, communication progress, and the persistent log path.
 
 The native compiler supports stock `s2pul` with saved `d1` or `d2` arrays,
-absolute-value COSY, and custom hard-pulse source. The supported two-channel
+absolute-value COSY, and custom hard and shaped pulses. The supported two-channel
 digital AP-bus profile covers H1 observation, low-band C13 direct excitation
 with H1 in standby, and Varian or Oxford VT setup. An acquisition with
 `tin='y'` and active `temp` programs the firmware to wait for temperature
 regulation using the saved `vtwait`. The compiler uses the saved pulse,
-receiver and lock calibration and checks probe power. Unsupported sequences
+receiver and lock calibration. It enforces active channel-specific
+`maxattench1` and `maxattench2` limits using the physical RF mapping, and
+checks RF heating against the original probe model. Unsupported sequences
 or configurations report an error before a console connection. Existing
 compiled `.Code`, `.RTpars`, `procpar`, and any `.Tables` or `.RF` files can
 also be submitted using **Select Compiled PSG Bundle** or `go('bundle directory')`.
@@ -140,6 +143,43 @@ physical-console qualification remain pending.
 `rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays a captured FID
 stream into a new archive without opening a connection. It reports truncation
 and publishes the archive after decoding the expected FIDs.
+
+### 400-MR and DDR
+
+Select **400-MR / 400-MR DD2** or **DDR / VNMRS / DD2** and enter the IPv4
+address assigned to the workstation's console-network interface. **Read DDS
+console status** reports the firmware family, probe, lock, spin, temperature,
+and detected failure stage. The equivalent CLI is
+`rustnmrj --probe-dds HOST_INTERFACE_IPV4`. Native DDS uses domain 0 and the
+firmware's existing monitor, controller-download, and FID-upload topics.
+
+For simulator runs, `go('bundle directory')` accepts the original
+`.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
+`.pat.*` files alongside `procpar`. The controller set must match discovery.
+The prepared experiment must fit its resident named buffers and use one DDR
+receiver with fresh, non-interleaved acquisition. `aa` waits for a terminal
+firmware packet and retains complete FIDs. The desktop displays the native
+status and writes download and receiver diagnostics to the acquisition log.
+
+### Mercury-VX and Mercuryplus
+
+The Mercury-VX / Mercuryplus profile speaks the original TCP broker and
+firmware acquisition protocol. Use **Test console heartbeat** to verify the
+broker. For a simulator acquisition, supply the original Mercury PSG
+`.Code`, `.RTpars`, `procpar`, and optional `.Tables` and `.RF` files using
+`go('bundle directory')` or **Select Compiled PSG Bundle**. The loader checks
+the Mercury interpreter revision and real-time table before downloading. The
+earliest Mercury/Acqproc systems require a separate transport.
+
+### Hardware qualification
+
+Native `go`, `aa`, and hardware writes are exercised with simulators on a
+loopback address. Physical console queries are available for connection and
+status diagnostics. The native paths have yet to be qualified against a
+physical console and probe. Compare against the site's original VNMR run
+before enabling hardware writes, including the RF channel mapping, calibrated
+power, pulse timing, decoupling duty cycle, and RF shutdown on abort.
+[Agilent VnmrJ pulse-programming reference](https://www.agilent.com/Library/usermanuals/Public/0199937900a.pdf#page=73)
 
 ## Test the Linux reference acquisition adapter
 
@@ -187,8 +227,8 @@ site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
-shaped and decoupled solids acquisition, automated sample handling, tuning,
-additional board configurations, native DDR and Mercury services, and
+native compilation for 400-MR/DDR and Mercury, further solids sequences,
+automated sample handling, tuning, additional board configurations, and
 qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
@@ -257,18 +297,19 @@ Put trusted pulse source in `~/vnmrsys/psglib` or the configured
 installation's `psglib` directory. The experiment's `seqfil` selects the
 source by name. Rust parses the `pulsesequence()` body and generates the
 usual INOVA acquisition around supported instructions. The current subset
-covers `status`, `delay`, `hsdelay`, `pulse`, `rgpulse`, numeric `getval`
-expressions, scalar `double` assignments, and standard fixed phases and
-`oph`. See `tests/fixtures/inova/psglib/hostecho.c` for a complete example
-verified against the original C PSG.
+covers `status`, `delay`, `hsdelay`, `pulse`, `rgpulse`, `shaped_pulse`,
+numeric `getval` expressions, scalar `double` assignments, fixed phases and
+`oph`. Shaped pulses use a named `.RF` file from the user or installation
+`shapelib` and the first physical waveform generator. The C PSG fixtures
+include `hostecho`, `hostshape`, and carbon `s2pul` with proton CW
+decoupling (`dm='nny'`, `dmm='c'`).
 
 For an INOVA with a serial-connected CM MAS controller, set **CM MAS serial
 port** in Instrument Configuration. `sethw('spin',6000)` sets a speed
 within the controller's reported module limit and checks its setpoint.
 `sethw('masOn',0)` starts the rotor and `sethw('masOff',0)` issues the stop
-command. `readhw('spin','spinset')` reports measured and requested speed.
-The hardware log records both readings. The CM controller can be exercised
-independently of a pulse sequence. With the site's `spintype='mas'` setting,
+command in the serial simulator. `readhw('spin','spinset')` reports the
+measured and requested speed. The hardware log records both readings. With the site's `spintype='mas'` setting,
 the pulse compiler leaves spinning to the CM controller as the original PSG
 does. Automatic coordination of MAS start and stop with an experiment remains
 pending.

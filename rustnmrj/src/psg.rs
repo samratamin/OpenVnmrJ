@@ -1,10 +1,11 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native PSG for unshaped, single-receiver pulse sequences on INOVA.
+//! Native PSG for single-receiver pulse sequences on INOVA.
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
 mod custom;
 mod emit;
+mod waveform;
 
 use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};
@@ -42,6 +43,7 @@ pub(crate) struct CompiledPulse {
     pub acodes: Vec<Vec<u8>>,
     pub rtpars: Vec<u8>,
     pub tables: Vec<Vec<u8>>,
+    pub waveform: Option<Vec<u8>>,
 }
 
 struct LockCalibration {
@@ -201,6 +203,7 @@ struct PsgParameters {
     standby_high_band: bool,
     observe_power: u16,
     decoupler_power: u16,
+    cw_decoupling: bool,
     gain: u16,
     receiver_gain_bits: u16,
     receiver_filter: u16,
@@ -234,7 +237,7 @@ pub(crate) fn compile(
     let sequence = Sequence::read(params, runtime, &conpar, &globals)?;
     let delays = array_delays(params, &sequence)?;
     let recipe = PsgParameters::read(params, &conpar, &globals, &table, delays.len() as u32)?;
-    recipe.compile(&sequence, params, &delays)
+    recipe.compile(&sequence, params, &delays, runtime)
 }
 
 // Unarrayed acquisition uses the first saved value. This path also
@@ -389,7 +392,7 @@ impl PsgParameters {
         for (name, expected) in [("cp", "y"), ("dmm", "c"), ("homo", "n"), ("il", "n")] {
             require_text(params, name, expected)?;
         }
-        for name in ["dm", "hs", "alock", "wshim", "hdwshim", "load", "xm"] {
+        for name in ["hs", "alock", "wshim", "hdwshim", "load", "xm"] {
             ensure!(
                 params
                     .text(name)
@@ -515,6 +518,41 @@ impl PsgParameters {
         let pulse = |name| bounded(params, name, 0.0, 1_000_000.0).map(|value| value * 1e-6);
         let observe_power = integer(params, "tpwr", 0, 63)? as u16;
         let decoupler_power = integer(params, "dpwr", 0, 63)? as u16;
+        let (observe_channel, decoupler_channel) = if observe_on_second { (2, 1) } else { (1, 2) };
+        for (channel, name, power) in [
+            (observe_channel, "tpwr", observe_power),
+            (decoupler_channel, "dpwr", decoupler_power),
+        ] {
+            let limit_name = format!("maxattench{channel}");
+            if globals.is_active(&limit_name) {
+                let limit = globals
+                    .number(&limit_name)
+                    .with_context(|| format!("Invalid {limit_name} calibration"))?;
+                ensure!(
+                    limit.is_finite() && f64::from(power) <= limit,
+                    "{name}={power} exceeds the active {limit_name}={limit} limit on physical RF channel {channel}"
+                );
+            }
+        }
+        let cw_decoupling = match params
+            .text("dm")
+            .unwrap_or("n")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            flags if flags.bytes().all(|flag| flag == b'n') => false,
+            "nny"
+                if params.text("seqfil") == Some("s2pul")
+                    && observe_low_band
+                    && standby_high_band
+                    && params.text("dn") == Some("H1") =>
+            {
+                true
+            }
+            _ => bail!(
+                "Native INOVA CW decoupling supports C13 s2pul with dn='H1', dm='nny' and dmm='c'"
+            ),
+        };
         let [p1, pw, rof1, rof2] = [pulse("p1")?, pulse("pw")?, pulse("rof1")?, pulse("rof2")?];
         Ok(Self {
             points,
@@ -531,6 +569,7 @@ impl PsgParameters {
             standby_high_band,
             observe_power: (observe_power + 16) << 9,
             decoupler_power: (decoupler_power + 16) << 9,
+            cw_decoupling,
             gain,
             receiver_gain_bits: receiver_gain_bits(gain),
             receiver_filter: (fb / (bandwidth.0 / 256.0) - 1.0).round() as u16,
@@ -604,6 +643,29 @@ impl LockCalibration {
     }
 }
 
+// Apply the INOVA probe model from miscfuncs.c across scans, using the
+// shortest programmed recovery and the native acquisition decoupler limit.
+fn check_cw_power(power: u16, on: f64, off: f64, scans: u64) -> Result<()> {
+    ensure!(
+        power <= 49,
+        "INOVA acquisition decoupler power exceeds 49 dB"
+    );
+    let watts = 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
+    let attenuation = |duration: f64| 10_f64.powf(-duration / 10.0);
+    let steps = (on / 0.2).floor();
+    let tail = on - steps * 0.2;
+    let per_step = attenuation(0.2);
+    let added =
+        watts * (0.2 * (1.0 - per_step.powf(steps)) / (1.0 - per_step) * attenuation(tail) + tail);
+    let ln_decay = -(on + off) * std::f64::consts::LN_10 / 10.0;
+    let energy = added * (ln_decay * scans as f64).exp_m1() / ln_decay.exp_m1();
+    ensure!(
+        energy <= 15.0,
+        "INOVA probe power limit exceeded at dpwr={power} for {on:.4} s per scan"
+    );
+    Ok(())
+}
+
 // Probe model from miscfuncs.c. An RF event adds energy, and energy
 // decays exponentially during both RF events and intervening delays.
 fn check_probe_power(power: u16, pulses: &[(f64, f64)]) -> Result<()> {
@@ -668,6 +730,38 @@ fn integer(params: &Parameters, name: &str, min: u32, max: u32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rf_limits_follow_the_physical_channel_mapping() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let params = Parameters::open(&root.join("13C-cw.par/procpar")).unwrap();
+        let system = Parameters::open(&root.join("conpar")).unwrap();
+        let mut globals = Parameters::open(&root.join("global")).unwrap();
+        let lock = fs::read_to_string(root.join("nuctables/lockfreqtab")).unwrap();
+        globals.set("maxattench2", "17".into());
+        globals.set_active("maxattench2", true);
+        let error = match PsgParameters::read(&params, &system, &globals, &lock, 1) {
+            Ok(_) => panic!("An active channel power limit was ignored"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("dpwr=18"));
+        assert!(error.to_string().contains("physical RF channel 2"));
+        globals.set_active("maxattench2", false);
+        assert!(PsgParameters::read(&params, &system, &globals, &lock, 1).is_ok());
+
+        let mut swapped = Parameters::open(&root.join("COSY.par/procpar")).unwrap();
+        swapped.set("dn", "C13".into());
+        swapped.set("rfband", "cc".into());
+        swapped.set("dfrq", "125.7".into());
+        globals.set("maxattench2", "1".into());
+        globals.set_active("maxattench2", true);
+        let error = match PsgParameters::read(&swapped, &system, &globals, &lock, 3) {
+            Ok(_) => panic!("The observe-channel limit followed the wrong RF channel"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("tpwr="), "{error:#}");
+        assert!(error.to_string().contains("physical RF channel 2"));
+    }
 
     #[test]
     fn s2pul_matches_the_c_psg_byte_for_byte() {
@@ -796,6 +890,7 @@ mod tests {
             &Sequence::S2pul,
             &parameters,
             &array_delays(&parameters, &Sequence::S2pul).unwrap(),
+            &root,
         )
         .unwrap();
         let code = fs::read(reference.join("run.Code")).unwrap();
@@ -840,6 +935,7 @@ mod tests {
                 &Sequence::S2pul,
                 &params,
                 &array_delays(&params, &Sequence::S2pul).unwrap(),
+                &root,
             )
             .unwrap();
         params.set("spin", "6000".into());
@@ -851,6 +947,7 @@ mod tests {
                 &Sequence::S2pul,
                 &params,
                 &array_delays(&params, &Sequence::S2pul).unwrap(),
+                &root,
             )
             .unwrap();
         assert_eq!(plain.acodes, mas.acodes);

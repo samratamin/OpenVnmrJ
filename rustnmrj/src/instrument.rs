@@ -15,26 +15,43 @@ pub enum ConsoleFamily {
     Offline,
     Inova,
     Mercury,
+    Mr,
     Ddr,
 }
 
 impl ConsoleFamily {
-    pub const ALL: [Self; 4] = [Self::Offline, Self::Inova, Self::Mercury, Self::Ddr];
+    pub const ALL: [Self; 5] = [
+        Self::Offline,
+        Self::Mr,
+        Self::Ddr,
+        Self::Inova,
+        Self::Mercury,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Offline => "Offline viewer",
             Self::Inova => "INOVA",
-            Self::Mercury => "Mercury",
+            Self::Mercury => "Mercury-VX / Mercuryplus",
+            Self::Mr => "400-MR / 400-MR DD2",
             Self::Ddr => "DDR / VNMRS / DD2",
         }
+    }
+
+    pub(crate) fn uses_tcp_broker(self) -> bool {
+        matches!(self, Self::Inova | Self::Mercury)
+    }
+
+    pub(crate) fn is_dds(self) -> bool {
+        matches!(self, Self::Mr | Self::Ddr)
     }
 
     fn installed(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
             "inova" => Some(Self::Inova),
-            "ddr" | "vnmrs" | "dd2" | "propulse" | "400mr" => Some(Self::Ddr),
+            "mr" | "400mr" | "mr400" | "400mrdd2" | "mr400dd2" | "400-mr" => Some(Self::Mr),
+            "ddr" | "vnmrs" | "vnmr s" | "vnmrsdd2" | "dd2" | "propulse" => Some(Self::Ddr),
             name if name.starts_with("merc") => Some(Self::Mercury),
             _ => None,
         }
@@ -99,8 +116,17 @@ impl Profile {
 
     pub fn detect(&self) -> Result<Self> {
         let installed = read_setting(self, "CONSOLE")?;
-        let console = ConsoleFamily::installed(&installed)
+        let mut console = ConsoleFamily::installed(&installed)
             .with_context(|| format!("Unrecognized installed console {installed}"))?;
+        if console == ConsoleFamily::Ddr
+            && crate::fid::Parameters::open(&self.runtime.join("conpar")).is_ok_and(|params| {
+                params
+                    .text("consoletype")
+                    .is_some_and(|kind| matches!(kind, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
+            })
+        {
+            console = ConsoleFamily::Mr;
+        }
         let interface = read_setting(self, "CONSOLE_NIC").unwrap_or_default();
         let host_ip = read_setting(self, "CONSOLE_IP")
             .map(|subnet| format!("{subnet}.1"))
@@ -119,20 +145,36 @@ impl Profile {
         Ok(detected)
     }
 
-    pub fn inova_target(&self) -> Result<std::net::Ipv4Addr> {
+    pub fn tcp_console_target(&self) -> Result<std::net::Ipv4Addr> {
         ensure!(
-            self.console == ConsoleFamily::Inova,
-            "Choose and save an INOVA profile first"
+            self.console.uses_tcp_broker(),
+            "Choose and save an INOVA or Mercury-VX / Mercuryplus profile first"
         );
         if !self.inova_address.is_empty() {
             return self
                 .inova_address
                 .parse()
-                .context("Use a valid INOVA console IPv4 address");
+                .context("Use a valid console IPv4 address");
         }
         check_host(self)?;
         let subnet = read_setting(self, "CONSOLE_IP")?;
         Ok(format!("{subnet}.2").parse()?)
+    }
+
+    pub(crate) fn dds_interface(&self) -> Result<std::net::Ipv4Addr> {
+        ensure!(
+            self.console.is_dds(),
+            "Select a 400-MR or DDR console profile"
+        );
+        if self.host_ip.is_empty() {
+            let subnet = read_setting(self, "CONSOLE_IP")
+                .context("Set the local IPv4 address of the spectrometer Ethernet interface")?;
+            Ok(format!("{subnet}.1").parse()?)
+        } else {
+            self.host_ip
+                .parse()
+                .context("Enter the host interface IPv4 address")
+        }
     }
 
     pub(crate) fn inova_globals_file(&self) -> Result<PathBuf> {
@@ -148,7 +190,7 @@ impl Profile {
         if !self.inova_address.is_empty() {
             self.inova_address
                 .parse::<std::net::Ipv4Addr>()
-                .context("Use a valid INOVA console IPv4 address")?;
+                .context("Use a valid console IPv4 address")?;
         }
         ensure!(
             self.inova_globals.as_os_str().is_empty() || self.inova_globals.is_absolute(),
@@ -172,8 +214,16 @@ impl Profile {
             "Enter the Ethernet interface name, such as enp3s0"
         );
         ensure!(
-            self.host_ip.is_empty() || matches!(self.host_ip.as_str(), "172.16.0.1" | "10.0.0.1"),
-            "Enter the host address used by setNIC, 172.16.0.1 or 10.0.0.1"
+            self.host_ip.is_empty()
+                || matches!(self.host_ip.as_str(), "172.16.0.1" | "10.0.0.1")
+                || (self.console.is_dds()
+                    && self
+                        .host_ip
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && !ip.is_broadcast())),
+            "Enter the workstation IPv4 address on the spectrometer network"
         );
         Ok(())
     }
@@ -248,15 +298,36 @@ pub fn report(profile: &Profile) -> Report {
             ready: false,
         };
     }
-    if profile.console == ConsoleFamily::Inova && !profile.inova_address.is_empty() {
+    if profile.console.uses_tcp_broker() && !profile.inova_address.is_empty() {
         details.push_str(&format!(
-            "Native INOVA console address: {}\nTest the heartbeat to check console communication.",
+            "{} TCP console address {}\nTest the heartbeat to check console communication.",
+            profile.console.label(),
             profile.inova_address
         ));
         return Report {
-            summary: "INOVA profile configured".into(),
+            summary: format!("{} profile configured", profile.console.label()),
             details,
             ready: false,
+        };
+    }
+    if profile.console.is_dds() && !cfg!(feature = "reference-runtime") {
+        return match profile.dds_interface() {
+            Ok(address) => {
+                details.push_str(&format!("DDS domain 0 on the workstation interface {address}. Use Read DDS console status to check the firmware."));
+                Report {
+                    summary: format!("{} profile configured", profile.console.label()),
+                    details,
+                    ready: false,
+                }
+            }
+            Err(error) => {
+                details.push_str(&format!("{error:#}"));
+                Report {
+                    summary: "Console interface required".into(),
+                    details,
+                    ready: false,
+                }
+            }
         };
     }
     if !cfg!(target_os = "linux") {
@@ -360,8 +431,51 @@ fn check_host(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn probe_inova(profile: &Profile) -> Result<String> {
-    crate::inova::diagnose(profile.inova_target()?)
+pub(crate) fn require_native_simulator(address: std::net::Ipv4Addr) -> Result<()> {
+    ensure!(
+        address.is_loopback(),
+        "Native hardware writes are limited to the console simulator until the firmware and probe have been qualified on the instrument"
+    );
+    Ok(())
+}
+
+pub(crate) fn probe_tcp_console(profile: &Profile) -> Result<String> {
+    log_probe(profile.console, || {
+        crate::inova::diagnose(profile.tcp_console_target()?, profile.console)
+    })
+}
+
+pub(crate) fn probe_dds_console(profile: &Profile) -> Result<String> {
+    log_probe(profile.console, || {
+        crate::ddr::diagnose(profile.dds_interface()?, Some(profile.console))
+    })
+}
+
+fn log_probe(console: ConsoleFamily, probe: impl FnOnce() -> Result<String>) -> Result<String> {
+    let started = std::time::Instant::now();
+    let directory = native_acquisition_directory()?.join("logs");
+    fs::create_dir_all(&directory)?;
+    let (mut file, path) = tempfile::Builder::new()
+        .prefix("probe-")
+        .suffix(".log")
+        .tempfile_in(directory)?
+        .keep()
+        .context("Create persistent console diagnostic log")?;
+    writeln!(file, "{} connection probe", console.label())?;
+    file.flush()?;
+    let result = probe();
+    match &result {
+        Ok(report) => writeln!(file, "{report}")?,
+        Err(error) => writeln!(file, "{error:#}")?,
+    }
+    writeln!(file, "Elapsed {:.2} s", started.elapsed().as_secs_f32())?;
+    file.sync_all()?;
+    match result {
+        Ok(report) => Ok(format!("{report}\nLog {}", path.display())),
+        Err(error) => {
+            Err(error).with_context(|| format!("Console probe failed. Log {}", path.display()))
+        }
+    }
 }
 
 pub(crate) fn native_acquisition_directory() -> Result<PathBuf> {
@@ -463,6 +577,7 @@ fn workspace(profile: &Profile) -> Result<PathBuf> {
     let workspace = root.join(match profile.console {
         ConsoleFamily::Inova => "inova",
         ConsoleFamily::Mercury => "mercury",
+        ConsoleFamily::Mr => "mr",
         ConsoleFamily::Ddr => "ddr",
         ConsoleFamily::Offline => bail!("Select a console first"),
     });
@@ -695,12 +810,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_control_rejects_a_physical_network_address() {
+        assert!(require_native_simulator(std::net::Ipv4Addr::LOCALHOST).is_ok());
+        assert!(require_native_simulator(std::net::Ipv4Addr::new(172, 16, 0, 2)).is_err());
+        assert!(require_native_simulator(std::net::Ipv4Addr::UNSPECIFIED).is_err());
+    }
+
+    #[test]
     fn checks_family_and_endpoint_fields() {
         assert_eq!(
             ConsoleFamily::installed("mercplus\n"),
             Some(ConsoleFamily::Mercury)
         );
         assert_eq!(ConsoleFamily::installed("dd2"), Some(ConsoleFamily::Ddr));
+        assert_eq!(
+            ConsoleFamily::installed("MR400DD2"),
+            Some(ConsoleFamily::Mr)
+        );
         assert_eq!(ConsoleFamily::installed("unknown"), None);
         let endpoint = Endpoint::parse(b"1063 local -1 -1 34105\0").unwrap();
         assert_eq!(endpoint.port, 34105);

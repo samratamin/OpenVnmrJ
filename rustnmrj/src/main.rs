@@ -1,5 +1,6 @@
 mod console;
 mod contour;
+mod ddr;
 mod fid;
 mod hardware_task;
 mod inova;
@@ -161,12 +162,37 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-inova-bundle")) {
+    if let Some(
+        command @ ("--inspect-inova-bundle" | "--inspect-mercury-bundle" | "--inspect-ddr-bundle"),
+    ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
         let result = args
             .next()
             .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --inspect-inova-bundle DIRECTORY"))
-            .and_then(|path| native_acquisition::inspect_bundle(&path));
+            .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj {command} DIRECTORY"))
+            .and_then(|path| match command {
+                "--inspect-mercury-bundle" => {
+                    native_acquisition::inspect_bundle(&path, ConsoleFamily::Mercury)
+                }
+                "--inspect-ddr-bundle" => ddr::inspect_bundle(&path),
+                _ => native_acquisition::inspect_bundle(&path, ConsoleFamily::Inova),
+            });
+        match result {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--probe-dds")) {
+        let result = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --probe-dds HOST_INTERFACE_IPV4"))
+            .and_then(|value| Ok(value.parse()?))
+            .and_then(|interface| ddr::diagnose(interface, None));
         match result {
             Ok(report) => println!("{report}"),
             Err(error) => {
@@ -182,7 +208,7 @@ fn main() -> eframe::Result {
             .and_then(|address| address.into_string().ok())
             .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --probe-inova CONSOLE_IPV4"))
             .and_then(|address| Ok(address.parse()?))
-            .and_then(inova::diagnose);
+            .and_then(|address| inova::diagnose(address, ConsoleFamily::Inova));
         match result {
             Ok(report) => println!("{report}"),
             Err(error) => {
@@ -265,7 +291,7 @@ struct App {
     curve: Curve,
     other_domain_range: Option<[f64; 2]>,
     template: Option<PathBuf>,
-    inova_program: Option<PathBuf>,
+    compiled_program: Option<PathBuf>,
     inova_template: Option<(PathBuf, fid::Parameters)>,
     inova_job: Option<native_acquisition::Job>,
     latest_native_fid: Option<PathBuf>,
@@ -322,7 +348,7 @@ impl App {
             curve: Curve::default(),
             other_domain_range: None,
             template: None,
-            inova_program: None,
+            compiled_program: None,
             inova_template: None,
             inova_job: None,
             latest_native_fid: None,
@@ -349,7 +375,7 @@ impl App {
             match fid::Parameters::open(&procpar) {
                 Ok(parameters) => {
                     self.inova_template = Some((procpar, parameters));
-                    self.inova_program = None;
+                    self.compiled_program = None;
                     self.recipe.clear();
                     self.recipe_active.clear();
                     self.loaded = None;
@@ -521,13 +547,23 @@ impl App {
                 && self.hardware_task.is_none(),
             "An acquisition operation is already in progress"
         );
-        if self.profile.console == ConsoleFamily::Inova {
-            let address = self.profile.inova_target()?;
+        if self.profile.console.uses_tcp_broker() || self.profile.console.is_dds() {
+            let console = self.profile.console;
+            let address = if console.is_dds() {
+                self.profile.dds_interface()?
+            } else {
+                self.profile.tcp_console_target()?
+            };
             let folder = instrument::native_acquisition_directory()?;
-            let source = if let Some(bundle) = program.or_else(|| self.inova_program.clone()) {
-                self.inova_program = Some(bundle.clone());
+            let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
+                self.compiled_program = Some(bundle.clone());
                 native_acquisition::Source::Bundle(bundle)
             } else {
+                ensure!(
+                    console == ConsoleFamily::Inova,
+                    "{} requires matching console PSG assets in this build. Use go('bundle directory').",
+                    console.label()
+                );
                 native_acquisition::Source::Experiment {
                     procpar: self
                         .current_procpar()
@@ -554,14 +590,17 @@ impl App {
             self.acquisition_output.clear();
             self.last_error = None;
             self.hardware_snapshot = None;
-            self.inova_job = Some(native_acquisition::Job::start(address, source, folder));
+            self.inova_job = Some(native_acquisition::Job::start(
+                address, console, source, folder,
+            ));
             Ok(format!(
-                "Preparing the native INOVA acquisition at {address}"
+                "Preparing the native {} acquisition at {address}",
+                console.label()
             ))
         } else {
             ensure!(
                 program.is_none(),
-                "Compiled bundles are supported only for INOVA"
+                "Choose an INOVA, Mercury-VX, or Mercuryplus profile to open this compiled bundle"
             );
             ensure!(
                 cfg!(feature = "reference-runtime") && self.report.ready,
@@ -592,8 +631,8 @@ impl App {
             .into());
         }
         ensure!(
-            self.profile.console != ConsoleFamily::Inova,
-            "No native INOVA acquisition is active"
+            !self.profile.console.uses_tcp_broker() && !self.profile.console.is_dds(),
+            "No native acquisition is active"
         );
         ensure!(
             cfg!(feature = "reference-runtime")
@@ -692,7 +731,7 @@ impl App {
                         Ok(loaded) => {
                             if loaded.new_archive {
                                 self.inova_template = None;
-                                self.inova_program = None;
+                                self.compiled_program = None;
                                 let params = &loaded.dataset.params;
                                 self.phase = params.number("rp").unwrap_or_default() as f32;
                                 self.first_order_phase =
@@ -1111,21 +1150,23 @@ impl App {
                             .desired_width(290.0),
                     );
                     ui.end_row();
-                    ui.label("Host console address");
+                    ui.label("Console-network interface IPv4");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.draft.host_ip)
                             .hint_text("Use the installed console address")
                             .desired_width(290.0),
                     );
                     ui.end_row();
-                    if self.draft.console == ConsoleFamily::Inova {
-                        ui.label("INOVA console address");
+                    if self.draft.console.uses_tcp_broker() {
+                        ui.label("Console IPv4 address");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.inova_address)
                                 .hint_text("IPv4 address of the console")
                                 .desired_width(290.0),
                         );
                         ui.end_row();
+                    }
+                    if self.draft.console == ConsoleFamily::Inova {
                         ui.label("Spinner limit (Hz)");
                         ui.add(egui::DragValue::new(&mut self.draft.inova_spinner_limit_hz)
                             .range(0..=i16::MAX as u16))
@@ -1216,12 +1257,17 @@ impl App {
                 }
             });
             ui.label(&self.report.details);
-            if self.profile.console == ConsoleFamily::Inova
-                && ui.add_enabled(self.hardware_available(), egui::Button::new("Test INOVA heartbeat"))
-                    .on_hover_text("Connect to the INOVA experiment channel and report the response")
+            if self.profile.console.uses_tcp_broker()
+                && ui.add_enabled(self.acquisition_task.is_none() && self.inova_job.is_none() && self.hardware_task.is_none(), egui::Button::new("Test console heartbeat"))
+                    .on_hover_text("Connect to the console experiment channel and report the response")
                     .clicked()
             {
-                self.run_background(|profile| instrument::probe_inova(&profile));
+                self.run_background(|profile| instrument::probe_tcp_console(&profile));
+            }
+            if self.profile.console.is_dds()
+                && ui.add_enabled(self.hardware_available(), egui::Button::new("Read DDS console status")).clicked()
+            {
+                self.run_background(|profile| instrument::probe_dds_console(&profile));
             }
             if cfg!(feature = "reference-runtime") && !matches!(self.profile.console, ConsoleFamily::Offline | ConsoleFamily::Inova) && cfg!(target_os = "linux") {
                 if ui.add_enabled(self.acquisition_task.is_none(), egui::Button::new("Start communications")).clicked() {
@@ -1230,7 +1276,7 @@ impl App {
                 ui.label(RichText::new("For first-time console provisioning, run rustnmrj --provision on this workstation.").small().color(MUTED));
             }
         });
-        if self.profile.console == ConsoleFamily::Inova {
+        if self.profile.console == ConsoleFamily::Inova || self.profile.console.is_dds() {
             ui.add_space(12.0);
             section().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1277,7 +1323,14 @@ impl App {
                         if status.eject_air() { "on" } else { "off" },
                     ));
                     ui.horizontal(|ui| {
-                        let ready = self.hardware_available()
+                        let simulator = if self.profile.console.is_dds() {
+                            self.profile.dds_interface()
+                        } else {
+                            self.profile.tcp_console_target()
+                        }
+                        .is_ok_and(|address| address.is_loopback());
+                        let ready = simulator
+                            && self.hardware_available()
                             && self.macro_task.is_none()
                             && status.state == 10;
                         if ui
@@ -1294,29 +1347,24 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                ready && status.spin_hz == 0 && status.spin_target == 0,
+                                ready
+                                    && self.profile.console == ConsoleFamily::Inova
+                                    && status.spin_hz == 0
+                                    && status.spin_target == 0,
                                 egui::Button::new("Eject"),
                             )
                             .clicked()
                         {
                             self.run_command("eject", true);
                         }
-                        if ui.add_enabled(ready, egui::Button::new("Insert")).clicked() {
+                        if ui
+                            .add_enabled(
+                                ready && self.profile.console == ConsoleFamily::Inova,
+                                egui::Button::new("Insert"),
+                            )
+                            .clicked()
+                        {
                             self.run_command("insert", true);
-                        }
-                        if !self.profile.inova_mas_port.as_os_str().is_empty() {
-                            if ui
-                                .add_enabled(ready, egui::Button::new("Start MAS"))
-                                .clicked()
-                            {
-                                self.run_command("sethw('masOn',0)", true);
-                            }
-                            if ui
-                                .add_enabled(ready, egui::Button::new("Stop MAS"))
-                                .clicked()
-                            {
-                                self.run_command("sethw('masOff',0)", true);
-                            }
                         }
                     });
                 }

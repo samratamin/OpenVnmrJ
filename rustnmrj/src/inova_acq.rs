@@ -2,7 +2,10 @@
 use super::{
     BROKER_PORT, Channel, FRAME_SIZE, connect_channel, control, i32_at, read_exact_before, upload,
 };
-use crate::fid::{Parameters, apply_numeric_overrides};
+use crate::{
+    fid::{Parameters, apply_numeric_overrides},
+    instrument::ConsoleFamily,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
@@ -62,44 +65,90 @@ pub(crate) struct Outcome {
 }
 
 impl Job {
-    pub fn start(address: Ipv4Addr, source: Source, folder: PathBuf) -> Self {
+    pub fn start(
+        address: Ipv4Addr,
+        console: ConsoleFamily,
+        source: Source,
+        folder: PathBuf,
+    ) -> Self {
         let (send, progress) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = cancel.clone();
         thread::spawn(move || {
+            let family = console.label();
             let result = (|| -> Result<Outcome> {
                 let log_directory = folder.join("logs");
                 fs::create_dir_all(&log_directory)
-                    .context("Create INOVA acquisition log directory")?;
+                    .context("Create console acquisition log directory")?;
                 let (record, path) = tempfile::Builder::new()
-                    .prefix("inova-")
+                    .prefix(if console.is_dds() {
+                        "dds-"
+                    } else if console == ConsoleFamily::Mercury {
+                        "mercury-"
+                    } else {
+                        "inova-"
+                    })
                     .suffix(".log")
                     .tempfile_in(log_directory)?
                     .keep()
-                    .context("Create persistent INOVA log")?;
+                    .context("Create persistent acquisition log")?;
                 let log = |message: String| {
                     let mut file = &record;
                     let _ = writeln!(file, "{message}");
                     let _ = send.send(Event::Progress(message));
                 };
-                log(format!("INOVA log {}", path.display()));
-                let result = match source {
-                    Source::Experiment { procpar, runtime, globals, edits } => {
-                        log(format!("Rust PSG compiling {}", procpar.display()));
-                        log(format!("INOVA calibration {} and {}", runtime.join("conpar").display(), globals.display()));
-                        Program::from_experiment(&procpar, &runtime, &globals, edits)
-                    }
-                    Source::Bundle(bundle) => {
-                        log(format!("PSG bundle {}", bundle.display()));
-                        Program::open(&bundle)
-                    }
-                }.and_then(|program| {
-                    log(format!("Ready to download {} A-code blocks, {} tables, and {} real-time parameter words",
-                        program.acodes.len(), program.tables.len(), program.rtpars.len() / 4));
-                    program.run(SocketAddr::from((address, BROKER_PORT)), &folder, &cancellation, &log, &|snapshot| {
-                        let _ = send.send(Event::Status(snapshot));
-                    })
-                });
+                log(format!("{family} log {}", path.display()));
+                let result = (|| {
+                    crate::instrument::require_native_simulator(address)?;
+                    let program = match source {
+                        Source::Experiment {
+                            procpar,
+                            runtime,
+                            globals,
+                            edits,
+                        } => {
+                            log(format!("Rust PSG compiling {}", procpar.display()));
+                            log(format!(
+                                "INOVA calibration {} and {}",
+                                runtime.join("conpar").display(),
+                                globals.display()
+                            ));
+                            Program::from_experiment(&procpar, &runtime, &globals, edits)
+                        }
+                        Source::Bundle(bundle) => {
+                            log(format!("PSG bundle {}", bundle.display()));
+                            if console.is_dds() {
+                                return crate::ddr::acquire(
+                                    address,
+                                    console,
+                                    &bundle,
+                                    &folder,
+                                    &cancellation,
+                                    &log,
+                                    &|snapshot| {
+                                        let _ = send.send(Event::Status(snapshot));
+                                    },
+                                );
+                            }
+                            Program::open_for(&bundle, console)
+                        }
+                    }?;
+                    log(format!(
+                        "Ready to download {} A-code blocks, {} tables, and {} real-time parameter words",
+                        program.acodes.len(),
+                        program.tables.len(),
+                        program.rtpars.len() / 4
+                    ));
+                    program.run(
+                        SocketAddr::from((address, BROKER_PORT)),
+                        &folder,
+                        &cancellation,
+                        &log,
+                        &|snapshot| {
+                            let _ = send.send(Event::Status(snapshot));
+                        },
+                    )
+                })();
                 let mut file = &record;
                 let written = match &result {
                     Ok(outcome) => writeln!(file, "{}", outcome.message),
@@ -107,7 +156,7 @@ impl Job {
                 };
                 if let Err(error) = written.and_then(|()| record.sync_data()) {
                     let _ = send.send(Event::Progress(format!(
-                        "Could not finish the INOVA log: {error}"
+                        "Could not finish the acquisition log: {error}"
                     )));
                 }
                 result
@@ -122,8 +171,8 @@ impl Job {
     }
 }
 
-pub(crate) fn inspect_bundle(bundle: &Path) -> Result<String> {
-    let program = Program::open(bundle)?;
+pub(crate) fn inspect_bundle(bundle: &Path, console: ConsoleFamily) -> Result<String> {
+    let program = Program::open_for(bundle, console)?;
     Ok(format!(
         "{} A-code blocks ({} bytes per fixed buffer), {} tables, {} FIDs",
         program.acodes.len(),
@@ -168,6 +217,7 @@ impl Endian {
 }
 
 struct Program {
+    console: ConsoleFamily,
     procpar: Vec<u8>,
     layout: upload::Layout,
     acodes: Vec<Vec<u8>>,
@@ -213,6 +263,7 @@ impl Program {
         let layout = upload::Layout::from_parameters(&params)?;
         let pulse = crate::psg::compile(&params, runtime, globals, &calibration)?;
         Ok(Self {
+            console: ConsoleFamily::Inova,
             procpar: parameters,
             layout,
             buffer_size: pulse
@@ -224,11 +275,11 @@ impl Program {
             acodes: pulse.acodes,
             rtpars: pulse.rtpars,
             tables: pulse.tables,
-            waveform: None,
+            waveform: pulse.waveform,
         })
     }
 
-    fn open(folder: &Path) -> Result<Self> {
+    fn open_for(folder: &Path, console: ConsoleFamily) -> Result<Self> {
         let mut selected = None;
         for entry in
             fs::read_dir(folder).with_context(|| format!("Open PSG bundle {}", folder.display()))?
@@ -266,6 +317,40 @@ impl Program {
                 bail!("Invalid C PSG .Code file\nLittle-endian: {little:#}\nBig-endian: {big:#}")
             }
         };
+        let (revision, rt_words, clear_word) = if console == ConsoleFamily::Mercury {
+            // kpsg/REV_NUMS.h and kpsg/lc_index.h.
+            (1, 76, 75)
+        } else {
+            (6, PSG_RTVAR_WORDS, CLEAR_BLOCKS_WORD)
+        };
+        // C PSG checks its interpreter revision ahead of hardware setup in
+        // the first block. Decode instruction boundaries to avoid matching operands.
+        let mut instructions = acodes[0][2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes);
+        let mut revision_found = false;
+        while let Some(opcode) = instructions.next() {
+            let count = instructions.next().context("Truncated PSG instruction")?;
+            if opcode == 93 {
+                revision_found = count == 2
+                    && instructions.next() == Some(revision)
+                    && instructions.next() == Some(0);
+                break;
+            }
+            if opcode == 91
+                || instructions.by_ref().take(usize::from(count)).count() != usize::from(count)
+            {
+                break;
+            }
+        }
+        ensure!(
+            console != ConsoleFamily::Mercury || revision_found,
+            "The compiled A-code revision is incompatible with {}",
+            console.label()
+        );
         let rtpars = read_asset(&code.with_extension("RTpars"), MAX_BUFFER as u64)?;
         ensure!(
             rtpars.len() >= 16 && rtpars.len().is_multiple_of(4),
@@ -281,11 +366,16 @@ impl Program {
             "The compiled INOVA and procpar point counts differ"
         );
         ensure!(
-            rtpars.len() / 4 >= PSG_RTVAR_WORDS,
-            "Incomplete INOVA real-time parameter table"
+            if console == ConsoleFamily::Mercury {
+                rtpars.len() / 4 == rt_words
+            } else {
+                rtpars.len() / 4 >= rt_words
+            },
+            "Unexpected real-time parameter table length for {}",
+            console.label()
         );
         ensure!(
-            word(&rtpars, CLEAR_BLOCKS_WORD * 4, Endian::Big)? == 0,
+            word(&rtpars, clear_word * 4, Endian::Big)? == 0,
             "INOVA block-size clearing requires a different accumulation mode"
         );
         let tables = optional_asset(&code.with_extension("Tables"))?
@@ -299,6 +389,7 @@ impl Program {
             .max()
             .context("No INOVA A-codes")?;
         Ok(Self {
+            console,
             procpar: parameters,
             layout,
             acodes,
@@ -317,7 +408,8 @@ impl Program {
         log: &impl Fn(String),
         observe: &impl Fn(control::Snapshot),
     ) -> Result<Outcome> {
-        fs::create_dir_all(save_root).context("Create native INOVA data directory")?;
+        let family = self.console.label();
+        fs::create_dir_all(save_root).context("Create native acquisition data directory")?;
         let staging = tempfile::Builder::new()
             .prefix(".inova-")
             .tempdir_in(save_root)?;
@@ -327,14 +419,14 @@ impl Program {
             return Ok(cancelled_before_start());
         }
 
-        log(format!("Connecting to INOVA broker {broker}"));
+        log(format!("Connecting to {family} broker {broker}"));
         let mut control = connect_channel(broker, 1, TIMEOUT)?;
         let status = control
             .status(TIMEOUT)
             .context("Check the console state before go")?;
         ensure!(
             status.state == ACQ_IDLE,
-            "INOVA console is not idle (state {})",
+            "{family} console is not idle (state {})",
             status.state
         );
         log("Console reports idle".into());
@@ -345,7 +437,9 @@ impl Program {
         }
         let mut download = Download(downloader);
         download.command("startExp none none 0 1 0")?;
-        log("INOVA channels 1, 2, and 3 connected; firmware acknowledged startExp".into());
+        log(format!(
+            "{family} channels 1, 2, and 3 connected; firmware acknowledged startExp"
+        ));
         let label = buffer_label();
         let mut abort_sent = false;
         let mut parser_sent = false;
@@ -388,7 +482,7 @@ impl Program {
                 self.tables.len()
             ))?;
             log(format!(
-                "INOVA accepted the downlink; requested PARSE_ACODE for {label}"
+                "{family} accepted the downlink; requested PARSE_ACODE for {label}"
             ));
             let zeros = vec![0; self.buffer_size];
             for block in &self.acodes {
@@ -866,7 +960,7 @@ fn decode_tables(data: &[u8], endian: Endian) -> Result<Vec<Vec<u8>>> {
     Ok(tables)
 }
 
-fn buffer_label() -> String {
+pub(crate) fn buffer_label() -> String {
     let id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -877,7 +971,7 @@ fn buffer_label() -> String {
     )
 }
 
-fn publish(staging: tempfile::TempDir, root: &Path, label: &str) -> Result<PathBuf> {
+pub(crate) fn publish(staging: tempfile::TempDir, root: &Path, label: &str) -> Result<PathBuf> {
     let archive = root.join(format!("{label}.fid"));
     // Keep the complete staging directory available until all files are
     // durable and the unique final name has been reserved.
@@ -1008,7 +1102,7 @@ mod tests {
         tables.extend([0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 42]);
         fs::write(folder.join("simulator.Tables"), tables).unwrap();
         fs::write(folder.join("simulator.RF"), [1, 2, 3, 4]).unwrap();
-        Program::open(folder).unwrap()
+        Program::open_for(folder, ConsoleFamily::Inova).unwrap()
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1228,7 +1322,7 @@ mod tests {
             golden.path().join("run.Tables"),
         )
         .unwrap();
-        let expected = Program::open(golden.path()).unwrap();
+        let expected = Program::open_for(golden.path(), ConsoleFamily::Inova).unwrap();
         let (_destination, dataset) = acquire_reference(program, expected);
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
         assert_eq!(dataset.params.number("d1"), Some(1.25));
@@ -1282,7 +1376,7 @@ mod tests {
                 BTreeMap::new(),
             )
             .unwrap();
-            let expected = Program::open(&fixture).unwrap();
+            let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
             let (_destination, dataset) = acquire_reference(program, expected);
             assert_eq!(dataset.header.trace_count(), 3);
             assert_eq!(dataset.params.number("ni"), Some(3.0));
@@ -1308,7 +1402,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         for (name, sequence, nucleus) in [
             ("hostecho.par", "hostecho", "H1"),
+            ("hostshape.par", "hostshape", "H1"),
             ("13C-direct.par", "s2pul", "C13"),
+            ("13C-cw.par", "s2pul", "C13"),
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
@@ -1318,12 +1414,24 @@ mod tests {
                 BTreeMap::new(),
             )
             .unwrap();
-            let expected = Program::open(&fixture).unwrap();
+            let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
             let (_destination, dataset) = acquire_reference(program, expected);
             assert_eq!(dataset.header.trace_count(), 1);
             assert_eq!(dataset.params.text("seqfil"), Some(sequence));
             assert_eq!(dataset.params.text("tn"), Some(nucleus));
         }
+    }
+
+    #[test]
+    fn mercury_vx_acquires_from_original_kpsg_bundle() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury/s2pul.par");
+        assert!(Program::open_for(&fixture, ConsoleFamily::Inova).is_err());
+        let program = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+        let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+        let (_destination, dataset) = acquire_reference(program, expected);
+        assert_eq!(dataset.header.trace_count(), 1);
+        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
     }
 
     fn acquire_reference(program: Program, expected: Program) -> (tempfile::TempDir, Dataset) {
@@ -1373,6 +1481,16 @@ mod tests {
             }
             reply(&mut replies, "OK");
 
+            if let Some(waveform) = expected.waveform {
+                assert_eq!(
+                    text(&fixed::<200>(&mut downlink)),
+                    format!("downLoad Dynamic {label}wf {} 1 0", waveform.len())
+                );
+                reply(&mut replies, "OK 64");
+                let mut received = vec![0; waveform.len()];
+                downlink.read_exact(&mut received).unwrap();
+                assert_eq!(received, waveform);
+            }
             let length = expected.buffer_size;
             let count = expected.acodes.len();
             assert_eq!(

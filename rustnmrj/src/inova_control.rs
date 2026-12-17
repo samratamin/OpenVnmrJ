@@ -1,6 +1,6 @@
 // Wire values and masks from vwacq/hostAcqStructs.h, acqcmds.h and autoObj.c.
 use super::{BROKER_PORT, Channel, FRAME_SIZE, connect_channel, i16_at, i32_at};
-use crate::{fid::Parameters, magic::Value};
+use crate::{ddr::ConsoleStatus, fid::Parameters, magic::Value};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -53,6 +53,39 @@ impl Snapshot {
             lock_phase: i16_at(frame, 112),
             shim_set: i16_at(frame, 210),
             shims: std::array::from_fn(|index| i16_at(frame, 114 + index * 2)),
+        }
+    }
+
+    pub(crate) fn from_ddr(status: &ConsoleStatus) -> Self {
+        // DDR derives lock engagement from the two-state lock mask.
+        let mut flags = status.flags as u16 & !2;
+        if flags & 0x0c != 0 {
+            flags |= 2;
+        }
+        Self {
+            state: status.state,
+            fid: status.fid,
+            transients: status.transients,
+            lock_level: status.lock_level,
+            spin_hz: status.spin_actual,
+            spin_target: status.spin_target,
+            temp: status.vt_actual,
+            temp_target: status.vt_target,
+            operations: status.operations as u16,
+            flags,
+            spin_limit: status.spin_limit,
+            gain: status.receiver_gain,
+            lock_gain: status.lock_gain,
+            lock_power: status.lock_power,
+            lock_phase: status.lock_phase,
+            shim_set: status.shim_set,
+            shims: std::array::from_fn(|i| {
+                if i < status.shims_low.len() {
+                    status.shims_low[i]
+                } else {
+                    status.shims_high[i - status.shims_low.len()]
+                }
+            }),
         }
     }
 
@@ -232,6 +265,113 @@ pub(crate) struct Response {
     pub lock_calibration: Vec<(&'static str, f64)>,
 }
 
+type ConfirmDds<'a> = Option<&'a dyn Fn(&ConsoleStatus) -> bool>;
+
+pub(crate) fn run_ddr(
+    family: &str,
+    baseline: ConsoleStatus,
+    runtime: &Path,
+    request: Request,
+    transmit: impl FnOnce(String, ConfirmDds<'_>, i16) -> Result<Option<ConsoleStatus>>,
+) -> Result<Response> {
+    let before = Snapshot::from_ddr(&baseline);
+    let mut response = Response {
+        snapshot: before,
+        fresh: true,
+        message: format!(
+            "{family} · state {} · status #{}",
+            before.state, before.operations
+        ),
+        values: Vec::new(),
+        lock_calibration: Vec::new(),
+    };
+    match request {
+        Request::Status => {}
+        Request::Read(names) => {
+            let mut readings = Vec::with_capacity(names.len());
+            let set = configured_shim_set(&read_system(runtime, false)?, before)?;
+            for name in names {
+                let stored = before.value(Field::resolve(&name, set)?);
+                let value = Value::Real(stored);
+                readings.push(format!("{name} = {}", value.display()));
+                response.values.push(value);
+            }
+            response.message = format!("{family} · {}", readings.join(", "));
+        }
+        Request::Set { updates, confirm } => {
+            ensure!(
+                before.state == IDLE,
+                "{family} state {} is busy",
+                before.state
+            );
+            let shim_requested = updates
+                .iter()
+                .any(|(name, _)| SHIM_NAMES.contains(&name.as_str()));
+            let system = read_system(runtime, shim_requested)?;
+            let set = configured_shim_set(&system, before)?;
+            let mut writes = Vec::new();
+            let mut proposed_shims = before.shims;
+            for (name, value) in updates {
+                let field = Field::resolve(&name, set)?;
+                ensure!(
+                    matches!(
+                        field,
+                        Field::Lock
+                            | Field::LockGain
+                            | Field::LockPower
+                            | Field::LockPhase
+                            | Field::Shim(_)
+                    ),
+                    "{name} is not a supported {family} write"
+                );
+                ensure!(
+                    !writes.iter().any(|write: &Write| write.field == field),
+                    "Hardware option {name} occurs twice"
+                );
+                let write = Write::new(field, &value, before, &system, None, 0)?;
+                if let Field::Shim(index) = field {
+                    proposed_shims[index] = write.expected as i16;
+                    check_shim_current(&system, set, proposed_shims)?;
+                }
+                writes.push(write);
+            }
+            let words = writes
+                .iter()
+                .flat_map(|write| &write.words)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            ensure!(
+                (1..=30).contains(&words.len()),
+                "The MR/DDR XPARSER accepts up to 30 tokens"
+            );
+            let payload = format!("{},{},", words.len(), words.join(","));
+            let readback = |status: &ConsoleStatus| {
+                let after = Snapshot::from_ddr(status);
+                writes
+                    .iter()
+                    .all(|write| after.value(write.readback) == write.expected)
+            };
+            match transmit(payload, confirm.then_some(&readback), baseline.operations)? {
+                Some(after) => {
+                    response.snapshot = Snapshot::from_ddr(&after);
+                    response.message = format!(
+                        "{family} confirmed {} hardware change(s) · status #{}",
+                        writes.len(),
+                        response.snapshot.operations
+                    );
+                }
+                None => {
+                    response.fresh = false;
+                    response.message =
+                        format!("Submitted {} {family} hardware change(s)", writes.len());
+                }
+            }
+            response.values.push(Value::Real(1.0));
+        }
+    }
+    Ok(response)
+}
+
 pub(crate) fn run(
     address: Ipv4Addr,
     request: Request,
@@ -240,6 +380,16 @@ pub(crate) fn run(
     mas_port: &Path,
     spinner_limit: u16,
 ) -> Result<Response> {
+    if let Request::Set { updates, .. } = &request {
+        crate::instrument::require_native_simulator(address)?;
+        ensure!(
+            !updates.iter().any(|(name, _)| {
+                matches!(name.as_str(), "masOn" | "masOff")
+                    || (name == "spin" && !mas_port.as_os_str().is_empty())
+            }),
+            "CM MAS hardware writes require qualification on the physical controller"
+        );
+    }
     run_at(
         SocketAddr::from((address, BROKER_PORT)),
         request,

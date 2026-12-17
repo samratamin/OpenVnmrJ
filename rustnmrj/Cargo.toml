@@ -11,11 +11,13 @@ reference-runtime = []
 
 [dependencies]
 anyhow = "1"
+byteorder = "1.5"
 directories = "6"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_plot = "0.34"
 libc = "0.2"
 rfd = "0.15"
+rustdds = { version = "0.15.1", default-features = false }
 rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

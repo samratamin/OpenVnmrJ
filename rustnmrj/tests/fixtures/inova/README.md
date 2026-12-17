@@ -27,3 +27,10 @@ automatic RF-band selection, and C13 standby. Its C reference substitutes
 the stock Chempack steady-state routine while keeping the other unused
 optional functions stubbed. The paired reference and simulator fixtures check the gradient reset
 after each acquisition.
+
+
+`hostshape.par` is a C PSG reference for the custom `hostshape.c` sequence.
+`HostShape.RF` exercises phase, amplitude, and dwell values. The test compares
+the A-code and every byte of the separate waveform download. `13C-cw.par`
+checks the C PSG's proton decoupler gate and power changes during a carbon
+acquisition. Both complete simulated acquisitions from the saved parameters.

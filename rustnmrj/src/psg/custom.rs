@@ -13,6 +13,7 @@ enum Statement {
     Pulse {
         width: Expr,
         phase: u16,
+        shape: Option<String>,
         recovery: Option<[Expr; 2]>,
     },
 }
@@ -25,12 +26,13 @@ enum Expr {
     Compute(char, Box<Expr>, Box<Expr>),
 }
 
-pub(super) enum Event {
+pub(super) enum Event<'a> {
     Status,
     Delay(f64),
     Pulse {
         width: f64,
         phase: u16,
+        shape: Option<&'a str>,
         before: f64,
         after: f64,
     },
@@ -105,7 +107,18 @@ impl Program {
                         Statement::Status
                     }
                     "delay" | "hsdelay" => Statement::Delay(parser.expression(0, 0)?),
-                    "pulse" | "rgpulse" => {
+                    "pulse" | "rgpulse" | "shaped_pulse" => {
+                        let shape = if command == "shaped_pulse" {
+                            let name = parser.next()?;
+                            let shape = name
+                                .strip_prefix('"')
+                                .and_then(|name| name.strip_suffix('"'))
+                                .context("shaped_pulse requires a quoted RF shape name")?;
+                            parser.expect(",")?;
+                            Some(shape.to_owned())
+                        } else {
+                            None
+                        };
                         let width = parser.expression(0, 0)?;
                         parser.expect(",")?;
                         let phase = match parser.next()? {
@@ -116,7 +129,7 @@ impl Program {
                             "oph" => 6,
                             phase => bail!("Unsupported INOVA pulse phase {phase:?}"),
                         };
-                        let recovery = if command == "rgpulse" {
+                        let recovery = if command != "pulse" {
                             parser.expect(",")?;
                             let before = parser.expression(0, 0)?;
                             parser.expect(",")?;
@@ -127,6 +140,7 @@ impl Program {
                         Statement::Pulse {
                             width,
                             phase,
+                            shape,
                             recovery,
                         }
                     }
@@ -154,7 +168,7 @@ impl Program {
         d1: f64,
         d2: f64,
         rof: [f64; 2],
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Vec<Event<'_>>> {
         let mut locals = BTreeMap::new();
         let mut events = Vec::new();
         for code in &self.0 {
@@ -176,6 +190,7 @@ impl Program {
                 Statement::Pulse {
                     width,
                     phase,
+                    shape,
                     recovery,
                 } => {
                     let width = evaluate(width)?;
@@ -190,6 +205,7 @@ impl Program {
                     events.push(Event::Pulse {
                         width,
                         phase: *phase,
+                        shape: shape.as_deref(),
                         before,
                         after,
                     });
@@ -415,7 +431,7 @@ fn tokenize(mut source: &str) -> Result<Vec<&str>> {
     Ok(tokens)
 }
 
-pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
+pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
     let watts = 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
     let mut intervals = Vec::new();
     for event in events {

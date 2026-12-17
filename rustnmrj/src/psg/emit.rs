@@ -1,11 +1,11 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::custom;
 use super::{
     CompiledPulse, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence, SteadyStateGradient,
-    check_probe_power,
+    check_cw_power, check_probe_power,
 };
+use super::{custom, waveform::Waveforms};
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
 
@@ -88,7 +88,26 @@ impl PsgParameters {
         sequence: &Sequence,
         params: &Parameters,
         delays: &[(f64, f64)],
+        runtime: &std::path::Path,
     ) -> Result<CompiledPulse> {
+        if self.cw_decoupling {
+            let minimum_recovery = delays
+                .iter()
+                .map(|(d1, d2)| d1 + d2)
+                .fold(f64::INFINITY, f64::min);
+            check_cw_power(
+                (self.decoupler_power >> 9) - 16,
+                self.rof1
+                    + self.pw
+                    + self.rof2
+                    + self.acquisition_delay
+                    + f64::from(self.points) * self.dwell / 2.0,
+                minimum_recovery,
+                (u64::from(self.transients) + u64::from(self.steady_scans))
+                    * u64::from(self.elements),
+            )?;
+        }
+        let mut waveforms = Waveforms::new(runtime);
         let mut acodes = Vec::new();
         let mut total_bytes = 0;
         for (index, &(d1, d2)) in delays.iter().enumerate() {
@@ -151,9 +170,21 @@ impl PsgParameters {
                             custom::Event::Pulse {
                                 width,
                                 phase,
+                                shape,
                                 before,
                                 after,
-                            } => code.hard_pulse(width, phase, before, after),
+                            } => {
+                                if let Some(shape) = shape {
+                                    ensure!(
+                                        !self.observe_on_second,
+                                        "This INOVA shaped pulse requires the first physical RF channel"
+                                    );
+                                    let address = waveforms.pulse(shape, width)?;
+                                    code.shaped_pulse(address, width, phase, before, after);
+                                } else {
+                                    code.hard_pulse(width, phase, before, after);
+                                }
+                            }
                         }
                     }
                 }
@@ -181,6 +212,7 @@ impl PsgParameters {
             acodes,
             rtpars: self.real_time_table(),
             tables: phase_tables(),
+            waveform: waveforms.finish(),
         })
     }
 
@@ -513,7 +545,15 @@ impl PsgParameters {
         code.hard_pulse(self.p1, 18, self.rof1, self.rof2);
         code.delay(d2);
         code.emit(UNMASKHSL, &[0, 2]);
-        code.emit(UNMASKHSL, &[0, 64]);
+        // Status C starts proton CW decoupling before the observe pulse.
+        code.emit(
+            if self.cw_decoupling {
+                MASKHSL
+            } else {
+                UNMASKHSL
+            },
+            &[0, 64],
+        );
         code.hard_pulse(self.pw, 6, self.rof1, self.rof2);
     }
 
@@ -699,6 +739,24 @@ impl Assembler {
         self.emit(UNMASKHSL, &[0, transmitter_gate]);
         self.delay(after);
         self.emit(UNMASKHSL, &[0, self.receiver_gate()]);
+    }
+
+    fn shaped_pulse(&mut self, address: u16, width: f64, phase: u16, before: f64, after: f64) {
+        // INOVA genshaped_pulse: start the waveform generator, blank the
+        // receiver, and trigger the programmed instruction block via HSL.
+        self.emit(APBCOUT, &[32, 1, 0x0c14, address]);
+        self.delay(0.75e-6);
+        self.emit(SETPHASE90_R, &[1, 0, 3, phase]);
+        self.emit(MASKHSL, &[16, 0]);
+        self.emit(MASKHSL, &[0, self.receiver_gate()]);
+        self.delay(before);
+        self.emit(MASKHSL, &[0, 4]);
+        self.delay(0.45e-6);
+        self.delay(width);
+        self.emit(UNMASKHSL, &[0, 4]);
+        self.delay(after);
+        self.emit(UNMASKHSL, &[0, self.receiver_gate()]);
+        self.delay(0.5e-6);
     }
 
     fn acquire(&mut self, points: u32, dwell: f64) {

@@ -23,7 +23,7 @@ pub(crate) struct Task {
 
 impl App {
     pub(crate) fn hardware_available(&self) -> bool {
-        self.profile.console == ConsoleFamily::Inova
+        (self.profile.console == ConsoleFamily::Inova || self.profile.console.is_dds())
             && self.inova_job.is_none()
             && self.acquisition_task.is_none()
             && self.hardware_task.is_none()
@@ -34,11 +34,16 @@ impl App {
         request: Request,
         script: Option<(Reply, usize, bool)>,
     ) -> Result<()> {
-        let address = self.profile.inova_target()?;
         ensure!(
             self.hardware_available(),
-            "The INOVA experiment channel is in use"
+            "Console hardware controls are unavailable while acquisition is in progress"
         );
+        let family = self.profile.console;
+        let address = if family.is_dds() {
+            self.profile.dds_interface()?
+        } else {
+            self.profile.tcp_console_target()?
+        };
         let runtime = self.profile.runtime.clone();
         let mas_port = self.profile.inova_mas_port.clone();
         let spinner_limit = self.profile.inova_spinner_limit_hz;
@@ -52,19 +57,24 @@ impl App {
             if let Ok((file, _)) = &mut log {
                 let _ = writeln!(
                     file,
-                    "INOVA {address} · {description} · {}",
+                    "{} {address} · {description} · {}",
+                    family.label(),
                     runtime.display()
                 );
             }
-            let result = control::run(
-                address,
-                request,
-                &runtime,
-                parameters.as_ref(),
-                &mas_port,
-                spinner_limit,
-            )
-            .with_context(|| format!("INOVA hardware request at {address}"));
+            let result = if family.is_dds() {
+                crate::ddr::hardware(address, family, &runtime, request)
+            } else {
+                control::run(
+                    address,
+                    request,
+                    &runtime,
+                    parameters.as_ref(),
+                    &mas_port,
+                    spinner_limit,
+                )
+            }
+            .with_context(|| format!("{} hardware request at {address}", family.label()));
             let log = log.and_then(|(mut file, path)| {
                 writeln!(file, "Elapsed {:.2} s", stage.elapsed().as_secs_f32())?;
                 match &result {
@@ -95,7 +105,7 @@ impl App {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => (
                 Err(anyhow::anyhow!(
-                    "The INOVA hardware worker stopped unexpectedly"
+                    "The Console hardware worker stopped unexpectedly"
                 )),
                 Err(anyhow::anyhow!("Hardware log could not be returned")),
             ),
@@ -113,7 +123,7 @@ impl App {
             }
             Err(_) => {
                 self.hardware_snapshot = None;
-                "INOVA hardware status is unavailable"
+                "Console hardware status is unavailable"
             }
         };
         let elapsed = task.sent.elapsed().as_secs_f32();
@@ -157,9 +167,9 @@ fn new_log() -> Result<(fs::File, PathBuf)> {
     let directory = crate::instrument::native_acquisition_directory()?.join("logs");
     fs::create_dir_all(&directory)?;
     tempfile::Builder::new()
-        .prefix("inova-hardware-")
+        .prefix("hardware-")
         .suffix(".log")
         .tempfile_in(&directory)?
         .keep()
-        .context("Create the INOVA hardware log")
+        .context("Create the hardware log")
 }

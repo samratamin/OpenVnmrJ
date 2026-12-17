@@ -987,17 +987,17 @@ impl App {
                 ("Receiver gain", "gain", "dB"),
             ],
         );
-        if self.profile.console == ConsoleFamily::Inova {
+        if self.profile.console.uses_tcp_broker() || self.profile.console.is_dds() {
             if ui.button("Select Compiled PSG Bundle…").clicked() {
-                let mut dialog = rfd::FileDialog::new().set_title("Select INOVA PSG bundle");
-                if let Some(path) = &self.inova_program {
+                let mut dialog = rfd::FileDialog::new().set_title("Select console PSG bundle");
+                if let Some(path) = &self.compiled_program {
                     dialog = dialog.set_directory(path);
                 }
                 if let Some(path) = dialog.pick_folder() {
-                    self.inova_program = Some(path);
+                    self.compiled_program = Some(path);
                 }
             }
-            if let Some(path) = &self.inova_program {
+            if let Some(path) = &self.compiled_program {
                 ui.label(path.display().to_string());
             }
         } else if !cfg!(feature = "reference-runtime")
@@ -1018,15 +1018,16 @@ impl App {
 
     fn acquisition_actions(&mut self, ui: &mut Ui) {
         let inova = self.profile.console == ConsoleFamily::Inova;
+        let native = self.profile.console.uses_tcp_broker() || self.profile.console.is_dds();
         let idle = self.acquisition_task.is_none() && self.inova_job.is_none();
         let reference_ready = cfg!(feature = "reference-runtime") && self.report.ready;
         let can_start = idle
-            && if inova {
-                self.inova_program.is_some() || self.current_parameters().is_some()
+            && if native {
+                self.compiled_program.is_some() || (inova && self.current_parameters().is_some())
             } else {
                 reference_ready && self.template.is_some()
             };
-        let can_abort = if inova {
+        let can_abort = if native {
             self.inova_job.is_some()
         } else {
             idle && reference_ready
@@ -1051,7 +1052,7 @@ impl App {
             self.refresh_report();
             self.open_config();
         }
-        let can_open = if inova {
+        let can_open = if native {
             self.latest_native_fid.is_some()
         } else {
             cfg!(feature = "reference-runtime") && self.profile.console != ConsoleFamily::Offline
@@ -1060,10 +1061,10 @@ impl App {
             .add_enabled(can_open, Button::new("Open Latest FID"))
             .clicked()
         {
-            let path = if inova {
+            let path = if native {
                 self.latest_native_fid
                     .clone()
-                    .ok_or_else(|| anyhow::anyhow!("No native INOVA data yet"))
+                    .ok_or_else(|| anyhow::anyhow!("No native acquisition data yet"))
             } else {
                 instrument::latest_fid(&self.profile)
             };

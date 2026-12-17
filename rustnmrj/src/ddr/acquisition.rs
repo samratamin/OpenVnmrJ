@@ -1,0 +1,1282 @@
+// Native DDR download and FID receive for resident, single-receiver C PSG programs.
+// Controller records and transfer commands follow nvsendproc, nvrecvproc,
+// nvpsg/PSGFileHeader.h and the unchanged monitor/data IDL.
+use super::{DISCOVERY_TIMEOUT, Monitor, POLL, REQUEST_TIMEOUT, participant, reliable, wire};
+use crate::{
+    fid::Parameters,
+    inova::{acquisition::Outcome, control::Snapshot},
+    instrument::ConsoleFamily,
+};
+use anyhow::{Context, Result, bail, ensure};
+use rustdds::{
+    DomainParticipant, DomainParticipantStatusEvent, GUID, RTPSEntity, TopicKind,
+    serialization::{CDRDeserializerAdapter, CDRSerializerAdapter},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Write},
+    net::Ipv4Addr,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
+
+type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
+type Writer<T> = rustdds::with_key::DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
+
+const COMBO_BYTES: usize = 24;
+const MAX_FRAGMENT: usize = 32_000;
+const MAX_ASSET: usize = 64 * 1024 * 1024;
+const MAX_RECEIVER_PACKET: usize = 64_000;
+const DOWNLOAD: i16 = 1;
+const BUFFER_QUERY: i16 = 6;
+const BUFFER_REPLY: i16 = 7;
+const TRANSFER_START: i16 = 8;
+const TRANSFER_COMPLETE: i16 = 9;
+const APARSER: i32 = 3;
+const ABORT: i32 = 4;
+const UPLINK_READY: i32 = 10;
+const UPLINK_DONE: i32 = 20;
+
+#[derive(Clone)]
+struct Record {
+    kind: u32,
+    number: u32,
+    bytes: Vec<u8>,
+}
+
+struct Program {
+    procpar: Vec<u8>,
+    points: u32,
+    width: u32,
+    elements: u32,
+    receiver_mode: u16,
+    timeout: Duration,
+    controllers: BTreeMap<String, Vec<Record>>,
+}
+
+fn word(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("Open {}", path.display()))?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "{} exceeds the acquisition asset size limit",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+fn decode_records(data: &[u8]) -> Result<Vec<Record>> {
+    let mut cursor = data;
+    let mut records = Vec::new();
+    while !cursor.is_empty() {
+        ensure!(
+            cursor.len() >= COMBO_BYTES,
+            "Truncated DDR PSG record header"
+        );
+        let length = COMBO_BYTES + word(cursor, 4) as usize;
+        let bytes = cursor
+            .get(..length)
+            .context("Truncated DDR PSG record payload")?;
+        let id = word(bytes, 0);
+        let kind = id >> 28;
+        let number = id & 0x0fff_ffff;
+        ensure!(
+            (1..=4).contains(&kind),
+            "Unsupported DDR PSG record type {kind}"
+        );
+        records.push(Record {
+            kind,
+            number,
+            bytes: bytes.to_vec(),
+        });
+        cursor = &cursor[length..];
+    }
+    Ok(records)
+}
+
+fn node_name(name: &str) -> bool {
+    ["master", "rf", "ddr", "grad", "pfg", "lock"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|suffix| matches!(suffix.parse::<u8>(), Ok(1..=16)))
+        })
+}
+
+impl Program {
+    fn open(folder: &Path) -> Result<Self> {
+        let procpar = read(&folder.join("procpar"), 8 * 1024 * 1024)?;
+        let params = Parameters::load_bytes(&procpar)?;
+        let integer = |name, min, max| {
+            let value = params
+                .number(name)
+                .with_context(|| format!("Missing DDR parameter {name}"))?;
+            ensure!(
+                (f64::from(min)..=f64::from(max)).contains(&value) && value.fract() == 0.0,
+                "Invalid DDR parameter {name}"
+            );
+            Ok(value as u32)
+        };
+        let points = integer("np", 2u32, 8 * 1024 * 1024)?;
+        ensure!(
+            points.is_multiple_of(2),
+            "DDR FIDs require pairs of quadrature points"
+        );
+        let elements = integer("arraydim", 1, 32767)?;
+        let scans = integer("nt", 1, i32::MAX as u32)?;
+        let width = match params.text("dp") {
+            Some("y") => 4,
+            Some("n") => 2,
+            _ => bail!("DDR procpar requires dp='y' or dp='n'"),
+        };
+        ensure!(
+            params.text("il").is_none_or(|value| value == "n")
+                && params
+                    .text("rcvrs")
+                    .is_none_or(|value| value.starts_with('y')
+                        && value.bytes().filter(|&b| b == b'y').count() == 1)
+                && params.number("nf").unwrap_or(1.0) == 1.0
+                && params.number("celem").unwrap_or(0.0) == 0.0,
+            "Native DDS acquisition requires a fresh, noninterleaved experiment using the first DDR receiver"
+        );
+        let mut by_node = BTreeMap::<String, Vec<(u8, Vec<Record>)>>::new();
+        let mut used = 0;
+        let mut common = None;
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((stem, node)) = name.to_str().and_then(|name| name.rsplit_once('.')) else {
+                continue;
+            };
+            if node == "InitAcqObject" && stem.ends_with(".init") {
+                ensure!(
+                    common.is_none(),
+                    "More than one original DDR initial low-core file"
+                );
+                let bytes = read(&entry.path(), MAX_ASSET - used)?;
+                used += bytes.len();
+                common = Some(decode_records(&bytes)?);
+                continue;
+            }
+            if !node_name(node) {
+                continue;
+            }
+            let priority = if stem.ends_with(".pat") {
+                2
+            } else if stem.ends_with(".ps") {
+                3
+            } else if stem.ends_with(".init") {
+                1
+            } else {
+                ensure!(
+                    !stem.ends_with(".pre") && !stem.ends_with(".post"),
+                    "Separated DDR pre/post sequences require the full firmware scheduler"
+                );
+                continue;
+            };
+            let bytes = read(&entry.path(), MAX_ASSET - used)?;
+            used += bytes.len();
+            by_node
+                .entry(node.to_owned())
+                .or_default()
+                .push((priority, decode_records(&bytes)?));
+        }
+        ensure!(
+            by_node.contains_key("master1")
+                && by_node.contains_key("ddr1")
+                && by_node.keys().any(|node| node.starts_with("rf")),
+            "The DDS bundle needs original per-controller DDR PSG files, including master1, ddr1 and RF"
+        );
+        let common =
+            common.context("Missing original .init.InitAcqObject low-core and table file")?;
+        ensure!(
+            common
+                .first()
+                .is_some_and(|record| record.kind == 1 && record.number == 0),
+            "Invalid DDR low-core header"
+        );
+        let mut controllers = BTreeMap::new();
+        for (node, mut files) in by_node {
+            files.sort_by_key(|(priority, _)| *priority);
+            let records = common
+                .iter()
+                .cloned()
+                .chain(files.into_iter().flat_map(|(_, records)| records))
+                .collect::<Vec<_>>();
+            let mut ids = BTreeSet::new();
+            ensure!(
+                records
+                    .iter()
+                    .all(|record| ids.insert((record.kind, record.number))),
+                "Duplicate firmware buffer in {node}"
+            );
+            ensure!(
+                (0..=elements).all(|index| ids.contains(&(2, index))),
+                "{node} needs the original f0 startup A-code and one A-code per saved array element"
+            );
+            ensure!(
+                ids.iter().filter(|&&(kind, _)| kind == 2).count() == elements as usize + 1,
+                "{node} has extra A-code records beyond the saved array"
+            );
+            ensure!(
+                ids.contains(&(1, 0)),
+                "{node} real-time setup record lc0 is missing"
+            );
+            controllers.insert(node, records);
+        }
+        let per_scan = ["at", "d1", "d2", "pad"]
+            .into_iter()
+            .map(|name| {
+                params
+                    .values(name)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.parse::<f64>().ok())
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .fold(0.0, f64::max)
+            })
+            .sum::<f64>();
+        let timeout =
+            Duration::from_secs_f64((f64::from(scans) * per_scan + 120.0).clamp(120.0, 86_400.0));
+        // S_DDR, S_DATA, S_OLD_COMPLEX and, for dp='y', IEEE-754 S_FLOAT.
+        let receiver_mode = 0x00c1 | if width == 4 { 8 } else { 0 };
+        Ok(Self {
+            procpar,
+            points,
+            width,
+            elements,
+            receiver_mode,
+            timeout,
+            controllers,
+        })
+    }
+
+    fn data_bytes(&self) -> u32 {
+        self.points * self.width
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EndpointMatches {
+    readers: BTreeMap<GUID, BTreeSet<GUID>>,
+    writers: BTreeMap<GUID, BTreeSet<GUID>>,
+    download_nodes: BTreeMap<GUID, String>,
+}
+
+impl EndpointMatches {
+    pub fn event(&mut self, event: &DomainParticipantStatusEvent) {
+        match event {
+            DomainParticipantStatusEvent::RemoteReaderMatched {
+                local_writer,
+                remote_reader,
+            } => {
+                self.readers
+                    .entry(*local_writer)
+                    .or_default()
+                    .insert(*remote_reader);
+            }
+            DomainParticipantStatusEvent::RemoteWriterMatched {
+                local_reader,
+                remote_writer,
+            } => {
+                self.writers
+                    .entry(*local_reader)
+                    .or_default()
+                    .insert(*remote_writer);
+            }
+            DomainParticipantStatusEvent::ReaderDetected { reader }
+                if reader.type_name == "Codes_Downld" =>
+            {
+                if let Some(node) = reader
+                    .topic_name
+                    .strip_prefix("h/")
+                    .and_then(|tail| tail.strip_suffix("/dwnld/strm"))
+                {
+                    self.download_nodes.insert(reader.guid, node.into());
+                }
+            }
+            DomainParticipantStatusEvent::ReaderLost { guid, .. } => {
+                self.download_nodes.remove(guid);
+                self.readers.values_mut().for_each(|matches| {
+                    matches.remove(guid);
+                });
+            }
+            DomainParticipantStatusEvent::WriterLost { guid, .. } => {
+                self.writers.values_mut().for_each(|matches| {
+                    matches.remove(guid);
+                });
+            }
+            DomainParticipantStatusEvent::ParticipantLost { id, .. } => {
+                self.download_nodes.retain(|guid, _| guid.prefix != *id);
+                self.readers
+                    .values_mut()
+                    .chain(self.writers.values_mut())
+                    .for_each(|matches| {
+                        matches.retain(|guid| guid.prefix != *id);
+                    });
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Transfer {
+    monitor: Monitor,
+    control: BTreeMap<String, Writer<CodeDownload>>,
+    replies: Reader<CodeDownload>,
+    uplink: Writer<DataUpload>,
+    data: Reader<DataUpload>,
+}
+
+impl Transfer {
+    fn open(participant: DomainParticipant, program: &Program) -> Result<Self> {
+        let qos = reliable();
+        let subscriber = participant.create_subscriber(&qos)?;
+        let publisher = participant.create_publisher(&qos)?;
+        let topic =
+            |name, ty: &str| participant.create_topic(name, ty.into(), &qos, TopicKind::WithKey);
+        let mut control = BTreeMap::new();
+        for node in program.controllers.keys() {
+            let topic = topic(format!("h/{node}/dwnld/strm"), "Codes_Downld")?;
+            control.insert(node.clone(), publisher.create_datawriter_cdr(&topic, None)?);
+        }
+        Ok(Self {
+            replies: subscriber
+                .create_datareader_cdr(&topic("cntlr/dwnld/reply".into(), "Codes_Downld")?, None)?,
+            uplink: publisher.create_datawriter_cdr(
+                &topic("h/ddr1/upload/reply".into(), "Data_Upload")?,
+                None,
+            )?,
+            data: subscriber
+                .create_datareader_cdr(&topic("upload/strm".into(), "Data_Upload")?, None)?,
+            monitor: Monitor::open(participant)?,
+            control,
+        })
+    }
+
+    fn endpoint(&self, writer: GUID) -> Option<GUID> {
+        let readers = self.monitor.endpoints.readers.get(&writer)?;
+        (readers.len() == 1).then(|| *readers.first().unwrap())
+    }
+
+    fn peers(&mut self, master: GUID) -> Result<(GUID, BTreeMap<String, GUID>)> {
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        loop {
+            self.monitor.poll_discovery();
+            let nodes = self
+                .control
+                .iter()
+                .map(|(node, writer)| {
+                    self.endpoint(writer.guid())
+                        .map(|peer| (node.clone(), peer))
+                })
+                .collect::<Option<BTreeMap<_, _>>>();
+            if let Some(nodes) = nodes
+                && let Some(uplink) = self.endpoint(self.uplink.guid())
+                && let Some(data) = self.monitor.endpoints.writers.get(&self.data.guid())
+                && data.len() == 1
+                && let Some(replies) = self.monitor.endpoints.writers.get(&self.replies.guid())
+                && nodes.values().all(|endpoint| {
+                    replies
+                        .iter()
+                        .any(|writer| writer.prefix == endpoint.prefix)
+                })
+            {
+                let data = *data.first().unwrap();
+                ensure!(
+                    nodes["master1"].prefix == master.prefix
+                        && nodes["ddr1"].prefix == uplink.prefix
+                        && uplink.prefix == data.prefix,
+                    "Discovery did not identify a single matching master and DDR1 receiver"
+                );
+                let advertised = self
+                    .monitor
+                    .endpoints
+                    .download_nodes
+                    .values()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>();
+                let expected = self
+                    .control
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>();
+                if expected.is_subset(&advertised) {
+                    ensure!(
+                        advertised == expected,
+                        "Console controller set {advertised:?} differs from the prepared PSG controller set {expected:?}"
+                    );
+                    return Ok((data, nodes));
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "DDS controller discovery incomplete. Required {:?}. Discovered {:?}",
+                self.control.keys(),
+                self.monitor.endpoints.download_nodes.values()
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    fn download_command(&self, node: &str, command: i16, status: i16, label: &str) -> Result<()> {
+        self.control[node]
+            .write(
+                CodeDownload {
+                    command,
+                    status,
+                    node_id: node.into(),
+                    label: label.into(),
+                    ..CodeDownload::default()
+                },
+                None,
+            )
+            .map_err(|error| anyhow::anyhow!("DDS download {node}, message {command}: {error}"))
+    }
+
+    fn capacity(&mut self, node: &str, peer: GUID) -> Result<i16> {
+        self.download_command(node, BUFFER_QUERY, 0, "Query for NBufs")?;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(sample) = self.replies.take_next_sample()? {
+                if sample.sample_info().publication_handle().prefix == peer.prefix
+                    && let Some(reply) = sample.into_value().value()
+                    && reply.node_id == node
+                    && reply.command == BUFFER_REPLY
+                {
+                    return Ok(reply.status);
+                }
+            } else {
+                thread::sleep(POLL);
+            }
+        }
+        bail!("No DDS named-buffer capacity reply from {node}")
+    }
+
+    fn send_record(
+        &self,
+        node: &str,
+        basename: &str,
+        record: &Record,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let kind = ["", "lc", "f", "p", "t"][record.kind as usize];
+        let label = format!("{basename}{kind}{}", record.number);
+        let crc = crc32(&record.bytes);
+        for (fragment, data) in record.bytes.chunks(MAX_FRAGMENT).enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                bail!("DDS download canceled");
+            }
+            self.control[node]
+                .write(
+                    CodeDownload {
+                        command: DOWNLOAD,
+                        total_bytes: record.bytes.len() as u32,
+                        offset: (fragment * MAX_FRAGMENT) as u32,
+                        sequence: if record.kind == 2 {
+                            record.number + 1
+                        } else {
+                            1
+                        },
+                        ack_interval: if record.kind == 2 { 50 } else { 1 },
+                        crc,
+                        node_id: node.into(),
+                        label: label.clone(),
+                        data: data.to_vec(),
+                        ..CodeDownload::default()
+                    },
+                    None,
+                )
+                .map_err(|error| anyhow::anyhow!("Transfer {node} {label}: {error}"))?;
+            ensure!(
+                self.control[node].wait_for_acknowledgments(REQUEST_TIMEOUT)?,
+                "DDS delivery acknowledgement timed out for {node} {label}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn signal_receiver(&self, command: i32) -> Result<()> {
+        self.uplink
+            .write(
+                DataUpload {
+                    sequence: command,
+                    element: 0,
+                    total_bytes: if command == UPLINK_READY { 64 } else { 0 },
+                    ..DataUpload::default()
+                },
+                None,
+            )
+            .map_err(|error| anyhow::anyhow!("DDS receiver command {command}: {error}"))?;
+        ensure!(
+            self.uplink.wait_for_acknowledgments(REQUEST_TIMEOUT)?,
+            "DDR receiver did not acknowledge command {command}"
+        );
+        Ok(())
+    }
+}
+
+struct Acquisition<'a> {
+    program: &'a Program,
+    folder: &'a Path,
+    cancel: &'a AtomicBool,
+    log: &'a dyn Fn(String),
+    observe: &'a dyn Fn(Snapshot),
+}
+
+pub(crate) fn inspect(folder: &Path) -> Result<String> {
+    let program = Program::open(folder)?;
+    let nodes = program
+        .controllers
+        .iter()
+        .map(|(node, records)| format!("{node}: {} buffers", records.len()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "{} FID(s), {} points per FID, {}-bit samples\n{nodes}",
+        program.elements,
+        program.points,
+        program.width * 8
+    ))
+}
+
+pub(crate) fn run(
+    interface: Ipv4Addr,
+    family: ConsoleFamily,
+    bundle: &Path,
+    folder: &Path,
+    cancel: &AtomicBool,
+    log: &impl Fn(String),
+    observe: &impl Fn(Snapshot),
+) -> Result<Outcome> {
+    let program = Program::open(bundle).context("Read original per-controller DDR PSG bundle")?;
+    let acquisition = Acquisition {
+        program: &program,
+        folder,
+        cancel,
+        log,
+        observe,
+    };
+    acquisition.run(participant(0, interface)?, family)
+}
+
+impl Acquisition<'_> {
+    fn run(&self, domain: DomainParticipant, family: ConsoleFamily) -> Result<Outcome> {
+        let mut transfer = Transfer::open(domain, self.program)?;
+        let (master, status) = transfer.monitor.initial_status()?;
+        ensure!(
+            status.family() == Some(family) && status.state == 10,
+            "DDS go requires the configured {} console in idle state. Received console ID {}, state {}",
+            family.label(),
+            status.console_id,
+            status.state
+        );
+        (self.observe)(Snapshot::from_ddr(&status));
+        let status_before = status.operations;
+        let (data_writer, controllers) = transfer.peers(master)?;
+        (self.log)(format!(
+            "DDS endpoints matched for {:?}",
+            controllers.keys()
+        ));
+        let label = crate::inova::acquisition::buffer_label();
+        let mut announced = Vec::new();
+        let mut ready = false;
+        let mut running = false;
+        let mut abort_sent = false;
+        let staging = tempfile::Builder::new()
+            .prefix(".ddr-")
+            .tempdir_in(self.folder)?;
+        fs::write(staging.path().join("procpar"), &self.program.procpar)?;
+        let mut output = File::create(staging.path().join("fid"))?;
+        self.header(&mut output)?;
+        let mut completed = 0;
+        let result = (|| -> Result<bool> {
+            for (node, peer) in &controllers {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let available = transfer.capacity(node, *peer)?;
+                ensure!(
+                    usize::try_from(available)
+                        .is_ok_and(|slots| slots >= self.program.controllers[node].len()),
+                    "{node} reports {available} free named buffers. This experiment needs {} resident buffers",
+                    self.program.controllers[node].len()
+                );
+                (self.log)(format!("{node} reports {available} free named buffers"));
+            }
+            transfer.monitor.verify_master(master)?;
+            for node in controllers.keys() {
+                transfer.download_command(node, TRANSFER_START, 60, "Start of Transfer")?;
+                announced.push(node);
+            }
+            for (node, records) in &self.program.controllers {
+                for record in records {
+                    transfer.send_record(node, &label, record, self.cancel)?;
+                }
+                (self.log)(format!("{node} received {} DDS records", records.len()));
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            // The status has to come from this master after the discovery
+            // baseline. Reject a console that changed state during download.
+            let (_, fresh) = transfer
+                .monitor
+                .request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, next)| {
+                    *writer == master && next.operations != status.operations
+                })?
+                .context("No fresh DDS status before go")?;
+            ensure!(
+                fresh.state == 10 && fresh.family() == Some(family),
+                "The DDS master left idle state during download"
+            );
+            transfer.monitor.verify_master(master)?;
+            ready = true;
+            transfer.signal_receiver(UPLINK_READY)?;
+            let tables = self.program.controllers["master1"]
+                .iter()
+                .filter(|record| record.kind == 4)
+                .count();
+            transfer.monitor.send(MonitorCommand {
+                cmd: APARSER,
+                arg1: self.program.elements as i32 + 1,
+                arg2: tables as i32,
+                msgstr: label.clone(),
+                ..MonitorCommand::default()
+            })?;
+            running = true;
+            (self.log)(format!("{label}: requested DDS APARSER"));
+            let mut finished_transfers = 0;
+            for node in &announced {
+                transfer.download_command(node, TRANSFER_COMPLETE, 0, "Transfer Cmplt")?;
+                finished_transfers += 1;
+            }
+            announced.drain(..finished_transfers);
+            self.receive(
+                &mut transfer,
+                master,
+                data_writer,
+                &mut output,
+                &mut completed,
+                &mut abort_sent,
+            )
+        })();
+
+        for node in announced {
+            let _ = transfer.download_command(node, TRANSFER_COMPLETE, 0, "Transfer Cmplt");
+        }
+        if result.is_err() && running && !abort_sent {
+            match transfer
+                .monitor
+                .verify_master(master)
+                .and_then(|()| transfer.monitor.send(MonitorCommand::new(ABORT)))
+            {
+                Ok(()) => (self.log)("Requested DDS abort after acquisition error".into()),
+                Err(error) => (self.log)(format!("DDS abort could not be sent: {error:#}")),
+            }
+        }
+        let completion = if ready {
+            transfer.signal_receiver(UPLINK_DONE).and_then(|()| {
+                let (_, idle) = transfer
+                    .monitor
+                    .request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, status)| {
+                        *writer == master
+                            && status.state == 10
+                            && status.operations != status_before
+                    })?
+                    .context("DDS master did not confirm idle state after receiver completion")?;
+                (self.observe)(Snapshot::from_ddr(&idle));
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &completion {
+            (self.log)(format!("DDR receiver completion: {error:#}"));
+        }
+        let result = result.and_then(|complete| completion.map(|()| complete));
+        if completed > 0 {
+            use std::io::{Seek, SeekFrom};
+            output.seek(SeekFrom::Start(0))?;
+            output.write_all(&completed.to_be_bytes())?;
+            output.sync_all()?;
+        }
+        drop(output);
+        let archive = if completed == 0 {
+            None
+        } else {
+            Some(crate::inova::acquisition::publish(
+                staging,
+                self.folder,
+                &label,
+            )?)
+        };
+        let (message, failed) = match result {
+            Ok(true) => (
+                format!(
+                    "{} acquisition complete · {completed} FID(s)",
+                    family.label()
+                ),
+                false,
+            ),
+            Ok(false) => (
+                format!(
+                    "{} acquisition canceled · {completed} FID(s)",
+                    family.label()
+                ),
+                false,
+            ),
+            Err(error) => (
+                format!(
+                    "{} acquisition stopped · {completed} complete FIDs\n{error:#}",
+                    family.label()
+                ),
+                true,
+            ),
+        };
+        Ok(Outcome {
+            archive,
+            message,
+            failed,
+        })
+    }
+
+    fn header(&self, output: &mut File) -> Result<()> {
+        let bytes = self.program.data_bytes();
+        for word in [
+            self.program.elements,
+            1,
+            self.program.points,
+            self.program.width,
+            bytes,
+            bytes + 28,
+        ] {
+            output.write_all(&word.to_be_bytes())?;
+        }
+        output.write_all(&0_u16.to_be_bytes())?;
+        output.write_all(&self.program.receiver_mode.to_be_bytes())?;
+        output.write_all(&1_u32.to_be_bytes())?;
+        Ok(())
+    }
+
+    fn receive(
+        &self,
+        transfer: &mut Transfer,
+        master: GUID,
+        data_writer: GUID,
+        output: &mut File,
+        completed: &mut u32,
+        abort_sent: &mut bool,
+    ) -> Result<bool> {
+        let mut deadline = Instant::now() + self.program.timeout;
+        let mut next_status = Instant::now();
+        let mut aborting = false;
+        let mut fid = None;
+        while Instant::now() < deadline {
+            if !aborting && self.cancel.load(Ordering::Acquire) {
+                transfer.monitor.verify_master(master)?;
+                transfer.monitor.send(MonitorCommand::new(ABORT))?;
+                aborting = true;
+                *abort_sent = true;
+                deadline = Instant::now() + Duration::from_secs(30);
+                (self.log)("Sent DDS abort and waiting for firmware acknowledgement".into());
+            }
+            if Instant::now() >= next_status {
+                transfer
+                    .monitor
+                    .send(MonitorCommand::new(wire::GETSTATBLOCK))?;
+                next_status = Instant::now() + Duration::from_secs(1);
+            }
+            if let Some(sample) = transfer.monitor.status.take_next_sample()?
+                && sample.sample_info().publication_handle() == master
+            {
+                let snapshot = Snapshot::from_ddr(sample.value());
+                (self.observe)(snapshot);
+            }
+            let Some(sample) = transfer.data.take_next_sample()? else {
+                thread::sleep(POLL);
+                continue;
+            };
+            if sample.sample_info().publication_handle() != data_writer {
+                continue;
+            }
+            let Some(packet) = sample.into_value().value() else {
+                continue;
+            };
+            match packet.kind {
+                1 => {
+                    ensure!(
+                        packet.data.len() == 48 && packet.total_bytes == 48 && packet.offset == 0,
+                        "Invalid DDR FID status block size"
+                    );
+                    ensure!(
+                        crc32(&packet.data) == packet.crc,
+                        "DDR FID status CRC mismatch"
+                    );
+                    let status = FidHeader::read(&packet.data);
+                    match status.done {
+                        7 | 16 | 18 if aborting => return Ok(false),
+                        7 | 15 | 16 | 17 | 18 => bail!(
+                            "DDR terminal status {}, error {}",
+                            status.done,
+                            status.error
+                        ),
+                        14 => (self.log)(format!("DDR acquisition warning {}", status.error)),
+                        60 => {
+                            ensure!(
+                                fid.is_none(),
+                                "DDR sent a zero FID before the prior transfer completed"
+                            );
+                            self.commit(
+                                &status,
+                                &vec![0; self.program.data_bytes() as usize],
+                                output,
+                                completed,
+                            )?;
+                        }
+                        11 | 12 => {
+                            ensure!(
+                                fid.is_none(),
+                                "DDR sent a new FID before the prior transfer completed"
+                            );
+                            ensure!(
+                                status.points == self.program.points
+                                    && status.bytes == self.program.data_bytes(),
+                                "DDR FID dimensions disagree with procpar"
+                            );
+                            fid = Some((status, Vec::new(), None));
+                        }
+                        _ => bail!("Unknown DDR FID done code {}", status.done),
+                    }
+                }
+                2 => {
+                    let (status, bytes, checksum) = fid
+                        .as_mut()
+                        .context("DDR FID payload arrived without its status block")?;
+                    ensure!(
+                        (1..=MAX_RECEIVER_PACKET).contains(&packet.data.len())
+                            && packet.offset as usize == bytes.len()
+                            && packet.total_bytes == status.bytes
+                            && bytes.len() + packet.data.len() <= status.bytes as usize,
+                        "Inconsistent DDS fragment for FID {}",
+                        status.element
+                    );
+                    ensure!(
+                        *checksum.get_or_insert(packet.crc) == packet.crc,
+                        "DDR FID checksum changed between fragments"
+                    );
+                    bytes.extend(packet.data);
+                    if bytes.len() == status.bytes as usize {
+                        ensure!(
+                            packet.crc == 0 || crc32(bytes) == packet.crc,
+                            "DDR FID {} data CRC mismatch",
+                            status.element
+                        );
+                        if status.done == 11 {
+                            self.commit(status, bytes, output, completed)?;
+                        }
+                        fid = None;
+                    }
+                }
+                other => bail!("Unexpected DDS upload message type {other}"),
+            }
+            if *completed == self.program.elements {
+                return Ok(true);
+            }
+        }
+        bail!(if aborting {
+            "No DDS firmware acknowledgement after abort"
+        } else {
+            "Timed out waiting for DDR FID data"
+        })
+    }
+
+    fn commit(
+        &self,
+        status: &FidHeader,
+        data: &[u8],
+        output: &mut File,
+        completed: &mut u32,
+    ) -> Result<()> {
+        ensure!(
+            status.element == *completed + 1
+                && status.transients > 0
+                && status.transients <= i32::MAX as u32
+                && status.points == self.program.points
+                && status.bytes == self.program.data_bytes(),
+            "Unexpected DDR FID {} at archive block {}",
+            status.element,
+            *completed + 1
+        );
+        for word in [0, self.program.receiver_mode, status.element as u16, 0] {
+            output.write_all(&word.to_be_bytes())?;
+        }
+        output.write_all(&status.transients.to_be_bytes())?;
+        output.write_all(&[0; 16])?;
+        output.write_all(data)?;
+        *completed += 1;
+        (self.log)(format!(
+            "Saved DDR FID {} of {}",
+            *completed, self.program.elements
+        ));
+        Ok(())
+    }
+}
+
+struct FidHeader {
+    element: u32,
+    transients: u32,
+    points: u32,
+    bytes: u32,
+    done: u32,
+    error: u32,
+}
+
+impl FidHeader {
+    fn read(data: &[u8]) -> Self {
+        Self {
+            element: word(data, 0),
+            transients: word(data, 8),
+            points: word(data, 16),
+            bytes: word(data, 20),
+            done: word(data, 36) & 0xffff,
+            error: word(data, 40),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fid::Dataset;
+    use std::sync::{Arc, mpsc};
+
+    fn record(kind: u32, number: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut result = Vec::new();
+        for word in [(kind << 28) | number, bytes.len() as u32, 0, 0, 0, 0] {
+            result.extend(word.to_be_bytes());
+        }
+        result.extend(bytes);
+        result
+    }
+
+    fn fixture(root: &Path) {
+        let mut procpar = String::new();
+        for (name, kind, value) in [
+            ("np", 1, "4"),
+            ("arraydim", 1, "2"),
+            ("nt", 1, "8"),
+            ("dp", 2, "\"y\""),
+        ] {
+            use std::fmt::Write as _;
+            writeln!(
+                procpar,
+                "{name} 1 {kind} 50000 0 0 1 1 0 1 64\n1 {value}\n0"
+            )
+            .unwrap();
+        }
+        fs::write(root.join("procpar"), procpar).unwrap();
+        fs::write(
+            root.join("run.init.InitAcqObject"),
+            record(1, 0, &[0x5a; 32]),
+        )
+        .unwrap();
+        for node in ["master1", "rf1", "ddr1"] {
+            fs::write(root.join(format!("run.init.{node}")), record(2, 0, &[0; 4])).unwrap();
+            fs::write(
+                root.join(format!("run.ps.{node}")),
+                [record(2, 1, &[1; 34_000]), record(2, 2, &[2; 28])].concat(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn send_fid(writer: &Writer<DataUpload>, element: u32, done: u32) {
+        let status: Vec<_> = [element, 0, 8, 8, 4, 16, 0, 0, 0, done, 0_u32, 0]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        writer
+            .write(
+                DataUpload {
+                    key: 1,
+                    kind: 1,
+                    total_bytes: 48,
+                    crc: crc32(&status),
+                    data: status,
+                    ..DataUpload::default()
+                },
+                None,
+            )
+            .unwrap();
+        if done == 11 {
+            let values: Vec<_> = [42.0_f32 + (element - 1) as f32, 1.5, -1.0, -0.25]
+                .into_iter()
+                .flat_map(f32::to_be_bytes)
+                .collect();
+            for offset in [0, 8] {
+                writer
+                    .write(
+                        DataUpload {
+                            key: 1,
+                            kind: 2,
+                            offset,
+                            element,
+                            total_bytes: 16,
+                            crc: crc32(&values),
+                            data: values[offset as usize..offset as usize + 8].to_vec(),
+                            ..DataUpload::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ddr_download_and_float_fids_over_rtps() {
+        for (domain, family, abort) in [
+            (117, ConsoleFamily::Mr, false),
+            (118, ConsoleFamily::Ddr, true),
+        ] {
+            let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
+            let source = tempfile::tempdir().unwrap();
+            fixture(source.path());
+            let program = Program::open(source.path()).unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            let canceled = Arc::new(AtomicBool::new(false));
+            let request_abort = canceled.clone();
+            let simulator = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
+            let qos = reliable();
+            let listener = simulator.status_listener();
+            let pub_ = simulator.create_publisher(&qos).unwrap();
+            let sub = simulator.create_subscriber(&qos).unwrap();
+            let key_topic = |name: String, ty: &str| {
+                simulator
+                    .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
+                    .unwrap()
+            };
+            let nodes = ["master1", "rf1", "ddr1"];
+            let mut downloads: Vec<Reader<CodeDownload>> = nodes
+                .iter()
+                .map(|node| {
+                    sub.create_datareader_cdr(
+                        &key_topic(format!("h/{node}/dwnld/strm"), "Codes_Downld"),
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let replies = pub_
+                .create_datawriter_cdr(&key_topic("cntlr/dwnld/reply".into(), "Codes_Downld"), None)
+                .unwrap();
+            let data = pub_
+                .create_datawriter_cdr(&key_topic("upload/strm".into(), "Data_Upload"), None)
+                .unwrap();
+            let mut uplink = sub
+                .create_datareader_cdr::<DataUpload>(
+                    &key_topic("h/ddr1/upload/reply".into(), "Data_Upload"),
+                    None,
+                )
+                .unwrap();
+            let command_topic = simulator
+                .create_topic(
+                    "h/master/cmdstrm".into(),
+                    "Monitor_Cmd".into(),
+                    &qos,
+                    TopicKind::NoKey,
+                )
+                .unwrap();
+            let status_qos = super::super::best_effort();
+            let status_topic = simulator
+                .create_topic(
+                    "master/h/constat".into(),
+                    "Console_Stat".into(),
+                    &status_qos,
+                    TopicKind::NoKey,
+                )
+                .unwrap();
+            let mut commands = sub
+                .create_datareader_no_key_cdr::<MonitorCommand>(&command_topic, None)
+                .unwrap();
+            let statuses = pub_
+                .create_datawriter_no_key_cdr::<wire::ConsoleStatus>(&status_topic, None)
+                .unwrap();
+            let (done, stop) = mpsc::channel();
+            let peer = thread::spawn(move || {
+                let _simulator = simulator;
+                let mut complete = BTreeSet::new();
+                let mut recipients = BTreeSet::new();
+                let mut chunks = BTreeMap::<(String, String), Vec<u8>>::new();
+                let mut ready = false;
+                let mut running = false;
+                let mut ended = false;
+                let mut sent = false;
+                let mut operations = 0i16;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    if stop.try_recv().is_ok() && ended && sent {
+                        return;
+                    }
+                    // Drain status events to keep discovery available under load.
+                    use rustdds::StatusEvented;
+                    while listener.try_recv_status().is_some() {}
+                    for (i, reader) in downloads.iter_mut().enumerate() {
+                        while let Some(sample) = reader.take_next_sample().unwrap() {
+                            let Some(message) = sample.into_value().value() else {
+                                continue;
+                            };
+                            let node = nodes[i];
+                            assert_eq!(message.node_id, node);
+                            match message.command {
+                                6 => replies
+                                    .write(
+                                        CodeDownload {
+                                            key: i as i32,
+                                            node_id: node.into(),
+                                            command: 7,
+                                            status: 24,
+                                            ..CodeDownload::default()
+                                        },
+                                        None,
+                                    )
+                                    .unwrap(),
+                                8 => {
+                                    assert!(recipients.insert(node));
+                                }
+                                9 => {
+                                    assert!(complete.insert(node));
+                                }
+                                1 => {
+                                    assert!(recipients.contains(node));
+                                    let label = message.label;
+                                    let records = chunks.entry((node.into(), label)).or_default();
+                                    assert_eq!(message.offset as usize, records.len());
+                                    records.extend(message.data);
+                                    if records.len() == message.total_bytes as usize {
+                                        assert_eq!(crc32(records), message.crc);
+                                    }
+                                }
+                                other => panic!("Unexpected download command {other}"),
+                            }
+                        }
+                    }
+                    if let Some(sample) = uplink.take_next_sample().unwrap()
+                        && let Some(command) = sample.into_value().value()
+                    {
+                        match command.sequence {
+                            10 => {
+                                assert_eq!(command.element, 0);
+                                ready = true;
+                            }
+                            20 => {
+                                ended = true;
+                                running = false;
+                            }
+                            other => panic!("Unexpected upload command {other}"),
+                        }
+                    }
+                    if let Some(sample) = commands.take_next_sample().unwrap() {
+                        let cmd = sample.into_value();
+                        match cmd.cmd {
+                            15 => {
+                                operations += 1;
+                                statuses
+                                    .write(
+                                        wire::ConsoleStatus {
+                                            data_type: 3,
+                                            state: if running { 20 } else { 10 },
+                                            operations,
+                                            console_id: family_id,
+                                            ..wire::ConsoleStatus::default()
+                                        },
+                                        None,
+                                    )
+                                    .unwrap();
+                            }
+                            3 => {
+                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (3, 0, 0));
+                                assert_eq!(chunks.len(), 12);
+                                for node in nodes {
+                                    for (name, length) in
+                                        [("lc0", 56), ("f0", 28), ("f1", 34_024), ("f2", 52)]
+                                    {
+                                        assert_eq!(
+                                            chunks[&(node.into(), format!("{}{name}", cmd.msgstr))]
+                                                .len(),
+                                            length
+                                        );
+                                    }
+                                }
+                                running = true;
+                            }
+                            4 => {
+                                assert!(running && sent && abort);
+                                send_fid(&data, 2, 16);
+                            }
+                            other => panic!("Unexpected monitor command {other}"),
+                        }
+                    }
+                    if ready && running && complete.len() == nodes.len() && !sent {
+                        send_fid(&data, 1, 11);
+                        if !abort {
+                            send_fid(&data, 2, 11);
+                        }
+                        sent = true;
+                    }
+                    thread::sleep(POLL);
+                }
+                panic!(
+                    "DDS acquisition simulator timed out: ready={ready}, running={running}, sent={sent}, ended={ended}"
+                );
+            });
+            let log = |message: String| {
+                eprintln!("{family:?}: {message}");
+                if abort && message.starts_with("Saved DDR FID 1") {
+                    request_abort.store(true, Ordering::Release);
+                }
+            };
+            let acquisition = Acquisition {
+                program: &program,
+                folder: destination.path(),
+                cancel: &canceled,
+                log: &log,
+                observe: &|_| {},
+            };
+            let result = acquisition.run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family);
+            let _ = done.send(());
+            let result = result.unwrap();
+            assert!(!result.failed, "{}", result.message);
+            assert!(
+                result
+                    .message
+                    .contains(if abort { "canceled" } else { "complete" })
+            );
+            peer.join().unwrap();
+            let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+            assert_eq!(dataset.header.trace_count(), if abort { 1 } else { 2 });
+            assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+            if !abort {
+                assert_eq!(dataset.trace(1).unwrap().points[0].re, 43.0);
+            }
+        }
+    }
+
+    #[test]
+    fn ddr_crc_matches_original_unfinalized_register() {
+        assert_eq!(crc32(b"123456789"), 0x340b_c6d9);
+    }
+}

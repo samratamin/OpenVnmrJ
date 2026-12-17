@@ -1,0 +1,469 @@
+// Native workstation endpoint for the DDR firmware family, including 400-MR.
+mod acquisition;
+pub(crate) use acquisition::{inspect as inspect_bundle, run as acquire};
+mod wire;
+pub(crate) use wire::ConsoleStatus;
+
+use anyhow::{Context, Result, ensure};
+use rustdds::{
+    DomainParticipant, DomainParticipantBuilder, DomainParticipantStatusEvent, GUID, QosPolicies,
+    QosPolicyBuilder, RTPSEntity, StatusEvented, TopicKind,
+    no_key::{DataReader, DataWriter},
+    policy::{History, Reliability},
+    serialization::{CDRDeserializerAdapter, CDRSerializerAdapter},
+};
+use std::{
+    net::Ipv4Addr,
+    thread,
+    time::{Duration, Instant},
+};
+use wire::MonitorCommand;
+
+type Reader<T> = DataReader<T, CDRDeserializerAdapter<T>>;
+type Writer<T> = DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(20);
+
+fn participant(domain: u16, interface: Ipv4Addr) -> Result<DomainParticipant> {
+    DomainParticipantBuilder::new(domain)
+        .with_only_networks([interface])
+        .same_host_loopback(interface.is_loopback())
+        .build()
+        .map_err(|error| anyhow::anyhow!("Open DDS domain {domain} on {interface}: {error}"))
+}
+
+fn reliable() -> QosPolicies {
+    QosPolicyBuilder::new()
+        .reliability(Reliability::Reliable {
+            max_blocking_time: rustdds::Duration::from_secs(1),
+        })
+        .history(History::KeepLast { depth: 32 })
+        .build()
+}
+
+fn best_effort() -> QosPolicies {
+    QosPolicyBuilder::new()
+        .reliability(Reliability::BestEffort)
+        .history(History::KeepLast { depth: 16 })
+        .build()
+}
+
+struct Monitor {
+    domain: DomainParticipant,
+    commands: Writer<MonitorCommand>,
+    replies: Reader<MonitorCommand>,
+    status: Reader<ConsoleStatus>,
+    discovery: rustdds::DomainParticipantStatusListener,
+    command_readers: std::collections::BTreeSet<GUID>,
+    status_writers: std::collections::BTreeSet<GUID>,
+    topics: std::collections::BTreeMap<String, String>,
+    endpoints: acquisition::EndpointMatches,
+}
+
+impl Monitor {
+    fn open(domain: DomainParticipant) -> Result<Self> {
+        let command_qos = reliable();
+        let status_qos = best_effort();
+        let discovery = domain.status_listener();
+        let subscriber = domain.create_subscriber(&QosPolicyBuilder::new().build())?;
+        let publisher = domain.create_publisher(&command_qos)?;
+        let command_topic = domain.create_topic(
+            wire::HOST_COMMAND.into(),
+            "Monitor_Cmd".into(),
+            &command_qos,
+            TopicKind::NoKey,
+        )?;
+        let reply_topic = domain.create_topic(
+            wire::CONSOLE_COMMAND.into(),
+            "Monitor_Cmd".into(),
+            &command_qos,
+            TopicKind::NoKey,
+        )?;
+        let status_topic = domain.create_topic(
+            wire::CONSOLE_STATUS.into(),
+            "Console_Stat".into(),
+            &status_qos,
+            TopicKind::NoKey,
+        )?;
+        Ok(Self {
+            commands: publisher
+                .create_datawriter_no_key_cdr(&command_topic, Some(command_qos.clone()))?,
+            replies: subscriber.create_datareader_no_key_cdr(&reply_topic, Some(command_qos))?,
+            status: subscriber.create_datareader_no_key_cdr(&status_topic, Some(status_qos))?,
+            domain,
+            discovery,
+            command_readers: Default::default(),
+            status_writers: Default::default(),
+            topics: Default::default(),
+            endpoints: Default::default(),
+        })
+    }
+
+    fn send(&self, command: MonitorCommand) -> Result<()> {
+        let code = command.cmd;
+        self.commands
+            .write(command, None)
+            .map_err(|error| anyhow::anyhow!("Publish DDS command {code}: {error}"))
+    }
+
+    fn poll_discovery(&mut self) {
+        while let Some(event) = self.discovery.try_recv_status() {
+            self.endpoints.event(&event);
+            match event {
+                DomainParticipantStatusEvent::TopicDetected { name, type_name }
+                    if self.topics.len() < 64 =>
+                {
+                    self.topics.insert(name, type_name);
+                }
+                DomainParticipantStatusEvent::RemoteReaderMatched {
+                    local_writer,
+                    remote_reader,
+                } if local_writer == self.commands.guid() => {
+                    self.command_readers.insert(remote_reader);
+                }
+                DomainParticipantStatusEvent::RemoteWriterMatched {
+                    local_reader,
+                    remote_writer,
+                } if local_reader == self.status.guid() => {
+                    self.status_writers.insert(remote_writer);
+                }
+                DomainParticipantStatusEvent::ReaderLost { guid, .. } => {
+                    self.command_readers.remove(&guid);
+                }
+                DomainParticipantStatusEvent::WriterLost { guid, .. } => {
+                    self.status_writers.remove(&guid);
+                }
+                DomainParticipantStatusEvent::ParticipantLost { id, .. } => {
+                    self.command_readers.retain(|guid| guid.prefix != id);
+                    self.status_writers.retain(|guid| guid.prefix != id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn initial_status(&mut self) -> Result<(GUID, ConsoleStatus)> {
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        match self.request_status(deadline, |_| true)? {
+            Some(status) => Ok(status),
+            None => {
+                let topics = self
+                    .topics
+                    .iter()
+                    .map(|(name, ty)| format!("{name} ({ty})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::bail!(
+                    "No Console_Stat reply on DDS domain {} after {} s. Discovered topics: {}",
+                    self.domain.domain_id(),
+                    DISCOVERY_TIMEOUT.as_secs(),
+                    if topics.is_empty() { "none" } else { &topics },
+                )
+            }
+        }
+    }
+
+    fn request_status(
+        &mut self,
+        deadline: Instant,
+        accepts: impl Fn(&(GUID, ConsoleStatus)) -> bool,
+    ) -> Result<Option<(GUID, ConsoleStatus)>> {
+        let mut next_request = Instant::now();
+        while Instant::now() < deadline {
+            self.poll_discovery();
+            if !self.command_readers.is_empty() && Instant::now() >= next_request {
+                self.send(MonitorCommand::new(wire::GETSTATBLOCK))?;
+                next_request = Instant::now() + Duration::from_millis(400);
+            }
+            if let Some(sample) = self.status.take_next_sample()? {
+                let writer = sample.sample_info().publication_handle();
+                let status = sample.into_value();
+                ensure!(
+                    status.data_type == 3,
+                    "Unexpected DDR Console_Stat data type {}",
+                    status.data_type
+                );
+                let received = (writer, status);
+                if accepts(&received) {
+                    return Ok(Some(received));
+                }
+            } else {
+                thread::sleep(POLL);
+            }
+        }
+        Ok(None)
+    }
+
+    fn verify_master(&mut self, status_writer: GUID) -> Result<()> {
+        self.poll_discovery();
+        ensure!(
+            self.command_readers.len() == 1
+                && self
+                    .command_readers
+                    .iter()
+                    .all(|reader| reader.prefix == status_writer.prefix)
+                && self.status_writers.len() == 1
+                && self.status_writers.contains(&status_writer),
+            "Hardware changes require a single MR/DDR master on the configured console network"
+        );
+        Ok(())
+    }
+
+    fn middleware_version(&mut self) -> Result<Option<String>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut next_request = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_request {
+                self.send(MonitorCommand::new(wire::NDDS_VER_QUERY))?;
+                next_request = Instant::now() + Duration::from_millis(400);
+            }
+            if let Some(reply) = self.replies.take_next_sample()? {
+                let reply = reply.into_value();
+                if reply.cmd == wire::NDDS_VER_QUERY && !reply.msgstr.is_empty() {
+                    return Ok(Some(reply.msgstr));
+                }
+            } else {
+                thread::sleep(POLL);
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn diagnose(
+    interface: Ipv4Addr,
+    expected: Option<crate::instrument::ConsoleFamily>,
+) -> Result<String> {
+    diagnose_in_domain(0, interface, expected)
+}
+
+fn diagnose_in_domain(
+    domain: u16,
+    interface: Ipv4Addr,
+    expected: Option<crate::instrument::ConsoleFamily>,
+) -> Result<String> {
+    let mut monitor = Monitor::open(participant(domain, interface)?)?;
+    let (_, status) = monitor
+        .initial_status()
+        .with_context(|| format!("Discover the MR/DDR firmware on {interface}"))?;
+    let family = status
+        .family()
+        .with_context(|| format!("Unknown DDR console ID {}", status.console_id))?;
+    ensure!(
+        expected.is_none_or(|family| status.family() == Some(family)),
+        "Firmware reports {} (console ID {})",
+        family.label(),
+        status.console_id
+    );
+    let probe = status.probe();
+    let mut report = format!(
+        "{} firmware · DDS domain {domain} on {interface}\nState {} · FID {} · completed transients {}\nLock level {} · spin {} Hz (target {} Hz) · VT {} °C",
+        family.label(),
+        status.state,
+        status.fid,
+        status.transients,
+        status.lock_level,
+        status.spin_actual,
+        status.spin_target,
+        f64::from(status.vt_actual) / 10.0,
+    );
+    if !probe.is_empty() {
+        report.push_str(&format!("\nProbe {probe}"));
+    }
+    match monitor.middleware_version()? {
+        Some(version) => report.push_str(&format!("\nConsole DDS version {version}")),
+        None => report.push_str("\nConsole DDS version query did not reply"),
+    }
+    Ok(report)
+}
+
+pub(crate) fn hardware(
+    interface: Ipv4Addr,
+    expected: crate::instrument::ConsoleFamily,
+    runtime: &std::path::Path,
+    request: crate::inova::control::Request,
+) -> Result<crate::inova::control::Response> {
+    if matches!(request, crate::inova::control::Request::Set { .. }) {
+        crate::instrument::require_native_simulator(interface)?;
+    }
+    hardware_in_domain(0, interface, expected, runtime, request)
+}
+
+fn hardware_in_domain(
+    domain: u16,
+    interface: Ipv4Addr,
+    expected: crate::instrument::ConsoleFamily,
+    runtime: &std::path::Path,
+    request: crate::inova::control::Request,
+) -> Result<crate::inova::control::Response> {
+    let mut monitor = Monitor::open(participant(domain, interface)?)?;
+    let (master, status) = monitor.initial_status()?;
+    ensure!(
+        status.family() == Some(expected),
+        "Expected {} firmware, received DDR console ID {}",
+        expected.label(),
+        status.console_id
+    );
+    let family = expected.label();
+    crate::inova::control::run_ddr(
+        family,
+        status,
+        runtime,
+        request,
+        |payload, confirmed, previous: i16| {
+            monitor.verify_master(master)?;
+            monitor.send(MonitorCommand {
+                msgstr: payload,
+                ..MonitorCommand::new(wire::XPARSER)
+            })?;
+            let Some(confirmed) = confirmed else {
+                return Ok(None);
+            };
+            let result =
+                monitor.request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, status)| {
+                    // Status polling and the firmware's XPARSER task run separately.
+                    *writer == master
+                        && status.family() == Some(expected)
+                        && status.operations != previous
+                        && confirmed(status)
+                })?;
+            result
+                .map(|(_, status)| Some(status))
+                .context("The MR/DDR firmware did not confirm the hardware settings")
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instrument::ConsoleFamily;
+
+    #[test]
+    fn mr_monitor_uses_the_ddr_console_topics_over_real_rtps() {
+        let domain = 116;
+        let host = Ipv4Addr::LOCALHOST;
+        let console = participant(domain, host).unwrap();
+        let command_qos = reliable();
+        let status_qos = best_effort();
+        let subscriber = console
+            .create_subscriber(&QosPolicyBuilder::new().build())
+            .unwrap();
+        let publisher = console
+            .create_publisher(&QosPolicyBuilder::new().build())
+            .unwrap();
+        let commands = console
+            .create_topic(
+                "h/master/cmdstrm".into(),
+                "Monitor_Cmd".into(),
+                &command_qos,
+                TopicKind::NoKey,
+            )
+            .unwrap();
+        let replies = console
+            .create_topic(
+                "master/h/cmdstrm".into(),
+                "Monitor_Cmd".into(),
+                &command_qos,
+                TopicKind::NoKey,
+            )
+            .unwrap();
+        let status = console
+            .create_topic(
+                "master/h/constat".into(),
+                "Console_Stat".into(),
+                &status_qos,
+                TopicKind::NoKey,
+            )
+            .unwrap();
+        let mut command_reader = subscriber
+            .create_datareader_no_key_cdr::<MonitorCommand>(&commands, None)
+            .unwrap();
+        let reply_writer = publisher
+            .create_datawriter_no_key_cdr::<MonitorCommand>(&replies, None)
+            .unwrap();
+        let status_writer = publisher
+            .create_datawriter_no_key_cdr::<ConsoleStatus>(&status, None)
+            .unwrap();
+
+        let (done, stop) = std::sync::mpsc::channel();
+        let run = thread::spawn(move || {
+            let deadline = Instant::now() + DISCOVERY_TIMEOUT + REQUEST_TIMEOUT;
+            let mut saw_status = false;
+            let mut saw_version = false;
+            let mut operations = 0i16;
+            let mut lock_gain = 0i16;
+            while Instant::now() < deadline {
+                if stop.try_recv().is_ok() {
+                    assert!(saw_status && saw_version);
+                    assert_eq!(lock_gain, 22);
+                    return;
+                }
+                if let Some(sample) = command_reader.take_next_sample().unwrap() {
+                    let message = sample.into_value();
+                    assert_eq!((message.arg1, message.arg2, message.arg3), (0, 0, 0));
+                    match message.cmd {
+                        15 => {
+                            operations += 1;
+                            let mut next = ConsoleStatus {
+                                data_type: 3,
+                                state: 10,
+                                operations,
+                                lock_gain,
+                                console_id: 3,
+                                fid: 7,
+                                transients: 81,
+                                spin_actual: 18,
+                                vt_actual: 253,
+                                ..ConsoleStatus::default()
+                            };
+                            next.probe_id[..5].copy_from_slice(b"400MR");
+                            status_writer.write(next, None).unwrap();
+                            saw_status = true;
+                        }
+                        2 => {
+                            assert_eq!(message.msgstr, "2,3,22,");
+                            lock_gain = 22;
+                        }
+                        33 => {
+                            assert!(saw_status);
+                            reply_writer
+                                .write(
+                                    MonitorCommand {
+                                        cmd: 33,
+                                        arg1: 1,
+                                        msgstr: "NDDS 4.2e simulator".into(),
+                                        ..MonitorCommand::default()
+                                    },
+                                    None,
+                                )
+                                .unwrap();
+                            saw_version = true;
+                        }
+                        command => panic!("Unexpected workstation command {command}"),
+                    }
+                } else {
+                    thread::sleep(POLL);
+                }
+            }
+            panic!("The workstation did not finish the DDS monitor exchange");
+        });
+        let report = diagnose_in_domain(domain, host, Some(ConsoleFamily::Mr)).unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let change = crate::inova::control::Request::Set {
+            updates: vec![("lockgain".into(), crate::magic::Value::Real(22.0))],
+            confirm: true,
+        };
+        let result = hardware_in_domain(domain, host, ConsoleFamily::Mr, runtime.path(), change);
+        done.send(()).unwrap();
+        let result = result.unwrap();
+        run.join().unwrap();
+        assert!(result.message.contains("confirmed 1 hardware change"));
+        assert!(report.contains("400-MR"));
+        assert!(report.contains("completed transients 81"));
+        assert!(report.contains("Probe 400MR"));
+        assert!(report.contains("NDDS 4.2e simulator"), "{report}");
+    }
+}

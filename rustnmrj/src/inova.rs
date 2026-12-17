@@ -4,7 +4,7 @@ pub(crate) mod control;
 #[path = "inova_acq.rs"]
 pub(crate) mod acquisition;
 
-// INOVA connection broker and experiment channel. See chanLib.c, commfuncs.c,
+// TCP console broker and experiment channel. See chanLib.c, commfuncs.c,
 // conhandler.c, and hostAcqStructs.h. The wire protocol uses two TCP streams.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -26,11 +26,16 @@ struct Status {
     temperature: i16,
 }
 
-pub(crate) fn diagnose(address: Ipv4Addr) -> Result<String> {
+pub(crate) fn diagnose(
+    address: Ipv4Addr,
+    console: crate::instrument::ConsoleFamily,
+) -> Result<String> {
     let broker = SocketAddr::new(IpAddr::V4(address), BROKER_PORT);
     let status = heartbeat(broker, Duration::from_secs(3))?;
-    let mut report =
-        format!("INOVA broker {broker}\nExperiment channel connected\nHeartbeat reply received");
+    let mut report = format!(
+        "{} TCP broker {broker}\nExperiment channel connected\nHeartbeat reply received",
+        console.label()
+    );
     if let Some(status) = status {
         report.push_str(&format!(
             "\nAcquisition state {}\nCompleted transients {}\nFID {}\nLock level {}\nSpin reading {}\nTemperature reading {} (console units)",
@@ -99,20 +104,20 @@ impl Status {
 }
 
 fn connect_channel(broker: SocketAddr, channel: u8, timeout: Duration) -> Result<Channel> {
-    let mut broker_stream = open(broker, timeout, "INOVA connection broker")?;
+    let mut broker_stream = open(broker, timeout, "TCP console broker")?;
     broker_stream
         .write_all(format!("{channel},1\0").as_bytes())
-        .with_context(|| format!("Request INOVA channel {channel}"))?;
+        .with_context(|| format!("Request console channel {channel}"))?;
     let deadline = Instant::now() + timeout;
     let mut reply = Vec::new();
     loop {
         let mut byte = [0];
         let count = read_before(&mut broker_stream, &mut byte, deadline)
-            .context("Read INOVA connection broker reply")?;
+            .context("Read TCP console broker reply")?;
         if count == 0 || byte[0] == 0 {
             break;
         }
-        ensure!(reply.len() < 119, "INOVA broker reply exceeds 119 bytes");
+        ensure!(reply.len() < 119, "Console broker reply exceeds 119 bytes");
         reply.push(byte[0]);
     }
     let (console_read, host_read) = broker_ports(channel, &reply)?;
@@ -120,25 +125,27 @@ fn connect_channel(broker: SocketAddr, channel: u8, timeout: Duration) -> Result
     let input = open(
         SocketAddr::new(broker.ip(), host_read),
         timeout,
-        &format!("INOVA channel {channel} console-to-host stream"),
+        &format!("Console channel {channel} console-to-host stream"),
     )?;
     let output = open(
         SocketAddr::new(broker.ip(), console_read),
         timeout,
-        &format!("INOVA channel {channel} host-to-console stream"),
+        &format!("Console channel {channel} host-to-console stream"),
     )?;
     Ok(Channel { input, output })
 }
 
 fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
     let mut channel = connect_channel(broker, 1, timeout)?;
-    channel.frame("14\n2\n11").context("Send INOVA heartbeat")?;
+    channel
+        .frame("14\n2\n11")
+        .context("Send console heartbeat")?;
     let deadline = Instant::now() + timeout;
     let mut status = None;
     loop {
         let frame = channel
             .read_frame(deadline)
-            .context("Read INOVA heartbeat reply")?;
+            .context("Read console heartbeat reply")?;
         match i32_at(&frame, 0) {
             2 if i32_at(&frame, 4) == 11 => return Ok(status),
             3 => status = Some(Status::decode(&frame)),
@@ -169,13 +176,13 @@ fn read_before(stream: &mut TcpStream, bytes: &mut [u8], deadline: Instant) -> R
 
 fn broker_ports(channel: u8, reply: &[u8]) -> Result<(u16, u16)> {
     let reply = std::str::from_utf8(reply)
-        .context("INOVA broker reply is not text")?
+        .context("Console broker reply is not text")?
         .trim_end();
     let fields = reply.split(',').collect::<Vec<_>>();
     ensure!(
         fields.first().and_then(|field| field.parse::<u8>().ok()) == Some(channel)
             && fields.len() >= 2,
-        "Invalid INOVA channel {channel} broker reply {reply:?}"
+        "Invalid Console channel {channel} broker reply {reply:?}"
     );
     match fields[1] {
         "5" => {
@@ -193,7 +200,7 @@ fn broker_ports(channel: u8, reply: &[u8]) -> Result<(u16, u16)> {
             Ok((send, recv))
         }
         "6" => bail!("INOVA broker is online, but channel {channel} is not ready"),
-        "11" => bail!("INOVA channel {channel} is already in use"),
+        "11" => bail!("Console channel {channel} is already in use"),
         _ => bail!(
             "INOVA broker rejected channel {channel} with status {}",
             fields[1]
