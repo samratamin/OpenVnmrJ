@@ -385,6 +385,67 @@ mod tests {
         verify_azithromycin(true);
     }
 
+    #[test]
+    fn azithromycin_backward_and_autoregressive_lp() {
+        let archive = "Azithromycin_gHSQCAD_01";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../src/craft/fidlib/Azithromycin/{archive}.fid"));
+        let dataset = Dataset::open(&path).unwrap();
+        for (mode, direction, method, expected) in [
+            (
+                "backward",
+                "b",
+                "lpfft",
+                [-0.007982751, -0.0039649736, 0.00014079397, 0.000079073994],
+            ),
+            (
+                "backward-ar",
+                "b",
+                "lparfft",
+                [-0.010541186, -0.0021716903, -0.0047623008, -0.00030108177],
+            ),
+            (
+                "forward-ar",
+                "f",
+                "lparfft",
+                [-0.0079339165, -0.003927526, 0.0001390798, 0.000315798],
+            ),
+        ] {
+            let mut params = dataset.params.clone();
+            for (key, value) in [("lpopt1", direction), ("lpalg1", method), ("lpext1", "1")] {
+                params.set(key, value.into());
+            }
+            if direction == "b" {
+                for (key, value) in [("strtext1", "1"), ("strtlp1", "2"), ("lpnupts1", "63")] {
+                    params.set(key, value.into());
+                }
+            }
+            let spectrum = transform(
+                &dataset,
+                &params,
+                &Options {
+                    weighted: true,
+                    archive_coefficients: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let [a, b] = spectrum.points[718 * spectrum.f1.count + 689];
+            for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1.0e-7,
+                    "{mode}: {actual} vs VNMR {expected}"
+                );
+            }
+            let tolerance = if method == "lpfft" { 6.0e-4 } else { 1.0e-4 };
+            verify_full_grid(
+                &spectrum,
+                &format!("{archive}-wft2d-lp-{mode}.dat"),
+                tolerance,
+            );
+        }
+    }
+
     fn verify_azithromycin(linear_prediction: bool) {
         for (name, weighted) in [("gHSQCAD", true), ("zTOCSY", false)] {
             let weighted = weighted || linear_prediction;
@@ -434,49 +495,58 @@ mod tests {
                     "{name}: {actual} vs VNMR {expected}"
                 );
             }
-            if let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") {
-                let mode = if linear_prediction {
-                    "wft2d-lp"
-                } else if weighted {
-                    "wft2d"
-                } else {
-                    "ft2d"
-                };
-                let reference = std::fs::read(
-                    Path::new(&directory).join(format!("Azithromycin_{name}_01-{mode}.dat")),
-                )
-                .unwrap();
-                let n1 = spectrum.f1.count;
-                let n2 = spectrum.f2.count;
-                let (stored, remainder) = reference[88..].as_chunks::<16>();
-                assert_eq!(stored.len(), n1 * n2);
-                assert!(remainder.is_empty());
-                let mut total = 0.0;
-                let mut error = 0.0;
-                for (index, bytes) in stored.iter().enumerate() {
-                    let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
-                    let expected = bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|bytes| f32::from_be_bytes(*bytes));
-                    for (expected, actual) in expected.zip([a.re, a.im, b.re, b.im]) {
-                        total += f64::from(expected).powi(2);
-                        error += f64::from(expected - actual).powi(2);
-                    }
-                }
-                let relative = (error / total).sqrt();
-                eprintln!(
-                    "{name}: relative RMS error {relative:.3e} across {} quadrature points",
-                    n1 * n2
-                );
-                let tolerance = if linear_prediction && name == "gHSQCAD" {
-                    5.0e-4
-                } else {
-                    3.0e-6
-                };
-                assert!(relative < tolerance);
+            let mode = if linear_prediction {
+                "wft2d-lp"
+            } else if weighted {
+                "wft2d"
+            } else {
+                "ft2d"
+            };
+            let tolerance = if linear_prediction && name == "gHSQCAD" {
+                5.0e-4
+            } else {
+                3.0e-6
+            };
+            verify_full_grid(
+                &spectrum,
+                &format!("Azithromycin_{name}_01-{mode}.dat"),
+                tolerance,
+            );
+        }
+    }
+
+    fn verify_full_grid(spectrum: &Spectrum, filename: &str, tolerance: f64) {
+        let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") else {
+            return;
+        };
+        let reference = std::fs::read(Path::new(&directory).join(filename)).unwrap();
+        let n1 = spectrum.f1.count;
+        let n2 = spectrum.f2.count;
+        let (stored, remainder) = reference[88..].as_chunks::<16>();
+        assert_eq!(stored.len(), n1 * n2);
+        assert!(remainder.is_empty());
+        let mut total = 0.0;
+        let mut error = 0.0;
+        for (index, bytes) in stored.iter().enumerate() {
+            let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
+            let expected = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_be_bytes(*bytes));
+            for (expected, actual) in expected.zip([a.re, a.im, b.re, b.im]) {
+                total += f64::from(expected).powi(2);
+                error += f64::from(expected - actual).powi(2);
             }
         }
+        let relative = (error / total).sqrt();
+        eprintln!(
+            "{filename}: relative RMS error {relative:.3e} across {} quadrature points",
+            n1 * n2
+        );
+        assert!(
+            relative < tolerance,
+            "{filename}: {relative:.3e} >= {tolerance:.3e}"
+        );
     }
 }

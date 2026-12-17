@@ -1,5 +1,3 @@
-// Forward LPFFT uses the same normal equations, eigenvalue cutoff, and
-// unit-circle stabilization as OpenVnmrJ's lpqld.c and lpz.c.
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use rustfft::num_complex::{Complex32, Complex64};
@@ -7,13 +5,25 @@ use rustfft::num_complex::{Complex32, Complex64};
 const RELATIVE_EIGENVALUE_CUTOFF: f64 = 5.0e-14;
 const MAX_ORDER: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    LeastSquares,
+    Autoregressive,
+}
+
 #[derive(Debug)]
 pub(crate) struct Prediction {
+    method: Method,
+    direction: Direction,
     order: usize,
-    fit_start: usize,
-    fit_end: usize,
-    extension_start: usize,
-    extension_end: usize,
+    fit: std::ops::Range<usize>,
+    extension: std::ops::Range<usize>,
 }
 
 impl Prediction {
@@ -22,79 +32,144 @@ impl Prediction {
         acquired: usize,
         transformed: usize,
     ) -> Result<Option<Self>> {
-        if params.text("proc1").is_none_or(|method| method == "ft") {
-            return Ok(None);
+        match params.text("proc1") {
+            None | Some("ft") => return Ok(None),
+            Some("lp") => (),
+            Some(method) => anyhow::bail!("Unsupported F1 processing method {method}"),
         }
-        ensure!(
-            params.text("proc1") == Some("lp"),
-            "Unsupported F1 processing method"
-        );
-        ensure!(
-            params.text("lpalg1") == Some("lpfft") && params.text("lpopt1") == Some("f"),
-            "F1 linear prediction currently supports forward lpfft"
-        );
-        let read = |name: &str| -> Result<usize> {
-            let values = params
-                .values(name)
-                .with_context(|| format!("Missing F1 LP parameter {name}"))?;
-            ensure!(
-                values.len() == 1,
-                "Arrayed F1 LP parameter {name} is pending"
-            );
-            let value = params
-                .number(name)
-                .with_context(|| format!("Invalid F1 LP parameter {name}"))?;
-            ensure!(
-                value >= 1.0 && value <= transformed as f64 && value.fract() == 0.0,
-                "F1 LP parameter {name} is out of range"
-            );
-            Ok(value as usize)
-        };
-        for name in ["lpalg1", "lpopt1"] {
-            ensure!(
-                params.values(name).is_some_and(|values| values.len() == 1),
-                "Arrayed F1 LP parameter {name} is pending"
-            );
-        }
-        let order = read("lpfilt1")?;
-        let fit_count = read("lpnupts1")?;
-        let fit_end = read("strtlp1")?;
-        let extension_start = read("strtext1")? - 1;
-        let extension_end = extension_start + read("lpext1")?;
-        ensure!(
-            order <= MAX_ORDER
-                && order < fit_count
-                && fit_count <= fit_end
-                && fit_end <= acquired
-                && extension_start >= order
-                && extension_start <= acquired
-                && extension_end <= transformed,
-            "Inconsistent F1 LP filter length, training window, or extension range"
-        );
-        Ok(Some(Self {
-            order,
-            fit_start: fit_end - fit_count,
-            fit_end,
-            extension_start,
-            extension_end,
-        }))
+        Self::read(params, acquired, transformed).map(Some)
     }
 
     pub(crate) fn extent(&self, acquired: usize) -> usize {
-        acquired.max(self.extension_end)
+        acquired.max(self.extension.end)
+    }
+
+    fn read(params: &Parameters, acquired: usize, transformed: usize) -> Result<Self> {
+        // The legacy F1 transform takes the first saved value of each LP parameter.
+        let value = |name: &str| params.text(name);
+        let integer = |name: &str| -> Result<usize> {
+            let raw = value(name).with_context(|| format!("Missing F1 LP parameter {name}"))?;
+            let number = raw
+                .parse::<f64>()
+                .with_context(|| format!("Invalid F1 LP parameter {name}"))?;
+            let rounded = (number + 0.5).floor();
+            ensure!(
+                rounded >= 1.0 && rounded <= transformed as f64,
+                "F1 LP parameter {name} is out of range"
+            );
+            Ok(rounded as usize)
+        };
+        let method = match value("lpalg1") {
+            Some("lpfft") => Method::LeastSquares,
+            Some("lparfft") => Method::Autoregressive,
+            _ => anyhow::bail!("F1 LP method lpalg1 must be lpfft or lparfft"),
+        };
+        let direction = match value("lpopt1") {
+            Some("f") => Direction::Forward,
+            Some("b") => Direction::Backward,
+            _ => anyhow::bail!("F1 LP direction lpopt1 must be f or b"),
+        };
+        let order = integer("lpfilt1")?;
+        ensure!(
+            order <= MAX_ORDER && order < acquired / 2,
+            "F1 LP filter length must be at most {MAX_ORDER} and less than half the acquired increments"
+        );
+        let fit_count = if value("lpnupts1").is_some() {
+            integer("lpnupts1")?
+        } else {
+            order * 2
+        };
+        ensure!(
+            fit_count >= order * 2,
+            "F1 LP fit window must contain twice the filter length"
+        );
+        let fit_at = integer("strtlp1")?;
+        let extension_at = integer("strtext1")?;
+        let extension_count = integer("lpext1")?;
+        let (fit, extension) = match direction {
+            Direction::Forward => {
+                let end = extension_at - 1 + extension_count;
+                ensure!(
+                    fit_count <= fit_at
+                        && fit_at <= acquired
+                        && extension_at > order
+                        && extension_at - 1 <= acquired
+                        && end <= transformed,
+                    "Inconsistent forward F1 LP training window or extension range"
+                );
+                (fit_at - fit_count..fit_at, extension_at - 1..end)
+            }
+            Direction::Backward => {
+                let end = fit_at - 1 + fit_count;
+                ensure!(
+                    end <= acquired
+                        && extension_count <= extension_at
+                        && extension_at + order <= acquired,
+                    "Inconsistent backward F1 LP training window or extension range"
+                );
+                (
+                    fit_at - 1..end,
+                    extension_at - extension_count..extension_at,
+                )
+            }
+        };
+        Ok(Self {
+            method,
+            direction,
+            order,
+            fit,
+            extension,
+        })
     }
 
     pub(crate) fn extend(&self, data: &mut [Complex32]) -> Result<()> {
-        let fitted = least_squares(&data[self.fit_start..self.fit_end], self.order)?;
-        let coefficients = stabilize(&fitted)?;
-        for point in self.extension_start..self.extension_end {
-            let samples = data[point - self.order..point].iter().rev();
-            let predicted = coefficients
-                .iter()
-                .zip(samples)
-                .fold(Complex32::default(), |sum, (coef, sample)| {
-                    sum + Complex32::new(coef.re as f32, coef.im as f32) * sample
-                });
+        let mut fit: Vec<_> = data[self.fit.clone()]
+            .iter()
+            .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
+            .collect();
+        let mut coefficients = match self.method {
+            Method::LeastSquares => {
+                if self.direction == Direction::Backward {
+                    fit.reverse();
+                }
+                least_squares(&fit, self.order)?
+            }
+            Method::Autoregressive => autoregressive(&fit, self.order, self.direction)?,
+        };
+        if self.method == Method::LeastSquares && self.direction == Direction::Forward {
+            coefficients = stabilize(&coefficients)?;
+        }
+        let coefficients: Vec<_> = coefficients
+            .into_iter()
+            .map(|coef| Complex32::new(coef.re as f32, coef.im as f32))
+            .collect();
+        for offset in 0..self.extension.len() {
+            let (point, predicted) = match self.direction {
+                Direction::Forward => {
+                    let point = self.extension.start + offset;
+                    let samples = data[point - self.order..point].iter().rev();
+                    (
+                        point,
+                        coefficients
+                            .iter()
+                            .zip(samples)
+                            .map(|(coef, sample)| coef * sample)
+                            .sum::<Complex32>(),
+                    )
+                }
+                Direction::Backward => {
+                    let point = self.extension.end - 1 - offset;
+                    let samples = &data[point + 1..=point + self.order];
+                    (
+                        point,
+                        coefficients
+                            .iter()
+                            .zip(samples)
+                            .map(|(coef, sample)| coef * sample)
+                            .sum::<Complex32>(),
+                    )
+                }
+            };
             ensure!(predicted.is_finite(), "F1 linear prediction overflow");
             data[point] = predicted;
         }
@@ -102,11 +177,7 @@ impl Prediction {
     }
 }
 
-fn least_squares(data: &[Complex32], order: usize) -> Result<Vec<Complex64>> {
-    let data: Vec<_> = data
-        .iter()
-        .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
-        .collect();
+fn least_squares(data: &[Complex64], order: usize) -> Result<Vec<Complex64>> {
     let width = order * 2;
     let mut gram = vec![Complex64::default(); order * order];
     let mut rhs = vec![Complex64::default(); order];
@@ -147,6 +218,65 @@ fn least_squares(data: &[Complex32], order: usize) -> Result<Vec<Complex64>> {
     Ok((0..order)
         .map(|i| Complex64::new(solution[i], solution[i + order]))
         .collect())
+}
+
+// Use the lag convention and common fitting window from lpz.c. Toeplitz
+// recursion solves the complex normal equations without squaring them.
+fn autoregressive(
+    data: &[Complex64],
+    order: usize,
+    direction: Direction,
+) -> Result<Vec<Complex64>> {
+    let samples = data.len() - order;
+    let correlation: Vec<_> = (0..=order)
+        .map(|lag| {
+            data[order..]
+                .iter()
+                .zip(&data[order - lag..])
+                .map(|(present, prior)| present * prior.conj())
+                .sum::<Complex64>()
+                / samples as f64
+        })
+        .collect();
+    let mut variance = correlation[0].re;
+    let mut model = Vec::<Complex64>::with_capacity(order);
+    let mut solution = Vec::<Complex64>::with_capacity(order);
+    for m in 0..order {
+        ensure!(
+            variance.abs() >= 1e-15,
+            "Singular F1 LP autocorrelation matrix"
+        );
+        let row = &correlation[1..][..m];
+        let residual = |vector: &[Complex64], target| {
+            row.iter()
+                .rev()
+                .zip(vector)
+                .fold(target, |sum, (lag, coeff)| sum - lag * coeff)
+        };
+        let target = match direction {
+            Direction::Forward => correlation[m + 1],
+            // The legacy backward RHS starts at R(-(M - 1)) and leaves its
+            // final slot uninitialized. Use zero for that slot deterministically.
+            Direction::Backward if m + 1 < order => correlation[order - m - 1].conj(),
+            Direction::Backward => Complex64::default(),
+        };
+        let coefficient = residual(&solution, target) / variance;
+        for (term, reflection) in solution.iter_mut().zip(model.iter().rev()) {
+            *term -= coefficient * reflection.conj();
+        }
+        solution.push(coefficient);
+        let reflection = residual(&model, correlation[m + 1]) / variance;
+        let next_model: Vec<_> = model
+            .iter()
+            .zip(model.iter().rev())
+            .map(|(term, reverse)| term - reflection * reverse.conj())
+            .chain(std::iter::once(reflection))
+            .collect();
+        model = next_model;
+        variance *= 1.0 - reflection.norm_sqr();
+    }
+    solution.reverse();
+    Ok(solution)
 }
 
 fn solve_symmetric(mut matrix: Vec<f64>, rhs: Vec<f64>, trace: f64) -> Result<Vec<f64>> {
@@ -310,11 +440,11 @@ mod tests {
         let mut data: Vec<_> = (0..24).map(|n| tone.powu(n)).collect();
         data.resize(48, Complex32::default());
         Prediction {
+            method: Method::LeastSquares,
+            direction: Direction::Forward,
             order: 4,
-            fit_start: 0,
-            fit_end: 24,
-            extension_start: 24,
-            extension_end: 48,
+            fit: 0..24,
+            extension: 24..48,
         }
         .extend(&mut data)
         .unwrap();

@@ -178,6 +178,28 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
+            "lpalg1" => {
+                ensure!(
+                    matches!(value.text()?, "lpfft" | "lparfft"),
+                    "Expected lpfft or lparfft"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "lpopt1" => {
+                ensure!(
+                    matches!(value.text()?, "f" | "b"),
+                    "Expected f or b for F1 prediction direction"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "lpfilt1" | "lpnupts1" | "strtlp1" | "strtext1" | "lpext1" => {
+                let number = value.real()?;
+                ensure!(
+                    number.is_finite() && number >= 1.0,
+                    "Expected a positive F1 LP point count or index"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
             "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1" => {
                 ensure!(
                     value.real()?.is_finite(),

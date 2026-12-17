@@ -76,18 +76,20 @@ Transform 2D**. The `ft2da` and `wft2da` variants read the saved `f1coef`;
 `ft2d` and `wft2d` accept explicit quadrature coefficients and `'ptype'` or
 `'ntype'`. The graphics canvas displays positive and negative contours with
 F2 and F1 calibrated separately. Run `dconi` to return to the contour display
-after inspecting the FID. Forward F1 `lpfft` uses the saved fit window, filter
-length, and extension settings. The shipped HSQC and zTOCSY archives run with
-their saved linear-prediction recipes. **F1 method** can switch the session
-to a Fourier-only recipe.
+after inspecting the FID. The F1 transform reads the saved `lpfft` or
+`lparfft` method, forward or backward direction, fit window, filter length, and
+extension settings. Use the usual VNMR parameter assignments to edit the recipe.
+The shipped HSQC and zTOCSY archives run with their saved recipes. **F1 method**
+can switch the session to a Fourier-only recipe.
 
 The native path covers complete, hypercomplex phase-paired 2D FIDs with
-Fourier processing in F2, forward linear prediction or Fourier processing in
-F1, exponential or Gaussian weighting, first-point factors, zero-filling,
-and phased contours. Backward and autoregressive LP, other indirect
-quadrature schemes, multidimensional file writing, baseline correction, and
-higher dimensions remain pending. Full quadrature comparisons with OpenVnmrJ
-cover both the saved forward-LP recipes and Fourier-only runs.
+Fourier processing in F2, linear prediction or Fourier processing in F1,
+exponential or Gaussian weighting, first-point factors, zero-filling, and
+phased contours. As in the legacy 2D transform, F1 uses the first value of
+arrayed LP parameters. Other indirect quadrature schemes, multidimensional
+file writing, baseline correction, and higher dimensions remain pending. Full
+quadrature comparisons with OpenVnmrJ cover Fourier-only runs, both saved
+forward-LP recipes, and backward and autoregressive HSQC runs.
 
 ### Native INOVA acquisition
 
