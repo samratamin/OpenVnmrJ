@@ -6,6 +6,8 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
+#[path = "solids/exsy.rs"]
+mod exsy;
 #[path = "solids/ramp.rs"]
 mod ramp;
 use ramp::Ramp;
@@ -44,6 +46,8 @@ pub(super) const PARAMETERS: &[&str] = &[
     "pwXecho",
     "t1Xecho",
     "t2Xecho",
+    "aHmix",
+    "tXmix",
     "rd",
     "ad",
 ];
@@ -61,6 +65,7 @@ pub(super) struct Onepul {
     scans: u32,
     echo: Option<Echo>,
     contact: Option<Contact>,
+    exsy: Option<exsy::Exsy>,
 }
 
 struct Contact {
@@ -113,6 +118,19 @@ fn echo_table(fifo: &mut Fifo, index: u32) {
 
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
+        Self::read_for_scan(params, None)
+    }
+
+    pub fn read_exsy(
+        params: &Parameters,
+        evolution: f64,
+        maximum: f64,
+        quadrature: bool,
+    ) -> Result<Self> {
+        Self::read_for_scan(params, Some((evolution, maximum, quadrature)))
+    }
+
+    fn read_for_scan(params: &Parameters, exsy: Option<(f64, f64, bool)>) -> Result<Self> {
         ensure!(
             params.text("tn") == Some("C13")
                 && params.text("dn") == Some("H1")
@@ -231,11 +249,32 @@ impl Onepul {
         } else {
             None
         };
-        let duty = 100.0 * tx / (d1 + 4e-6 + tx);
-        ensure!(
-            duty <= 10.0,
-            "400-MR solids RF duty cycle is {duty:.2}%, above the original 10% limit"
-        );
+        let mut off = d1 + 4e-6;
+        let exsy = if let Some((evolution, maximum, quadrature)) = exsy {
+            let mixing = seconds("tXmix", 0.0, 600.0)?;
+            let proton_mix = bounded("aHmix", 0.0, 4095.0)?;
+            tx += 2.0 * observe_width + maximum;
+            off += mixing;
+            // The solidspack duty calculation counts the mixing delay as off.
+            // Count the actual CW gate window as well when mixing uses proton RF.
+            if proton_mix > 0.0 {
+                let duty = duty_percent(tx + mixing, off - mixing);
+                ensure!(
+                    duty <= 10.0,
+                    "400-MR EXSY RF duty with the proton mixing gate on is {duty:.2}%, above 10%"
+                );
+            }
+            Some(exsy::Exsy {
+                evolution: delay_ticks(evolution),
+                mixing: delay_ticks(mixing),
+                proton_mix_power: (proton_mix > 0.0)
+                    .then_some((proton_mix * (65535.0 / 4095.0)) as u32),
+                quadrature,
+            })
+        } else {
+            None
+        };
+        check_duty(tx, off)?;
         Ok(Self {
             d1: delay_ticks(d1),
             observe_power,
@@ -249,6 +288,7 @@ impl Onepul {
             scans: bounded("nt", 1.0, 32_767.0)? as u32,
             echo,
             contact,
+            exsy,
         })
     }
 
@@ -266,6 +306,9 @@ impl Onepul {
                 .contact
                 .as_ref()
                 .map_or(0, |contact| contact.proton_width + contact.ticks)
+            + self.exsy.as_ref().map_or(0, |exsy| {
+                2 * self.observe_width + exsy.evolution + exsy.mixing
+            })
             + self.receiver_delay
             + self.acquisition_delay) as f64
             / super::CLOCK
@@ -324,13 +367,14 @@ impl Onepul {
         &self,
         node: &str,
         receiver: &super::startup::Receiver,
+        index: u32,
     ) -> Result<Vec<u32>> {
         ensure!(
             self.acquisition == receiver.acquire,
             "400-MR solids receiver timing disagrees with at"
         );
         self.emit(node, |fifo| {
-            receiver.sample(fifo, 1, self.acquisition_delay, true);
+            receiver.sample(fifo, index, self.acquisition_delay, true);
             Ok(())
         })
     }
@@ -340,6 +384,14 @@ impl Onepul {
         if node == "rf1" {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(exsy) = &self.exsy {
+            exsy.emit(self, &mut fifo, node);
+            if node == "ddr1" {
+                receive(&mut fifo)?;
+            }
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
             self.emit_contact(&mut fifo, node, contact, receive)?;
@@ -571,15 +623,29 @@ impl Onepul {
     }
 
     fn program_decoupler(&self, fifo: &mut Fifo) {
+        self.start_decoupling(fifo);
+        let echo_ticks = if let Some(echo) = &self.echo {
+            echo_table(fifo, if self.contact.is_some() { 3 } else { 1 });
+            self.observe_width + echo.ticks()
+        } else {
+            0
+        };
+        self.stop_decoupling(
+            fifo,
+            echo_ticks + self.receiver_delay + self.acquisition_delay + self.acquisition,
+        );
+        fifo.pending.push(0x0802_8028);
+    }
+
+    fn start_decoupling(&self, fifo: &mut Fifo) {
         fifo.pending
             .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | self.dec_power]);
         fifo.flush();
         let state = self.dec_width as u32;
         let cycle = DEC_STATES * state;
-        let pattern = self.decoupler_pattern_id();
         fifo.code.extend([
             DECPROGON,
-            pattern,
+            self.decoupler_pattern_id(),
             0,
             cycle,
             0,
@@ -592,25 +658,27 @@ impl Onepul {
             0,
             0,
         ]);
-        let echo_ticks = if let Some(echo) = &self.echo {
-            echo_table(fifo, if self.contact.is_some() { 3 } else { 1 });
-            self.observe_width + echo.ticks()
+    }
+
+    fn stop_decoupling(&self, fifo: &mut Fifo, ticks: u64) {
+        if ticks == 0 {
+            fifo.code.extend([DECPROGOFF, 0, 3, 0, 0, 1, 0]);
         } else {
-            0
-        };
-        fifo.pending.extend([0x0803_e03e, 0x0400_0000 | state]);
-        fifo.flush();
-        let on_ticks =
-            (echo_ticks + self.receiver_delay + self.acquisition_delay + self.acquisition) as u32;
-        fifo.code
-            .extend([DECPROGOFF, pattern, 2, 0, on_ticks, 1, 0]);
-        fifo.pending.extend([
-            0x0800_e000,
-            0x1800_ffff,
-            0x0800_6000,
-            0x0802_8028,
-            0x0802_8028,
-        ]);
+            fifo.pending
+                .extend([0x0803_e03e, 0x0400_0000 | self.dec_width as u32]);
+            fifo.flush();
+            fifo.code.extend([
+                DECPROGOFF,
+                self.decoupler_pattern_id(),
+                2,
+                (ticks >> 32) as u32,
+                ticks as u32,
+                1,
+                0,
+            ]);
+        }
+        fifo.pending
+            .extend([0x0800_e000, 0x1800_ffff, 0x0800_6000, 0x0802_8028]);
     }
 
     fn receive(&self, fifo: &mut Fifo, reference: &[u32]) -> Result<()> {
@@ -635,4 +703,17 @@ impl Onepul {
         fifo.pending.extend([0x0800_1000, 0x0800_d000]);
         Ok(())
     }
+}
+
+fn check_duty(tx: f64, off: f64) -> Result<()> {
+    let duty = duty_percent(tx, off);
+    ensure!(
+        duty <= 10.0,
+        "400-MR solids RF duty cycle is {duty:.2}%, above the original 10% limit"
+    );
+    Ok(())
+}
+
+fn duty_percent(tx: f64, off: f64) -> f64 {
+    100.0 * tx / (off + tx)
 }

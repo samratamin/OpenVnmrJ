@@ -1224,6 +1224,9 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-tancpx-tangent.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hahnecho1d.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxhahnecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-exsy-tppm.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-exsy-spinal.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-exsy-spinal.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
@@ -1267,6 +1270,8 @@ mod tests {
                     "400mr-dqcosy-pfg.par"
                     | "400mr-noesy.par"
                     | "400mr-noesy-zq.par"
+                    | "400mr-exsy-tppm.par"
+                    | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par" => (1024, 3),
@@ -1682,6 +1687,10 @@ mod tests {
                         .unwrap()
                         .contains("Compiled 400-MR s2pul")
                 );
+            }
+            if fixture_name == "400mr-exsy-spinal.par" {
+                assert_eq!(dataset.params.number("d2acqret"), Some(0.000889));
+                assert_eq!(dataset.params.number("d2dwret"), Some(0.000444));
             }
             if !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);

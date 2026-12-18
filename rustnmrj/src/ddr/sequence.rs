@@ -13,6 +13,7 @@ pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
     Onepul,
+    Exsy(Indirect),
     Custom(Custom),
     Noesy(Noesy),
 }
@@ -22,7 +23,7 @@ pub(super) struct Custom {
     indirect: Option<Indirect>,
 }
 
-struct Indirect {
+pub(super) struct Indirect {
     increments: u32,
     start: f64,
     sweep: f64,
@@ -272,6 +273,7 @@ impl Sequence {
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho") => Ok(Self::Onepul),
+            Some("exsy2d") => Ok(Self::Exsy(Indirect::saved(params, true)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
                 program: custom::Program::open_mr(name, runtime)?,
@@ -283,6 +285,10 @@ impl Sequence {
         }
     }
 
+    pub fn is_solid(&self) -> bool {
+        matches!(self, Self::Onepul | Self::Exsy(_))
+    }
+
     pub fn count(&self) -> u32 {
         let increments = match self {
             Self::Cosy(cosy) => cosy.increments,
@@ -291,6 +297,7 @@ impl Sequence {
                 ..
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
+            Self::Exsy(plan) => plan.increments,
             _ => 1,
         };
         increments * self.phases()
@@ -304,8 +311,18 @@ impl Sequence {
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
+            Self::Exsy(plan) => plan.phases,
             _ => 1,
         }
+    }
+
+    pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
+        let Self::Exsy(plan) = self else { return None };
+        let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
+        Some([
+            saved(plan.delay(plan.increments - 1)),
+            saved(1.0 / plan.sweep),
+        ])
     }
 
     pub fn verify_legacy_timing(&self, elements: &[Element]) -> Result<()> {
@@ -320,7 +337,7 @@ impl Sequence {
 
     pub fn allows_parameter(&self, name: &str) -> bool {
         name == "seqfil"
-            || matches!(self, Self::Onepul) && solids::PARAMETERS.contains(&name)
+            || self.is_solid() && solids::PARAMETERS.contains(&name)
             || matches!(self, Self::Cosy(_))
                 && matches!(
                     name,
@@ -407,6 +424,20 @@ impl Sequence {
                 initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
+            Self::Exsy(plan) => {
+                let maximum = plan.delay(plan.increments - 1);
+                for index in 0..plan.increments {
+                    let evolution = plan.delay(index);
+                    for phase in 1..=plan.phases {
+                        elements.push(Element {
+                            events: Vec::new(),
+                            phase_code: Vec::new(),
+                            initial_phase: Vec::new(),
+                            solid: Some(Onepul::read_exsy(params, evolution, maximum, phase == 2)?),
+                        });
+                    }
+                }
+            }
             Self::Custom(source) => {
                 if let Some(plan) = &source.indirect {
                     let mut current = params.clone();

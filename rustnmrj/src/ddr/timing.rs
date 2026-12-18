@@ -70,6 +70,8 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "pwXecho"
                 | "t1Xecho"
                 | "t2Xecho"
+                | "aHmix"
+                | "tXmix"
                 | "gzlvlE"
                 | "gtE"
                 | "EDratio"
@@ -875,6 +877,8 @@ mod tests {
             "400mr-tancpxhahnecho.par",
             "400mr-noesy.par",
             "400mr-noesy-zq.par",
+            "400mr-exsy-spinal.par",
+            "400mr-exsy-tppm.par",
             "400mr-dqcosy.par",
             "400mr-dqcosy-states.par",
             "400mr-dqcosy-pfg.par",
@@ -957,6 +961,12 @@ mod tests {
                 "zqfpwr1",
                 64.0,
                 "NOESY zqfpwr1 is outside",
+            ),
+            (
+                "400mr-exsy-spinal.par",
+                "d1",
+                0.68,
+                "EXSY RF duty with the proton mixing gate on",
             ),
             (
                 "400mr-hahnecho1d.par",

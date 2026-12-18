@@ -41,21 +41,33 @@ impl Program {
             .text("tn")
             .context("Missing 400-MR observe nucleus")?;
         ensure!(
-            (matches!(sequence, Sequence::Onepul) && nucleus == "C13" && startup.is_shared_rf())
-                || (!matches!(sequence, Sequence::Onepul) && nucleus == "H1"),
+            (sequence.is_solid() && nucleus == "C13" && startup.is_shared_rf())
+                || (!sequence.is_solid() && nucleus == "H1"),
             "Use H1 observe for liquid/custom sequences or C13 observe with H1 decoupling for stock solids"
         );
         let count = sequence.count();
         let phases = sequence.phases();
         if count > 1 {
+            let array = [
+                ("arraydim", f64::from(count)),
+                ("acqcycles", f64::from(count)),
+            ];
+            let indirect = sequence
+                .solid_indirect_timing()
+                .into_iter()
+                .flat_map(|timing| ["d2acqret", "d2dwret"].into_iter().zip(timing));
             let mut changes = BTreeMap::new();
-            for name in ["arraydim", "acqcycles"] {
+            for (name, value) in array.into_iter().chain(indirect) {
                 if params.values(name).is_some() {
-                    changes.insert(name.to_owned(), f64::from(count));
+                    changes.insert(name.to_owned(), value);
                 } else {
-                    bytes.extend_from_slice(
-                        format!("\n{name} 7 1 32767 1 1 2 1 0 1 64\n1 {count}\n0\n").as_bytes(),
-                    );
+                    let header = if matches!(name, "arraydim" | "acqcycles") {
+                        "7 1 32767 1 1 2 1 0 1 64"
+                    } else {
+                        "3 1 8192 0 0.000001 2 1 0 1 64"
+                    };
+                    bytes
+                        .extend_from_slice(format!("\n{name} {header}\n1 {value}\n0\n").as_bytes());
                 }
             }
             bytes = apply_numeric_overrides(bytes, &changes)?;
@@ -242,7 +254,7 @@ fn scan_words(
         .extend([NEXTSCAN, startup.points, scan.nt, 0, scan.block(), number]);
     if let Some(solid) = &element.solid {
         fifo.code
-            .extend(solid.native_instructions(node, &startup.receiver)?);
+            .extend(solid.native_instructions(node, &startup.receiver, number)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
         if node == "lock1" {

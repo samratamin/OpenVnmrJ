@@ -69,6 +69,7 @@ impl FrequencyAxis {
                                     | "dqcosy"
                                     | "NOESY"
                                     | "noesy"
+                                    | "exsy2d"
                             )
                         ))
                 {

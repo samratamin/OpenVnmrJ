@@ -190,7 +190,7 @@ impl App {
             ensure!(
                 matches!(
                     params.text("seqfil"),
-                    Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho")
+                    Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho" | "exsy2d")
                 ) && params.is_string(name)
                     && params.values(name).is_some_and(|values| values.len() == 1),
                 "Hseq requires a native 400-MR solids decoupling sequence"

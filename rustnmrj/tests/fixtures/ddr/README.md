@@ -69,6 +69,12 @@ The compatibility test for the legacy bundle inspection command uses
   `400mr-tancpxhahnecho.par` compares ramped CP followed by a refocusing
   pulse during SPINAL, including the trigger edges around contact and
   the echo's receive and decoupling timing.
+- `400mr-exsy-tppm.par` and `400mr-exsy-spinal.par` cover paired solid-state
+  EXSY with two separate proton decoupling windows per scan. The SPINAL
+  case applies proton RF during mixing. The reference comparison checks
+  the special zero-duration stop at the first indirect increment.
+  The simulator also checks saved F1 timing and abort after the first FID.
+
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.
