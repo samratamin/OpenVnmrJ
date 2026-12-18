@@ -1022,6 +1022,41 @@ mod tests {
     }
 
     #[test]
+    fn saved_400mr_fid_counts_restart_on_go() {
+        let original = fixture("400mr-ghsqc.par");
+        let saved = read(&original.join("procpar"), 8 * 1024 * 1024).unwrap();
+        let saved = apply_numeric_overrides(
+            saved,
+            &BTreeMap::from([("ct".to_owned(), 16.0), ("celem".to_owned(), 6.0)]),
+        )
+        .unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let procpar = archive.path().join("procpar");
+        std::fs::write(&procpar, &saved).unwrap();
+        let program = Program::from_mr_site(
+            &procpar,
+            &fixture(""),
+            &fixture("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let fresh = Parameters::load_bytes(&program.procpar).unwrap();
+        assert_eq!(fresh.number("ct"), Some(0.0));
+        assert_eq!(fresh.number("celem"), Some(0.0));
+        assert_eq!(std::fs::read(procpar).unwrap(), saved);
+        for (node, original) in Program::open(&original).unwrap().controllers {
+            assert!(
+                program.controllers[&node]
+                    .iter()
+                    .map(|record| &record.bytes)
+                    .eq(original.iter().map(|record| &record.bytes)),
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_custom_400mr_invalid_loop_and_decoupler_states() {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;

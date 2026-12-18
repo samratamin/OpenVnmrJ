@@ -158,7 +158,9 @@ Set **VNMR directory** to the site installation containing `conpar` and
 `global` file, open a parameter set or FID, and type `go`. Rust uses those
 settings and the experiment's `procpar` to build startup, RF, receiver,
 and scan records for all six controllers. A compiled `s2pul` calibration
-bundle is no longer required.
+bundle is no longer required. Plain `go` starts a fresh acquisition
+when you open an archived FID. It resets its scan and FID counters
+in the new acquisition's parameter copy.
 
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.

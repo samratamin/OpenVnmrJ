@@ -24,6 +24,12 @@ impl Program {
         let mut bytes =
             apply_scalar_overrides(bytes, edits, decoupling.map(|mode| ("Hseq", mode)))?;
         let mut params = Parameters::load_bytes(&bytes)?;
+        // VNMR go resets the saved FID counters for a new acquisition.
+        let mut changes: BTreeMap<_, _> = ["ct", "celem"]
+            .into_iter()
+            .filter(|name| params.values(name).is_some() && params.number(name) != Some(0.0))
+            .map(|name| (name.to_owned(), 0.0))
+            .collect();
         if edits.contains_key("np") || edits.contains_key("sw") {
             let points = params.number("np").context("Missing 400-MR np")?;
             let sweep = params.number("sw").context("Missing 400-MR sw")?;
@@ -31,10 +37,10 @@ impl Program {
                 points > 0.0 && sweep > 0.0,
                 "400-MR np and sw must be positive"
             );
-            bytes = apply_numeric_overrides(
-                bytes,
-                &BTreeMap::from([("at".to_owned(), points / (2.0 * sweep))]),
-            )?;
+            changes.insert("at".to_owned(), points / (2.0 * sweep));
+        }
+        if !changes.is_empty() {
+            bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
