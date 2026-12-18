@@ -59,4 +59,5 @@ The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.
 The running abort cases use the original master1 exception encoding in
 the FID status block. The transfer cancellation case checks that the
-parser and receiver remain inactive.
+parser and receiver remain inactive. One simulator case drops the first
+capacity reply and requires the host to retry the query before download.

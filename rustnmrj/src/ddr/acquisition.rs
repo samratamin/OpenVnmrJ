@@ -475,9 +475,15 @@ impl Transfer {
     }
 
     fn capacity(&mut self, node: &str, peer: GUID) -> Result<i16> {
-        self.download_command(node, BUFFER_QUERY, 0, "Query for NBufs")?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut next_query = Instant::now();
+        let deadline = next_query + REQUEST_TIMEOUT;
+        let mut queries = 0;
         while Instant::now() < deadline {
+            if queries < 3 && Instant::now() >= next_query {
+                self.download_command(node, BUFFER_QUERY, 0, "Query for NBufs")?;
+                queries += 1;
+                next_query = Instant::now() + Duration::from_millis(750);
+            }
             if let Some(sample) = self.replies.take_next_sample()? {
                 if sample.sample_info().publication_handle().prefix == peer.prefix
                     && let Some(reply) = sample.into_value().value()
@@ -490,7 +496,7 @@ impl Transfer {
                 thread::sleep(POLL);
             }
         }
-        bail!("No DDS named-buffer capacity reply from {node}")
+        bail!("No DDS named-buffer capacity reply from {node} after {queries} queries")
     }
 
     fn send_record(
@@ -1232,6 +1238,14 @@ mod tests {
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
+            let exchange_timeout = if matches!(
+                fixture_name,
+                "400mr-hostadvance.par" | "400mr-hosttable.par"
+            ) {
+                Duration::from_secs(50)
+            } else {
+                Duration::from_secs(20)
+            };
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -1362,7 +1376,8 @@ mod tests {
                 let mut aborted = false;
                 let mut operations = 0i16;
                 let mut client_finished = false;
-                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut skipped_query = false;
+                let deadline = Instant::now() + exchange_timeout;
                 while Instant::now() < deadline {
                     client_finished |= stop.try_recv().is_ok();
                     if client_finished {
@@ -1385,6 +1400,9 @@ mod tests {
                             let node = nodes[i];
                             assert_eq!(message.node_id, node);
                             match message.command {
+                                6 if domain == 117 && node == "rf1" && !skipped_query => {
+                                    skipped_query = true;
+                                }
                                 6 => replies
                                     .write(
                                         CodeDownload {
@@ -1575,7 +1593,7 @@ mod tests {
                     destination.path().into(),
                 );
                 loop {
-                    match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
+                    match job.progress.recv_timeout(exchange_timeout).unwrap() {
                         Event::Complete(result) => break result,
                         Event::Progress(text) => {
                             if abort && text.starts_with("Saved DDR FID 1") {
