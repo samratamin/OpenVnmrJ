@@ -60,7 +60,16 @@ impl FrequencyAxis {
                     && (params.text("refsource1") == Some("sfrq")
                         || matches!(
                             params.text("seqfil"),
-                            Some("COSY" | "cosy" | "gCOSY" | "gcosy" | "DQCOSY" | "dqcosy")
+                            Some(
+                                "COSY"
+                                    | "cosy"
+                                    | "gCOSY"
+                                    | "gcosy"
+                                    | "DQCOSY"
+                                    | "dqcosy"
+                                    | "NOESY"
+                                    | "noesy"
+                            )
                         ))
                 {
                     params.number("sfrq")

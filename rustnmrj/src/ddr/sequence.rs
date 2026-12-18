@@ -5,11 +5,68 @@ use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+#[path = "noesy.rs"]
+mod noesy;
+use noesy::Noesy;
+
 pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
     Onepul,
-    Custom(custom::Program),
+    Custom(Custom),
+    Noesy(Noesy),
+}
+
+pub(super) struct Custom {
+    program: custom::Program,
+    indirect: Option<Indirect>,
+}
+
+struct Indirect {
+    increments: u32,
+    start: f64,
+    sweep: f64,
+    phases: u32,
+}
+
+impl Indirect {
+    fn saved(params: &Parameters, paired_only: bool) -> Result<Self> {
+        let phases = match (params.text("array"), params.values("phase")) {
+            (Some("phase"), Some(phase)) if phase == ["1", "2"] => 2,
+            (None | Some(""), Some(phase)) if !paired_only && phase == ["1"] => 1,
+            (None | Some(""), None) if !paired_only => 1,
+            _ => anyhow::bail!(
+                "400-MR indirect acquisition needs phase=1 or phase=1,2 with array='phase'"
+            ),
+        };
+        ensure!(
+            ["ni2", "ni3", "ss2"]
+                .into_iter()
+                .all(|name| params.number(name).unwrap_or_default() == 0.0),
+            "400-MR acquisition supports one indirect dimension"
+        );
+        let increments = params.number("ni").context("Missing 400-MR ni")?;
+        let start = params.number("d2").context("Missing 400-MR d2")?;
+        let sweep = params.number("sw1").context("Missing 400-MR sw1")?;
+        ensure!(
+            (2.0..=8192.0).contains(&increments)
+                && increments.fract() == 0.0
+                && (1.0..=100_000.0).contains(&sweep)
+                && (0.0..=600.0).contains(&start)
+                && start + (increments - 1.0) / sweep <= 600.0,
+            "Invalid 400-MR indirect count, sweep, or evolution delay"
+        );
+        Ok(Self {
+            increments: increments as u32,
+            start,
+            sweep,
+            phases,
+        })
+    }
+
+    fn delay(&self, index: u32) -> f64 {
+        self.start + f64::from(index) / self.sweep
+    }
 }
 
 pub(super) struct Cosy {
@@ -36,6 +93,7 @@ struct GradientSelection {
 pub(super) struct Element {
     pub events: Vec<Event>,
     pub phase_code: Vec<u32>,
+    pub initial_phase: Vec<(usize, u32)>,
     pub solid: Option<Onepul>,
 }
 
@@ -49,7 +107,73 @@ pub(super) enum Event {
         shape: Option<Playback>,
     },
     FinePower(u32),
+    DecFinePower(u32),
+    CoarsePower {
+        channel: usize,
+        power: f64,
+    },
+    PulsePair(PulsePair),
     Gradient(Gradient),
+    GradientLevel(u32),
+    PhaseCode(Vec<u32>),
+}
+
+pub(super) struct PulsePair {
+    pub widths: [u64; 2],
+    pub phases: [u32; 2],
+    pub before: [u64; 2],
+    pub after: [u64; 2],
+    pub total: u64,
+}
+
+impl PulsePair {
+    fn read(widths: [f64; 2], phases: [u32; 2], before: f64, after: f64) -> Result<Option<Self>> {
+        let widths = widths.map(delay_ticks);
+        let longest = *widths.iter().max().unwrap();
+        if longest == 0 {
+            return Ok(None);
+        }
+        ensure!(
+            widths
+                .iter()
+                .all(|width| *width == 0 || (80..=8000).contains(width)),
+            "400-MR dual-channel hard pulse widths must be 1–100 µs"
+        );
+        let (before, after) = (delay_ticks(before), delay_ticks(after));
+        ensure!(
+            [before, after]
+                .into_iter()
+                .all(|ticks| ticks == 0 || (80..=8000).contains(&ticks)),
+            "400-MR dual-channel receiver recovery must be zero or 1–100 µs"
+        );
+        let difference = widths.map(|width| longest - width);
+        let mut lead = difference.map(|gap| before + gap / 2);
+        let mut tail = difference.map(|gap| after + gap.div_ceil(2));
+        // Bridge.cpp::gensim_pulse preserves the alignment by padding both
+        // channels if either centered recovery duration is shorter than four ticks.
+        if widths
+            .iter()
+            .zip(lead)
+            .any(|(&width, value)| width > 0 && (1..4).contains(&value))
+        {
+            lead = lead.map(|ticks| ticks + 4);
+        }
+        if widths
+            .iter()
+            .zip(tail)
+            .any(|(&width, value)| width > 0 && (1..4).contains(&value))
+        {
+            tail = tail.map(|ticks| ticks + 4);
+        }
+        let index = usize::from(widths[1] > widths[0]);
+        Ok(Some(Self {
+            widths,
+            phases,
+            before: lead,
+            after: tail,
+            total: lead[index] + longest + tail[index],
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,28 +191,46 @@ impl Gradient {
         if duration < 2.4e-6 {
             return Ok(None);
         }
+        Ok(Some(Self {
+            ticks: delay_ticks(duration),
+            amplitude: Self::encode(amplitude)?,
+        }))
+    }
+
+    fn encode(amplitude: f64) -> Result<u32> {
         ensure!(
             (-2047.5..=2047.5).contains(&amplitude),
             "400-MR low-power PFG amplitude {amplitude} exceeds ±2047 DAC"
         );
-        Ok(Some(Self {
-            ticks: delay_ticks(duration),
-            amplitude: u32::from((amplitude * 16.0).floor() as i16 as u16),
-        }))
+        Ok(u32::from((amplitude * 16.0).floor() as i16 as u16))
     }
 }
 
 impl Element {
+    pub fn uses_decoupler(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0))
+    }
+
+    pub fn activates_gradient(&self) -> bool {
+        self.events.iter().any(|event| match event {
+            Event::Gradient(gradient) => gradient.amplitude != 0,
+            Event::GradientLevel(amplitude) => *amplitude != 0,
+            _ => false,
+        })
+    }
+
     pub fn uses_gradient(&self) -> bool {
         self.events
             .iter()
-            .any(|event| matches!(event, Event::Gradient(_)))
+            .any(|event| matches!(event, Event::Gradient(_) | Event::GradientLevel(_)))
     }
 }
 
 impl Event {
-    pub fn seconds(&self) -> f64 {
-        let ticks = match *self {
+    pub fn ticks(&self) -> u64 {
+        match *self {
             Self::Delay(ticks) => ticks,
             Self::Pulse {
                 width,
@@ -96,10 +238,29 @@ impl Event {
                 after,
                 ..
             } => width + before + after,
-            Self::FinePower(_) => 0,
+            Self::FinePower(_)
+            | Self::DecFinePower(_)
+            | Self::PhaseCode(_)
+            | Self::GradientLevel(_) => 0,
+            Self::CoarsePower { .. } => 4,
+            Self::PulsePair(ref pair) => pair.total,
             Self::Gradient(gradient) => gradient.ticks,
-        };
-        ticks as f64 / CLOCK
+        }
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.ticks() as f64 / CLOCK
+    }
+
+    fn requires_site(&self) -> bool {
+        matches!(
+            self,
+            Self::DecFinePower(_)
+                | Self::CoarsePower { .. }
+                | Self::PulsePair(_)
+                | Self::GradientLevel(_)
+                | Self::PhaseCode(_)
+        )
     }
 }
 
@@ -110,31 +271,51 @@ impl Sequence {
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
-            Some("onepul" | "hahnecho1d" | "tancpx") => Ok(Self::Onepul),
-            Some(name) => custom::Program::open_mr(name, runtime).map(Self::Custom),
+            Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho") => Ok(Self::Onepul),
+            Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
+            Some(name) => Ok(Self::Custom(Custom {
+                program: custom::Program::open_mr(name, runtime)?,
+                indirect: (params.number("ni").unwrap_or_default() > 1.0)
+                    .then(|| Indirect::saved(params, true))
+                    .transpose()?,
+            })),
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
     }
 
     pub fn count(&self) -> u32 {
-        match self {
-            Self::Cosy(cosy) => cosy.increments * cosy.phases,
+        let increments = match self {
+            Self::Cosy(cosy) => cosy.increments,
+            Self::Custom(Custom {
+                indirect: Some(plan),
+                ..
+            }) => plan.increments,
+            Self::Noesy(noesy) => noesy.plan.increments,
             _ => 1,
-        }
+        };
+        increments * self.phases()
     }
 
     pub fn phases(&self) -> u32 {
         match self {
             Self::Cosy(cosy) => cosy.phases,
+            Self::Custom(Custom {
+                indirect: Some(plan),
+                ..
+            }) => plan.phases,
+            Self::Noesy(noesy) => noesy.plan.phases,
             _ => 1,
         }
     }
 
-    pub fn final_tppi(&self) -> u32 {
-        match self {
-            Self::Cosy(cosy) => cosy.tppi(cosy.increments - 1),
-            _ => 0,
-        }
+    pub fn verify_legacy_timing(&self, elements: &[Element]) -> Result<()> {
+        ensure!(
+            !elements.iter().any(|element| element.uses_gradient()
+                || element.events.iter().any(Event::requires_site)
+                || matches!(self, Self::Custom(_)) && !element.initial_phase.is_empty()),
+            "Use --inspect-mr-site for this 400-MR sequence"
+        );
+        Ok(())
     }
 
     pub fn allows_parameter(&self, name: &str) -> bool {
@@ -197,6 +378,7 @@ impl Sequence {
                 elements.push(Element {
                     events,
                     phase_code: Vec::new(),
+                    initial_phase: Vec::new(),
                     solid: None,
                 });
             }
@@ -222,99 +404,174 @@ impl Sequence {
             Self::Onepul => elements.push(Element {
                 events: Vec::new(),
                 phase_code: Vec::new(),
+                initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
             Self::Custom(source) => {
-                let input = source.events(
-                    params,
-                    params.number("d1").context("Missing d1")?,
-                    params.number("d2").context("Missing d2")?,
-                    [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
-                )?;
-                let mut events = Vec::new();
-                let mut phase_code = Vec::new();
-                for event in input {
-                    match event {
-                        custom::Event::Status { .. } => {}
-                        custom::Event::PhaseCode(words) => {
-                            ensure!(
-                                events.is_empty(),
-                                "Custom 400-MR phase tables must be read before timed events"
-                            );
-                            phase_code.extend(words);
-                        }
-                        custom::Event::Delay(seconds) => {
-                            events.push(Event::Delay(delay_ticks(seconds)))
-                        }
-                        custom::Event::ObserveFinePower(value) => {
-                            ensure!(
-                                (0.0..=4095.0).contains(&value),
-                                "400-MR obspwrf({value}) exceeds the 0–4095 hardware range"
-                            );
-                            events.push(Event::FinePower((value * (65535.0 / 4095.0)) as u32));
-                        }
-                        custom::Event::Gradient {
-                            amplitude,
-                            duration,
-                        } => {
-                            events.extend(
-                                Gradient::rectangular(amplitude, duration)?.map(Event::Gradient),
-                            );
-                        }
-                        custom::Event::Pulse {
-                            width,
-                            before,
-                            after,
-                            phase,
-                            shape,
-                        } => {
-                            if width == 0.0 {
-                                continue;
-                            }
-                            let shape = shape
-                                .as_deref()
-                                .filter(|name| !name.is_empty())
-                                .map(|name| patterns.playback(runtime, name, width))
-                                .transpose()?;
-                            let width = shape
-                                .as_ref()
-                                .map_or_else(|| delay_ticks(width), |shape| shape.ticks);
-                            let (before, after) = (delay_ticks(before), delay_ticks(after));
-                            ensure!(
-                                (shape.is_some() || (80..=8_000).contains(&width))
-                                    && (80..=8_000).contains(&before)
-                                    && (80..=8_000).contains(&after),
-                                "400-MR custom hard pulse and receiver recovery times must be 1–100 µs"
-                            );
-                            let phase = if phase == 6 {
-                                PHASE_OPH
-                            } else {
-                                u32::from(phase) + 8
-                            };
-                            events.push(Event::Pulse {
-                                width,
-                                before,
-                                after,
-                                phase,
-                                shape,
-                            });
+                if let Some(plan) = &source.indirect {
+                    let mut current = params.clone();
+                    for index in 0..plan.increments {
+                        let d2 = plan.delay(index);
+                        current.set("d2", d2.to_string());
+                        for phase in 1..=plan.phases {
+                            current.set("phase", phase.to_string());
+                            elements.push(source.element(&current, scan, runtime, patterns)?);
                         }
                     }
+                } else {
+                    elements.push(source.element(params, scan, runtime, patterns)?);
                 }
-                ensure!(
-                    events
-                        .iter()
-                        .any(|event| matches!(event, Event::Pulse { .. })),
-                    "400-MR custom sequence needs an observe pulse"
-                );
-                elements.push(Element {
-                    events,
-                    phase_code,
-                    solid: None,
-                });
+            }
+            Self::Noesy(noesy) => {
+                for index in 0..noesy.plan.increments {
+                    for phase in 1..=noesy.plan.phases {
+                        elements
+                            .push(noesy.element(params, scan, runtime, patterns, index, phase)?);
+                    }
+                }
             }
         }
         Ok(elements)
+    }
+}
+
+impl Custom {
+    fn element(
+        &self,
+        params: &Parameters,
+        scan: Scan,
+        runtime: &Path,
+        patterns: &mut Patterns,
+    ) -> Result<Element> {
+        let input = self.program.events(
+            params,
+            params.number("d1").context("Missing d1")?,
+            params.number("d2").context("Missing d2")?,
+            [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
+        )?;
+        let mut events = Vec::new();
+        let mut phase_code = Vec::new();
+        let mut initial_phase = Vec::new();
+        let mut gradient_level = 0;
+        let nf = |value| -> Result<u32> {
+            ensure!(
+                (0.0..=4095.0).contains(&value),
+                "400-MR fine RF power {value} exceeds the 0–4095 range"
+            );
+            Ok((value * (65535.0 / 4095.0)) as u32)
+        };
+        let firmware_phase = |phase| if phase == 6 { PHASE_OPH } else { phase + 8 };
+        for event in input {
+            match event {
+                custom::Event::Status { .. } => {}
+                custom::Event::PhaseCode(words) => {
+                    if events.is_empty() {
+                        phase_code.extend(words);
+                    } else {
+                        events.push(Event::PhaseCode(words));
+                    }
+                }
+                custom::Event::InitialPhase { register, value } => {
+                    ensure!(
+                        events.is_empty(),
+                        "Custom 400-MR initval() must precede timed events"
+                    );
+                    phase_code.extend([super::RTINIT, value, register as u32]);
+                    initial_phase.push((register, value));
+                }
+                custom::Event::Delay(seconds) => events.push(Event::Delay(delay_ticks(seconds))),
+                custom::Event::ObserveFinePower(value) => events.push(Event::FinePower(nf(value)?)),
+                custom::Event::DecouplerFinePower(value) => {
+                    events.push(Event::DecFinePower(nf(value)?))
+                }
+                custom::Event::CoarsePower { channel, power } => {
+                    events.push(Event::CoarsePower { channel, power })
+                }
+                custom::Event::Gradient {
+                    amplitude,
+                    duration,
+                } => {
+                    ensure!(
+                        gradient_level == 0,
+                        "Custom 400-MR rgradient must be zero before zgradpulse"
+                    );
+                    events.extend(Gradient::rectangular(amplitude, duration)?.map(Event::Gradient));
+                }
+                custom::Event::GradientLevel(amplitude) => {
+                    gradient_level = Gradient::encode(amplitude)?;
+                    events.push(Event::GradientLevel(gradient_level));
+                }
+                custom::Event::PulsePair {
+                    widths,
+                    phases,
+                    before,
+                    after,
+                } => {
+                    if let Some(pair) =
+                        PulsePair::read(widths, phases.map(firmware_phase), before, after)?
+                    {
+                        if pair.widths[1] > 0 {
+                            ensure!(
+                                params.text("dn") == Some("C13"),
+                                "400-MR custom second-channel pulses require the C13 decoupler"
+                            );
+                        }
+                        events.push(Event::PulsePair(pair));
+                    }
+                }
+                custom::Event::Pulse {
+                    width,
+                    before,
+                    after,
+                    phase,
+                    shape,
+                } => {
+                    if width == 0.0 {
+                        continue;
+                    }
+                    let shape = shape
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| patterns.playback(runtime, name, width))
+                        .transpose()?;
+                    let width = shape
+                        .as_ref()
+                        .map_or_else(|| delay_ticks(width), |shape| shape.ticks);
+                    let (before, after) = (delay_ticks(before), delay_ticks(after));
+                    ensure!(
+                        (shape.is_some() || (80..=8_000).contains(&width))
+                            && [before, after]
+                                .into_iter()
+                                .all(|value| value == 0 || (80..=8_000).contains(&value)),
+                        "400-MR custom hard pulses must be 1–100 µs and recovery zero or 1–100 µs"
+                    );
+                    events.push(Event::Pulse {
+                        width,
+                        before,
+                        after,
+                        phase: firmware_phase(u32::from(phase)),
+                        shape,
+                    });
+                }
+            }
+        }
+        ensure!(
+            gradient_level == 0,
+            "Custom 400-MR rgradient must return to zero before receiver acquisition"
+        );
+        ensure!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Pulse { .. })
+                    || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)),
+            "400-MR custom sequence needs an observe pulse"
+        );
+        Ok(Element {
+            events,
+            phase_code,
+            initial_phase,
+            solid: None,
+        })
     }
 }
 
@@ -468,6 +725,7 @@ impl Cosy {
         }
         Ok(Element {
             events,
+            initial_phase: vec![(39, tppi)],
             phase_code: cosy_phase_code(
                 tppi,
                 self.double_quantum,

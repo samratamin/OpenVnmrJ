@@ -190,10 +190,10 @@ impl App {
             ensure!(
                 matches!(
                     params.text("seqfil"),
-                    Some("onepul" | "hahnecho1d" | "tancpx")
+                    Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho")
                 ) && params.is_string(name)
                     && params.values(name).is_some_and(|values| values.len() == 1),
-                "Hseq requires a stock 400-MR onepul, hahnecho1d, or tancpx experiment"
+                "Hseq requires a native 400-MR solids decoupling sequence"
             );
             ensure!(
                 matches!(value.text()?, "tppm" | "spinal"),

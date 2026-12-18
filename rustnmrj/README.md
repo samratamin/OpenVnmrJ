@@ -163,12 +163,12 @@ bundle is no longer required.
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.
 - Stock H1 `COSY` and gradient-selected `gCOSY` support absolute-value
-  acquisition at `phase=1`. `DQCOSY` supports paired `phase=1,2` with
-  `array='phase'`. These paths use one indirect dimension, the stock phase
-  tables, and TPPI correction. Rectangular `sspul` preparation uses the
-  z-gradient when `PFGflg='y'`. Saturation, WET, CPMG, and shaped or
-  rotor-synchronized gradients require additional support. Use `wft2da`
-  on completed DQCOSY archives to apply the saved F1 coefficients.
+  acquisition at `phase=1`. `DQCOSY` and `NOESY` support paired `phase=1,2`
+  with `array='phase'`. NOESY uses the saved mixing delay, rectangular
+  gradients, and the installed RF shape for zero-quantum filtering.
+  Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
+  Saturation, WET, CPMG, and shaped or rotor-synchronized gradients need
+  additional support. Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
   scalar-only programs compile directly in Rust. Other C sources use
@@ -179,16 +179,20 @@ bundle is no longer required.
   installed source and its local headers.
 - The C runtime supports functions, macros, arrays, structs and string
   parameters as well as VNMR delays, hard and named shaped observe pulses,
-  `obspwrf`, `zgradpulse`, and fixed or table-derived phases. Define
-  real-time table reads and `setreceiver` before the timed pulse
-  operations. The module has an instruction budget, constrained memory,
-  and no filesystem or network imports. Its PSG calls go through the
-  same Rust validation and firmware record generation.
-- Stock carbon `onepul`, `hahnecho1d`, and `tancpx` support proton TPPM
-  and SPINAL. On-resonance `tancpx` supports constant, linear, and
-  tangent contact. Its contact power, ramp direction, width, and
-  duration come from the saved experiment. The compiler checks RF
-  amplitude limits and enforces the original 10% solids duty-cycle limit.
+  coarse and fine observe and decoupler power, C13 `decrgpulse` and
+  `simpulse` with H1 observe, and `zgradpulse` and `rgradient('z',...)`.
+  Supported real-time instructions include table and receiver phase
+  assignment, integer phase arithmetic, and `initval` before timed
+  operations. A saved paired 2D experiment runs its C pulse sequence for
+  each indirect delay and phase value. The module has an instruction
+  budget, constrained memory, and no filesystem or network imports.
+  Its PSG calls go through Rust validation and firmware record generation.
+- Stock carbon `onepul`, `hahnecho1d`, `tancpx`, and `tancpxhahnecho`
+  support proton TPPM and SPINAL. The two cross-polarization sequences
+  support constant, linear, and tangent on-resonance contact, with
+  contact power, ramp direction, width, and duration from the saved
+  experiment. The compiler checks RF amplitude limits and enforces the
+  original 10% solids duty-cycle limit.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline. This path covers the two-channel VARDDS

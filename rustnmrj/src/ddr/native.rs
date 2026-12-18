@@ -3,7 +3,7 @@
 use super::{
     CONTROLLERS, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO, INITSCAN, NEXTCODESET,
     NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence, acquisition_timeout,
-    apply_numeric_overrides, apply_scalar_overrides, emit_observe_events, read,
+    apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse, read,
     startup::{Startup, sync},
 };
 use crate::fid::Parameters;
@@ -76,7 +76,15 @@ impl Program {
             "400-MR rectangular gradients require enabled PFG output and no shaping or gradient alternation"
         );
         let mut waveforms = patterns.into_records();
-        let low_core = startup.low_core(scan, count / phases, sequence.final_tppi());
+        let initial_phase = elements
+            .iter()
+            .flat_map(|element| element.initial_phase.iter().copied())
+            .collect::<Vec<_>>();
+        let low_core = startup.low_core(scan, count / phases, &initial_phase);
+        ensure!(
+            !startup.is_shared_rf() || !elements.iter().any(Element::uses_decoupler),
+            "Native custom RF2 pulses require the low-band C13 channel with H1 observe"
+        );
         let mut controllers = BTreeMap::new();
         let mut used = 0;
         for node in CONTROLLERS {
@@ -90,12 +98,33 @@ impl Program {
                     records.push(solid.pattern());
                 }
             }
+            let mut active = 2;
+            let mut gradient_used = false;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
                 let indirect = (count > 1 && (number - 1).is_multiple_of(phases))
                     .then_some((number - 1) / phases);
-                let words = scan_words(&startup, node, scan, number, count, indirect, element)
-                    .with_context(|| format!("Compile 400-MR controller {node}, FID {number}"))?;
+                gradient_used |= element.uses_gradient();
+                if element.activates_gradient() {
+                    active |= 0x200;
+                }
+                if element.solid.is_some() || element.uses_decoupler() {
+                    active |= 4;
+                }
+                let words = scan_words(
+                    &startup,
+                    node,
+                    scan,
+                    ScanIndex {
+                        number,
+                        count,
+                        indirect,
+                        active,
+                        gradient_used,
+                    },
+                    element,
+                )
+                .with_context(|| format!("Compile 400-MR controller {node}, FID {number}"))?;
                 records.push(Record::from_words(2, number, words));
             }
             used += records
@@ -134,13 +163,25 @@ impl Program {
     }
 }
 
+struct ScanIndex {
+    number: u32,
+    count: u32,
+    indirect: Option<u32>,
+    active: u32,
+    gradient_used: bool,
+}
+
 fn scan_words(
     startup: &Startup,
     node: &str,
     scan: Scan,
-    number: u32,
-    count: u32,
-    indirect: Option<u32>,
+    ScanIndex {
+        number,
+        count,
+        indirect,
+        active,
+        gradient_used,
+    }: ScanIndex,
     element: &Element,
 ) -> Result<Vec<u32>> {
     const ENDIFZERO: u32 = 0xacd0_0089;
@@ -199,79 +240,42 @@ fn scan_words(
     }
     fifo.code
         .extend([NEXTSCAN, startup.points, scan.nt, 0, scan.block(), number]);
-    let gradient = element.uses_gradient();
     if let Some(solid) = &element.solid {
         fifo.code
             .extend(solid.native_instructions(node, &startup.receiver)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
-        match node {
-            "rf1" => {
-                if startup.is_shared_rf() {
-                    fifo.pending.push(0x0802_9029);
+        if node == "lock1" {
+            for event in &element.events {
+                if let Event::PhaseCode(words) = event {
+                    emit_phase_code(&mut fifo, words);
                 }
-                let restore = if startup.is_shared_rf() {
-                    0x0800_9000
-                } else {
-                    0x0802_9000
-                };
-                emit_observe_events(element, &mut fifo, &[0x1000_0000, 0x1800_ffff, restore]);
-                fifo.pending.extend([0x0802_f000, 0x0801_0000]);
-                fifo.delay(startup.receiver.acquire + startup.receiver.alfa);
-                fifo.pending.push(0x0801_0010);
             }
-            "lock1" => {}
-            _ => {
-                for event in &element.events {
-                    match *event {
-                        Event::Delay(ticks) => fifo.delay(ticks),
-                        Event::Pulse {
-                            width,
-                            before,
-                            after,
-                            ..
-                        } => fifo.delay(before + width + after),
-                        Event::FinePower(_) => {}
-                        Event::Gradient(gradient) => {
-                            if node == "pfg1" {
-                                set_gradient(&mut fifo, gradient.amplitude);
-                            }
-                            fifo.delay(gradient.ticks);
-                            if node == "pfg1" {
-                                set_gradient(&mut fifo, 0);
-                            }
-                        }
-                    }
-                }
-                if node == "ddr1" {
-                    startup
-                        .receiver
-                        .sample(&mut fifo, number, startup.receiver.alfa, false);
-                } else {
+        } else {
+            scan_events(startup, node, &mut fifo, element)?;
+            match node {
+                "rf1" => {
+                    fifo.pending.extend([0x0802_f000, 0x0801_0000]);
                     fifo.delay(startup.receiver.acquire + startup.receiver.alfa);
+                    fifo.pending.push(0x0801_0010);
                 }
+                "ddr1" => startup
+                    .receiver
+                    .sample(&mut fifo, number, startup.receiver.alfa, false),
+                _ => fifo.delay(startup.receiver.acquire + startup.receiver.alfa),
             }
-        }
-        if gradient && node != "lock1" {
-            if node == "pfg1" {
-                set_gradient(&mut fifo, 0);
+            if gradient_used {
+                if node == "pfg1" {
+                    set_gradient(&mut fifo, 0);
+                }
+                fifo.delay(320);
             }
-            fifo.delay(320);
         }
         fifo.flush();
     }
     let solid = element.solid.is_some();
-    fifo.code.extend([
-        ENDOFSCAN,
-        0,
-        scan.nt,
-        scan.block(),
-        0,
-        0x206,
-        2,
-        if solid { 6 } else { 2 } | if gradient { 0x200 } else { 0 },
-        0,
-    ]);
+    fifo.code
+        .extend([ENDOFSCAN, 0, scan.nt, scan.block(), 0, 0x206, 2, active, 0]);
     if number < count {
         fifo.code.push(NEXTCODESET);
     } else {
@@ -294,6 +298,82 @@ fn scan_words(
         fifo.code.extend([END_PARSE, 0]);
     }
     Ok(fifo.code)
+}
+
+fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element) -> Result<()> {
+    let channel = match node {
+        "rf1" => Some(0),
+        "rf2" => Some(1),
+        _ => None,
+    };
+    let observe_post = if startup.is_shared_rf() {
+        0x0800_9000
+    } else {
+        0x0802_9000
+    };
+    let rf_gates = [[0x0803_9039, observe_post], [0x0803_8038, 0x0802_8000]];
+    if channel == Some(0) && startup.is_shared_rf() {
+        fifo.pending.push(0x0802_9029);
+    }
+    for event in &element.events {
+        match *event {
+            Event::CoarsePower {
+                channel: target,
+                power,
+            } if Some(target) == channel => {
+                fifo.pending
+                    .push(startup.channels[target].coarse_word(power)?);
+            }
+            Event::FinePower(bits) if channel == Some(0) => fifo.pending.push(0x1c00_0000 | bits),
+            Event::DecFinePower(bits) if channel == Some(1) => {
+                fifo.pending.push(0x1c00_0000 | bits)
+            }
+            Event::Pulse {
+                width,
+                before,
+                after,
+                phase,
+                ref shape,
+            } if channel == Some(0) => {
+                emit_rf_pulse(
+                    fifo,
+                    phase,
+                    [before, width, after],
+                    shape.as_ref(),
+                    rf_gates[0],
+                );
+            }
+            Event::PulsePair(ref pair) => {
+                if let Some(index) = channel.filter(|&index| pair.widths[index] > 0) {
+                    emit_rf_pulse(
+                        fifo,
+                        pair.phases[index],
+                        [pair.before[index], pair.widths[index], pair.after[index]],
+                        None,
+                        rf_gates[index],
+                    );
+                } else {
+                    fifo.delay(pair.total);
+                }
+            }
+            Event::Gradient(gradient) if node == "pfg1" => {
+                set_gradient(fifo, gradient.amplitude);
+                fifo.delay(gradient.ticks);
+                set_gradient(fifo, 0);
+            }
+            Event::GradientLevel(amplitude) if node == "pfg1" => {
+                set_gradient(fifo, amplitude);
+            }
+            Event::PhaseCode(ref words) => emit_phase_code(fifo, words),
+            _ => fifo.delay(event.ticks()),
+        }
+    }
+    Ok(())
+}
+
+fn emit_phase_code(fifo: &mut Fifo, words: &[u32]) {
+    fifo.flush();
+    fifo.code.extend_from_slice(words);
 }
 
 fn set_gradient(fifo: &mut Fifo, amplitude: u32) {

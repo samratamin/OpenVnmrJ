@@ -44,8 +44,20 @@ The compatibility test for the legacy bundle inspection command uses
   source with a local header, function, struct array, string parameter,
   and negative z-gradient. `400mr-hosttable.par` verifies a packed
   observe phase table and its receiver phase assignment. Set
-  `RUSTNMRJ_PSG_CC` to a WASM-capable C compiler to run both source
+  `RUSTNMRJ_PSG_CC` to a WASM-capable C compiler to run the C source
   comparisons, the instruction-limit test, and the C simulator cases.
+- `400mr-hostduplex.par` uses dynamic coarse and fine RF levels on
+  both channels, an RF2-only pulse, and a centered simultaneous H1/C13
+  pulse. The paired 2D `400mr-hostduplex2d.par` exercises saved phase
+  values, recomputed `d2`, and F1 TPPI through `initval`.
+  `400mr-hostgradient2d.par` also applies and clears a continuous
+  negative z-gradient and changes real-time and receiver phases
+  between pulses.
+- `400mr-noesy.par` and `400mr-noesy-zq.par` use stock NOESY with three
+  States-TPPI pairs and a negative mixing gradient. The latter also
+  covers rectangular steady-state preparation, a named zero-quantum
+  RF waveform at a different coarse power, and a held z-gradient.
+  The simulator exercises both completion and running abort.
 - `400mr-onepul-tppm.par`, `400mr-onepul-spinal.par`, and
   `400mr-hahnecho1d.par` use the stock solidspack sequences. The original
   compiler generated the Hahn echo with 5 and 12 µs hard pulses and TPPM
@@ -54,6 +66,9 @@ The compatibility test for the legacy bundle inspection command uses
   variants compare ramps on opposite RF channels and different
   contact durations. The tangent experiment uses a separate SPINAL
   decoupler pattern in the same RF controller.
+  `400mr-tancpxhahnecho.par` compares ramped CP followed by a refocusing
+  pulse during SPINAL, including the trigger edges around contact and
+  the echo's receive and decoupling timing.
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.

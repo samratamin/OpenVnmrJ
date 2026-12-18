@@ -165,7 +165,12 @@ impl PsgParameters {
                             custom::Event::Delay(seconds) => code.delay(seconds),
                             custom::Event::ObserveFinePower(_)
                             | custom::Event::Gradient { .. }
-                            | custom::Event::PhaseCode(_) => {
+                            | custom::Event::PhaseCode(_)
+                            | custom::Event::GradientLevel(_)
+                            | custom::Event::DecouplerFinePower(_)
+                            | custom::Event::CoarsePower { .. }
+                            | custom::Event::PulsePair { .. }
+                            | custom::Event::InitialPhase { .. } => {
                                 unreachable!(
                                     "Unsupported INOVA events are rejected before emission"
                                 )

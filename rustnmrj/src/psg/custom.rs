@@ -65,7 +65,23 @@ pub(crate) enum Event {
     },
     Delay(f64),
     ObserveFinePower(f64),
+    DecouplerFinePower(f64),
+    CoarsePower {
+        channel: usize,
+        power: f64,
+    },
     PhaseCode(Vec<u32>),
+    GradientLevel(f64),
+    InitialPhase {
+        register: usize,
+        value: u32,
+    },
+    PulsePair {
+        widths: [f64; 2],
+        phases: [u32; 2],
+        before: f64,
+        after: f64,
+    },
     Gradient {
         amplitude: f64,
         duration: f64,
@@ -790,7 +806,14 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
     for event in events {
         match event {
             Event::Status { .. } => {}
-            Event::ObserveFinePower(_) | Event::Gradient { .. } | Event::PhaseCode(_) => {
+            Event::ObserveFinePower(_)
+            | Event::Gradient { .. }
+            | Event::PhaseCode(_)
+            | Event::GradientLevel(_)
+            | Event::DecouplerFinePower(_)
+            | Event::CoarsePower { .. }
+            | Event::PulsePair { .. }
+            | Event::InitialPhase { .. } => {
                 bail!("Unsupported operation in native INOVA custom PSG")
             }
             Event::Delay(seconds) => intervals.push((*seconds, false)),

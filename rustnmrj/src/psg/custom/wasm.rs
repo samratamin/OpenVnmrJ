@@ -209,7 +209,12 @@ impl Program {
         linker.func_wrap("psg", "table_element", table_element)?;
         linker.func_wrap("psg", "delay", delay)?;
         linker.func_wrap("psg", "fine_power", fine_power)?;
+        linker.func_wrap("psg", "coarse_power", coarse_power)?;
+        linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
+        linker.func_wrap("psg", "rt", real_time)?;
+        linker.func_wrap("psg", "rt_init", initial_phase)?;
         linker.func_wrap("psg", "gradient", gradient)?;
+        linker.func_wrap("psg", "gradient_level", gradient_level)?;
         linker.func_wrap("psg", "pulse", pulse)?;
         linker.func_wrap("psg", "abort", abort)?;
         let instance = linker
@@ -437,11 +442,130 @@ fn delay(mut caller: Caller<'_, State<'_>>, seconds: f64) -> Result<(), Error> {
     caller.data_mut().emit(Event::Delay(seconds))
 }
 
-fn fine_power(mut caller: Caller<'_, State<'_>>, amplitude: f64) -> Result<(), Error> {
+fn fine_power(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    amplitude: f64,
+) -> Result<(), Error> {
     if !(0.0..=4095.0).contains(&amplitude) {
-        return Err(Error::new("C PSG obspwrf() is outside 0–4095"));
+        return Err(Error::new("C PSG fine power is outside 0–4095"));
     }
-    caller.data_mut().emit(Event::ObserveFinePower(amplitude))
+    let event = match channel {
+        0 => Event::ObserveFinePower(amplitude),
+        1 => Event::DecouplerFinePower(amplitude),
+        _ => return Err(Error::new("Invalid 400-MR RF channel")),
+    };
+    caller.data_mut().emit(event)
+}
+
+fn coarse_power(mut caller: Caller<'_, State<'_>>, channel: i32, power: f64) -> Result<(), Error> {
+    if !(0..=1).contains(&channel) || !power.is_finite() {
+        return Err(Error::new("Invalid C PSG coarse power or RF channel"));
+    }
+    caller.data_mut().emit(Event::CoarsePower {
+        channel: channel as usize,
+        power,
+    })
+}
+
+fn pulse_pair(
+    mut caller: Caller<'_, State<'_>>,
+    observe: f64,
+    decouple: f64,
+    first: i32,
+    second: i32,
+    before: f64,
+    after: f64,
+) -> Result<(), Error> {
+    let mut phases = [0; 2];
+    for (i, (width, phase)) in [(observe, first), (decouple, second)]
+        .into_iter()
+        .enumerate()
+    {
+        validate_time(width, 1.0, "pulse width").map_err(|error| Error::new(error.to_string()))?;
+        if width > 0.0 {
+            phases[i] = u32::from(pulse_phase(caller.data(), phase)?);
+        }
+    }
+    for recovery in [before, after] {
+        validate_time(recovery, 1.0, "receiver recovery")
+            .map_err(|error| Error::new(error.to_string()))?;
+    }
+    caller.data_mut().emit(Event::PulsePair {
+        widths: [observe, decouple],
+        phases,
+        before,
+        after,
+    })
+}
+
+fn real_time(
+    mut caller: Caller<'_, State<'_>>,
+    operation: i32,
+    left: i32,
+    right: i32,
+    destination: i32,
+) -> Result<(), Error> {
+    let read = |variable| {
+        matches!(variable, 2 | 9 | 13 | 23 | 26..=29)
+            || caller.data().active_phases.contains(&variable)
+    };
+    if !read(left) || !(destination == 13 || PHASE_VARS.contains(&destination)) {
+        return Err(Error::new(
+            "Invalid or uninitialized VNMR real-time variable",
+        ));
+    }
+    let words = match operation {
+        2 | 3 if destination == left => vec![0xacd0_0064, operation as u32, left as u32],
+        20 | 21 | 23 | 24 => vec![
+            0xacd0_0065,
+            operation as u32,
+            left as u32,
+            destination as u32,
+        ],
+        30 | 31 if read(right) => vec![
+            0xacd0_0066,
+            operation as u32,
+            left as u32,
+            right as u32,
+            destination as u32,
+        ],
+        _ => return Err(Error::new("Invalid VNMR real-time phase operation")),
+    };
+    let state = caller.data_mut();
+    state.active_phases.insert(destination);
+    state.emit(Event::PhaseCode(words))
+}
+
+fn initial_phase(
+    mut caller: Caller<'_, State<'_>>,
+    value: f64,
+    variable: i32,
+) -> Result<(), Error> {
+    if !PHASE_VARS.contains(&variable) || !(-2147483648.0..=2147483647.0).contains(&value) {
+        return Err(Error::new("Invalid VNMR initval() value or destination"));
+    }
+    // lc_hdl.c::G_initval adds half a count and a small same-sign guard.
+    let value = (value + 0.5005_f64.copysign(value)) as i32 as u32;
+    let state = caller.data_mut();
+    state.active_phases.insert(variable);
+    state.emit(Event::InitialPhase {
+        register: variable as usize,
+        value,
+    })
+}
+
+fn gradient_level(
+    mut caller: Caller<'_, State<'_>>,
+    axis: i32,
+    amplitude: f64,
+) -> Result<(), Error> {
+    if !matches!(axis as u8, b'z' | b'Z') || !(-2047.5..=2047.5).contains(&amplitude) {
+        return Err(Error::new(
+            "400-MR rgradient requires z and a level between -2047.5 and 2047.5",
+        ));
+    }
+    caller.data_mut().emit(Event::GradientLevel(amplitude))
 }
 
 fn gradient(mut caller: Caller<'_, State<'_>>, amplitude: f64, duration: f64) -> Result<(), Error> {
@@ -461,16 +585,7 @@ fn pulse(
     before: f64,
     after: f64,
 ) -> Result<(), Error> {
-    let phase = match phase {
-        13 => 6,
-        26..=29 => (phase - 8) as u16,
-        phase if caller.data().active_phases.contains(&phase) => (phase - 8) as u16,
-        _ => {
-            return Err(Error::new(
-                "Custom C PSG pulse needs a fixed quadrant, oph, or a phase assigned by getelem()",
-            ));
-        }
-    };
+    let phase = pulse_phase(caller.data(), phase)?;
     for (time, label) in [
         (width, "pulse width"),
         (before, "pre-pulse delay"),
@@ -488,6 +603,17 @@ fn pulse(
         before,
         after,
     })
+}
+
+fn pulse_phase(state: &State<'_>, phase: i32) -> Result<u16, Error> {
+    match phase {
+        13 => Ok(6),
+        26..=29 => Ok((phase - 8) as u16),
+        phase if state.active_phases.contains(&phase) => Ok((phase - 8) as u16),
+        _ => Err(Error::new(
+            "Custom C PSG pulse needs a fixed quadrant, oph, or a configured real-time phase",
+        )),
+    }
 }
 
 fn abort(caller: Caller<'_, State<'_>>, message: i32) -> Result<(), Error> {

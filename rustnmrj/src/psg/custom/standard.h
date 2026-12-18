@@ -7,7 +7,7 @@
 
 typedef int codeint;
 enum { A, B, C };
-enum { ct = 2, ctss = 9, oph = 13, zero = 26, one = 27, two = 28, three = 29 };
+enum { ct = 2, ctss = 9, oph = 13, id2 = 23, zero = 26, one = 27, two = 28, three = 29 };
 enum {
     v1 = 30, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
     v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27,
@@ -31,13 +31,30 @@ int getflag(const char *name);
 void settable(codeint table, int count, const int *values);
 void getelem(codeint table, codeint index, codeint destination);
 void setreceiver(codeint table);
+void assign(codeint source, codeint destination);
+void add(codeint left, codeint right, codeint destination);
+void sub(codeint left, codeint right, codeint destination);
+void mod2(codeint source, codeint destination);
+void dbl(codeint source, codeint destination);
+void hlv(codeint source, codeint destination);
+void incr(codeint variable);
+void decr(codeint variable);
+void initval(double value, codeint variable);
 void status(int block);
 void delay(double seconds);
 void hsdelay(double seconds);
 void obspwrf(double amplitude);
+void decpwrf(double amplitude);
+void obspower(double power);
+void decpower(double power);
 void zgradpulse(double amplitude, double duration);
+void rgradient(char axis, double amplitude);
 void pulse(double width, codeint phase);
 void rgpulse(double width, codeint phase, double before, double after);
+void decrgpulse(double width, codeint phase, double before, double after);
+void simpulse(double observe_width, double decoupler_width,
+              codeint observe_phase, codeint decoupler_phase,
+              double before, double after);
 void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after);
 void abort_message(const char *message, ...);

@@ -74,6 +74,12 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "gtE"
                 | "EDratio"
                 | "gstab"
+                | "mixN"
+                | "gt1"
+                | "gzlvl1"
+                | "zqfpw1"
+                | "zqfpwr1"
+                | "gzlvlzq1"
                 | "hsglvl"
                 | "hsgt"
                 | "rd"
@@ -158,10 +164,7 @@ impl Program {
         );
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
-        ensure!(
-            !elements.iter().any(Element::uses_gradient),
-            "Use --inspect-mr-site for 400-MR experiments with PFG gradients"
-        );
+        sequence.verify_legacy_timing(&elements)?;
         let mut code_bytes = 0;
 
         for (node, records) in &mut program.controllers {
@@ -178,6 +181,11 @@ impl Program {
                         words[1] = scan.nt;
                         words[14] = scan.active_bs;
                         words[ID2 as usize] = count - 1;
+                        for &(register, value) in
+                            elements.iter().flat_map(|element| &element.initial_phase)
+                        {
+                            words[register] = value;
+                        }
                         Ok(())
                     }),
                     ("ddr1", 2, 0) => record.replace_words(|words| {
@@ -579,17 +587,7 @@ fn passive_timing(
         "Unexpected 400-MR synchronized pulse timing"
     );
     for event in &element.events {
-        match *event {
-            Event::Delay(ticks) => fifo.delay(ticks),
-            Event::Pulse {
-                width,
-                before,
-                after,
-                ..
-            } => fifo.delay(before + width + after),
-            Event::FinePower(_) => {}
-            Event::Gradient(gradient) => fifo.delay(gradient.ticks),
-        }
+        fifo.delay(event.ticks());
     }
     fifo.pending.extend_from_slice(&reference[2..]);
     Ok(())
@@ -636,9 +634,7 @@ fn observe_rf(
 fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
     for event in &element.events {
         match *event {
-            Event::Delay(ticks) => fifo.delay(ticks),
             Event::FinePower(bits) => fifo.pending.push(0x1c00_0000 | bits),
-            Event::Gradient(gradient) => fifo.delay(gradient.ticks),
             Event::Pulse {
                 width,
                 before,
@@ -646,24 +642,41 @@ fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
                 phase,
                 ref shape,
             } => {
-                fifo.pending.push(0x0803_9039);
-                fifo.phase(phase);
-                fifo.delay(before);
-                fifo.pending.push(0x0800_6006);
-                if let Some(shape) = shape {
-                    // Latch on the first waveform state rather than its duration word.
-                    fifo.pending.push(0x0400_0000 | shape.state_ticks);
-                    fifo.flush();
-                    fifo.code.extend([EXECUTEPATTERN, shape.id]);
-                } else {
-                    fifo.delay(width);
-                }
-                fifo.pending.push(0x0800_6000);
-                fifo.delay(after);
-                fifo.pending.extend_from_slice(restore);
+                emit_rf_pulse(
+                    fifo,
+                    phase,
+                    [before, width, after],
+                    shape.as_ref(),
+                    [0x0803_9039, restore[2]],
+                );
             }
+            _ => fifo.delay(event.ticks()),
         }
     }
+}
+
+fn emit_rf_pulse(
+    fifo: &mut Fifo,
+    phase: u32,
+    [before, width, after]: [u64; 3],
+    shape: Option<&pattern::Playback>,
+    [pre_gate, post_gate]: [u32; 2],
+) {
+    fifo.pending.push(pre_gate);
+    fifo.phase(phase);
+    fifo.delay(before);
+    fifo.pending.push(0x0800_6006);
+    if let Some(shape) = shape {
+        // Latch on the first waveform state rather than its duration word.
+        fifo.pending.push(0x0400_0000 | shape.state_ticks);
+        fifo.flush();
+        fifo.code.extend([EXECUTEPATTERN, shape.id]);
+    } else {
+        fifo.delay(width);
+    }
+    fifo.pending.push(0x0800_6000);
+    fifo.delay(after);
+    fifo.pending.extend([0x1000_0000, 0x1800_ffff, post_gate]);
 }
 
 fn delay_ticks(seconds: f64) -> u64 {
@@ -846,6 +859,9 @@ mod tests {
             "psglib/hostadvance.c",
             "psglib/hostadvance.h",
             "psglib/hosttable.c",
+            "psglib/hostduplex.c",
+            "psglib/hostduplex2d.c",
+            "psglib/hostgradient2d.c",
             "shapelib/MRExcite.RF",
         ] {
             let dest = site.path().join(file);
@@ -856,6 +872,9 @@ mod tests {
             "400mr-s2pul.par",
             "400mr-site-edited.par",
             "400mr-hahnecho1d.par",
+            "400mr-tancpxhahnecho.par",
+            "400mr-noesy.par",
+            "400mr-noesy-zq.par",
             "400mr-dqcosy.par",
             "400mr-dqcosy-states.par",
             "400mr-dqcosy-pfg.par",
@@ -876,7 +895,15 @@ mod tests {
         ];
         let with_c = std::env::var_os("RUSTNMRJ_PSG_CC")
             .into_iter()
-            .flat_map(|_| ["400mr-hostadvance.par", "400mr-hosttable.par"]);
+            .flat_map(|_| {
+                [
+                    "400mr-hostadvance.par",
+                    "400mr-hosttable.par",
+                    "400mr-hostduplex.par",
+                    "400mr-hostduplex2d.par",
+                    "400mr-hostgradient2d.par",
+                ]
+            });
         for case in fixtures.into_iter().chain(with_c) {
             let folder = fixture(case);
             let source = tempfile::tempdir().unwrap();
@@ -926,6 +953,12 @@ mod tests {
             ),
             ("400mr-gcosy.par", "gzlvlE", 2400.0, "gzlvlE is outside"),
             (
+                "400mr-noesy-zq.par",
+                "zqfpwr1",
+                64.0,
+                "NOESY zqfpwr1 is outside",
+            ),
+            (
                 "400mr-hahnecho1d.par",
                 "d1",
                 0.1,
@@ -943,6 +976,28 @@ mod tests {
             .expect("unsafe RF settings must fail before download");
             assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
+    }
+
+    #[test]
+    fn sequence_power_changes_cannot_exceed_the_site_limit() {
+        let site = tempfile::tempdir().unwrap();
+        let mut globals = std::fs::read(fixture("global")).unwrap();
+        globals.extend(b"\nmaxattench1 1 1 63 -16 1 2 1 0 1 64\n1 40\n0\n");
+        let site_globals = site.path().join("global");
+        std::fs::write(&site_globals, globals).unwrap();
+        let mut saved = std::fs::read(fixture("400mr-noesy-zq.par/procpar")).unwrap();
+        saved.extend(b"\nmaxattench1 1 1 63 -16 1 2 1 0 1 64\n1 63\n0\n");
+        let procpar = site.path().join("procpar");
+        std::fs::write(&procpar, saved).unwrap();
+
+        let edits = BTreeMap::from([("tpwr".to_owned(), 39.0), ("zqfpwr1".to_owned(), 41.0)]);
+        let error = Program::from_mr_site(&procpar, &fixture(""), &site_globals, &edits, None)
+            .err()
+            .expect("the sequence's shaped pulse must respect the site power limit");
+        assert!(
+            format!("{error:#}").contains("coarse power 41 is outside -16 to 40"),
+            "{error:#}"
+        );
     }
 
     #[test]

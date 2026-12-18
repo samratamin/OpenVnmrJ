@@ -350,7 +350,7 @@ impl Startup {
         Ok(Record::from_words(2, 0, fifo.code))
     }
 
-    pub fn low_core(&self, scan: Scan, increments: u32, tppi: u32) -> Record {
+    pub fn low_core(&self, scan: Scan, increments: u32, initial_phase: &[(usize, u32)]) -> Record {
         // nvpsg/lc.h. Acqparams has 93 words, followed by the autodata
         // structure initialized with the original acquisition sentinels.
         let mut words = vec![0; 104];
@@ -366,7 +366,6 @@ impl Startup {
             (27, 1),
             (28, 2),
             (29, 3),
-            (39, tppi),
             (94, 0x21839),
             (95, 0x21839),
             (97, 0x21839),
@@ -376,6 +375,9 @@ impl Startup {
             (102, 0x21832),
             (103, 0x21833),
         ] {
+            words[index] = value;
+        }
+        for &(index, value) in initial_phase {
             words[index] = value;
         }
         Record::from_words(1, 0, words)
@@ -513,6 +515,7 @@ pub(super) struct Rf {
     tune_power: u32,
     temperature_compensation: u32,
     attenuator: u32,
+    max_power: f64,
     tuning: [u32; 19],
 }
 
@@ -543,15 +546,17 @@ impl Rf {
         let frequency_base = frequency - offset / 1e6;
         let coarse = bounded(params, power, -16.0, 63.0)?;
         let limit_name = format!("maxattench{}", index + 1);
-        let limit = params
+        let mut limit: f64 = 63.0;
+        let saved = params
             .number(&limit_name)
-            .filter(|_| params.is_active(&limit_name))
-            .or_else(|| site.number(&limit_name))
-            .unwrap_or(63.0);
-        ensure!(
-            (-16.0..=63.0).contains(&limit),
-            "Invalid {limit_name} RF power limit"
-        );
+            .filter(|_| params.is_active(&limit_name));
+        for value in site.number(&limit_name).into_iter().chain(saved) {
+            ensure!(
+                (-16.0..=63.0).contains(&value),
+                "Invalid {limit_name} RF power limit"
+            );
+            limit = limit.min(value);
+        }
         ensure!(
             coarse <= limit,
             "400-MR {power}={coarse} exceeds {limit_name}={limit}"
@@ -604,8 +609,18 @@ impl Rf {
             tune_power,
             temperature_compensation,
             attenuator: AUX | 0x600 | attenuator(coarse),
+            max_power: limit,
             tuning: tuning(frequency_base + offset / 1e6 + site.range("iffreq", 20.0, 20.0)?)?,
         })
+    }
+
+    pub fn coarse_word(&self, power: f64) -> Result<u32> {
+        ensure!(
+            (-16.0..=self.max_power).contains(&power),
+            "400-MR pulse sequence coarse power {power} is outside -16 to {}",
+            self.max_power
+        );
+        Ok(AUX | 0x600 | attenuator(power))
     }
 
     fn initialize(&self, observe: bool, shared: bool, fifo: &mut Fifo) {

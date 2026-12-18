@@ -1223,6 +1223,10 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-tancpx-linear.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpx-tangent.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hahnecho1d.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxhahnecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy-zq.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
         ];
@@ -1232,6 +1236,10 @@ mod tests {
                 [
                     (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostduplex.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostduplex2d.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                 ]
             });
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
@@ -1240,7 +1248,11 @@ mod tests {
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
-                "400mr-hostadvance.par" | "400mr-hosttable.par"
+                "400mr-hostadvance.par"
+                    | "400mr-hosttable.par"
+                    | "400mr-hostduplex.par"
+                    | "400mr-hostduplex2d.par"
+                    | "400mr-hostgradient2d.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1252,7 +1264,11 @@ mod tests {
                     "400mr-cosy-five.par" => (1024, 5),
                     "400mr-dqcosy.par" => (1024, 4),
                     "400mr-dqcosy-states.par" => (1024, 8),
-                    "400mr-dqcosy-pfg.par" => (1024, 6),
+                    "400mr-dqcosy-pfg.par"
+                    | "400mr-noesy.par"
+                    | "400mr-noesy-zq.par"
+                    | "400mr-hostduplex2d.par"
+                    | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),

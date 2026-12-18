@@ -8,7 +8,13 @@ HOST("table") void psg_table(codeint table, int count, const int *values);
 HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
 HOST("status") void psg_status(int block);
 HOST("delay") void psg_delay(double seconds);
-HOST("fine_power") void psg_fine_power(double amplitude);
+HOST("fine_power") void psg_fine_power(int channel, double amplitude);
+HOST("coarse_power") void psg_coarse_power(int channel, double power);
+HOST("pulse_pair") void psg_pulse_pair(double observe, double decouple,
+                                      codeint first, codeint second, double before, double after);
+HOST("rt") void psg_rt(int op, codeint left, codeint right, codeint destination);
+HOST("rt_init") void psg_rt_init(double value, codeint variable);
+HOST("gradient_level") void psg_gradient_level(int axis, double amplitude);
 HOST("gradient") void psg_gradient(double amplitude, double duration);
 HOST("pulse") void psg_pulse(const char *shape, double width, codeint phase,
                              double before, double after);
@@ -32,11 +38,24 @@ int getflag(const char *name)
 void settable(codeint table, int count, const int *values) { psg_table(table, count, values); }
 void getelem(codeint table, codeint index, codeint destination) { psg_table_element(table, index, destination); }
 void setreceiver(codeint table) { getelem(table, ctss, oph); }
+void assign(codeint source, codeint destination) { psg_rt(20, source, 0, destination); }
+void add(codeint left, codeint right, codeint destination) { psg_rt(30, left, right, destination); }
+void sub(codeint left, codeint right, codeint destination) { psg_rt(31, left, right, destination); }
+void mod2(codeint source, codeint destination) { psg_rt(21, source, 0, destination); }
+void dbl(codeint source, codeint destination) { psg_rt(24, source, 0, destination); }
+void hlv(codeint source, codeint destination) { psg_rt(23, source, 0, destination); }
+void incr(codeint variable) { psg_rt(2, variable, 0, variable); }
+void decr(codeint variable) { psg_rt(3, variable, 0, variable); }
+void initval(double value, codeint variable) { psg_rt_init(value, variable); }
 void status(int block) { psg_status(block); }
 void delay(double seconds) { psg_delay(seconds); }
 void hsdelay(double seconds) { delay(seconds); }
-void obspwrf(double amplitude) { psg_fine_power(amplitude); }
+void obspwrf(double amplitude) { psg_fine_power(0, amplitude); }
+void decpwrf(double amplitude) { psg_fine_power(1, amplitude); }
+void obspower(double power) { psg_coarse_power(0, power); }
+void decpower(double power) { psg_coarse_power(1, power); }
 void zgradpulse(double amplitude, double duration) { psg_gradient(amplitude, duration); }
+void rgradient(char axis, double amplitude) { psg_gradient_level(axis, amplitude); }
 
 void pulse(double width, codeint phase)
 {
@@ -46,6 +65,18 @@ void pulse(double width, codeint phase)
 void rgpulse(double width, codeint phase, double before, double after)
 {
     psg_pulse(0, width, phase, before, after);
+}
+
+void decrgpulse(double width, codeint phase, double before, double after)
+{
+    psg_pulse_pair(0.0, width, zero, phase, before, after);
+}
+
+void simpulse(double observe_width, double decoupler_width, codeint observe_phase,
+              codeint decoupler_phase, double before, double after)
+{
+    psg_pulse_pair(observe_width, decoupler_width, observe_phase,
+                   decoupler_phase, before, after);
 }
 
 void shaped_pulse(const char *name, double width, codeint phase,
