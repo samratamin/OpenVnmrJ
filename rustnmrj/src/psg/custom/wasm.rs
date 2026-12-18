@@ -211,6 +211,7 @@ impl Program {
         linker.func_wrap("psg", "loop_end", loop_end)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
+        linker.func_wrap("psg", "spinlock", spinlock)?;
         linker.func_wrap("psg", "transmit_gate", transmit_gate)?;
         linker.func_wrap("psg", "table", table)?;
         linker.func_wrap("psg", "table_element", table_element)?;
@@ -533,6 +534,32 @@ fn program_start(
         name,
         width,
         resolution,
+    })
+}
+
+fn spinlock(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    name: i32,
+    width: f64,
+    resolution: f64,
+    phase: i32,
+    cycles: i32,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    if cycles <= 0 || !(0.0..=1.0).contains(&width) || !(1.0..=360.0).contains(&resolution) {
+        return Err(Error::new(
+            "Invalid C PSG spinlock cycle count or time base",
+        ));
+    }
+    let name = read_string(&caller, name)?;
+    let phase = pulse_phase(caller.data(), phase)?;
+    caller.data_mut().emit(Event::Spinlock {
+        channel,
+        name,
+        time_base: [width, resolution],
+        phase,
+        cycles: cycles as u32,
     })
 }
 

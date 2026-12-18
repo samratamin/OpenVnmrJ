@@ -102,7 +102,7 @@ impl Program {
         let low_core = startup.low_core(scan, count / phases, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
-                || !elements.iter().any(Element::uses_decoupler),
+                || !elements.iter().any(Element::needs_rf2),
             "Native custom RF2 pulses require the low-band C13 channel with H1 observe"
         );
         let mut controllers = BTreeMap::new();
@@ -467,6 +467,27 @@ impl Timeline<'_> {
             }
             Event::TransmitGate { channel, on } if self.channel == Some(channel) => {
                 fifo.pending.push(0x0800_6000 | if on { 6 } else { 0 });
+            }
+            Event::Spinlock {
+                channel,
+                waveform,
+                phase,
+                cycles,
+            } if self.channel == Some(channel) => {
+                fifo.pending.push(self.rf_gates[channel][0]);
+                fifo.phase(phase);
+                fifo.pending
+                    .extend([0x0800_6006, 0x0400_0000 | waveform.state_ticks]);
+                emit_phase_code(fifo, &[0xacd0_0009, waveform.id, cycles, 0, 0]);
+                fifo.pending.extend([
+                    0x0800_6000,
+                    if channel == 0 {
+                        0x0800_9000
+                    } else {
+                        0x0800_8000
+                    },
+                    0x0802_0000,
+                ]);
             }
             Event::Pulse {
                 channel: target,

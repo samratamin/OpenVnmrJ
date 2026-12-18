@@ -48,6 +48,8 @@ void starthardloop(codeint count);
 void endhardloop(void);
 void obsprgon(const char *name, double width90, double resolution);
 void obsprgoff(void);
+void spinlock(const char *name, double width90, double resolution, codeint phase, int cycles);
+void decspinlock(const char *name, double width90, double resolution, codeint phase, int cycles);
 void decprgon(const char *name, double width90, double resolution);
 void decprgoff(void);
 void xmtron(void);

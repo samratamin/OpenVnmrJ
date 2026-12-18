@@ -84,11 +84,16 @@ The compatibility test for the legacy bundle inspection command uses
   waveform on RF1. `400mr-hostprog2d.par` starts and stops RF2
   decoupling inside the loop and uses saved synchronous decoupling
   during acquisition. The loop count changes with the saved phase.
+  `400mr-hostspinlock.par` compares the firmware multipattern calls
+  and DEC waveforms on both RF channels.
 - `400mr-ghsqc.par` verifies H1/C13 pulse alignment, opposite
   decoding gradients, and acquisition decoupling that advances its
   waveform phase between scans. `400mr-noesy-cpmg.par` exercises the
-  stock Chempack echo train. `400mr-tancpxecho.par` covers the solid
-  echo phase table and relaxation trigger.
+  stock Chempack echo train. `400mr-ghsqc-tango.par` combines TANGO
+  preparation, CPMG, and synchronous acquisition decoupling.
+  `400mr-tancpxecho.par` and `400mr-ssecho1d.par` cover the solid
+  echo phase tables and relaxation trigger. `400mr-onepuldpth.par`
+  covers the two refocusing pulses and their separately set RF level.
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.

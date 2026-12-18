@@ -1234,6 +1234,9 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy-cpmg.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ssecho1d.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepuldpth.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghsqc-tango.par"),
             (0, ConsoleFamily::Mr, false, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
@@ -1255,6 +1258,7 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostprogloop.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostprog2d.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostprog2d.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostspinlock.par"),
                 ]
             });
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
@@ -1272,6 +1276,7 @@ mod tests {
                     | "400mr-hosthwloop.par"
                     | "400mr-hostprogloop.par"
                     | "400mr-hostprog2d.par"
+                    | "400mr-hostspinlock.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1288,6 +1293,7 @@ mod tests {
                     | "400mr-noesy-zq.par"
                     | "400mr-noesy-cpmg.par"
                     | "400mr-ghsqc.par"
+                    | "400mr-ghsqc-tango.par"
                     | "400mr-hostprog2d.par"
                     | "400mr-exsy-tppm.par"
                     | "400mr-exsy-spinal.par"

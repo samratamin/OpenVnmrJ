@@ -10,6 +10,8 @@ HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
 HOST("loop_end") void psg_loop_end(codeint counter);
 HOST("program_start") void psg_program_start(int channel, const char *name,
                                             double width90, double resolution);
+HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
+                                    double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
@@ -66,6 +68,14 @@ void endhardloop(void) { psg_loop_end(94); }
 void obsprgon(const char *name, double width90, double resolution)
 {
     psg_program_start(0, name, width90, resolution);
+}
+void spinlock(const char *name, double width90, double resolution, codeint phase, int cycles)
+{
+    psg_spinlock(0, name, width90, resolution, phase, cycles);
+}
+void decspinlock(const char *name, double width90, double resolution, codeint phase, int cycles)
+{
+    psg_spinlock(1, name, width90, resolution, phase, cycles);
 }
 void obsprgoff(void) { psg_program_stop(0); }
 void decprgon(const char *name, double width90, double resolution)

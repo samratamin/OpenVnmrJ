@@ -170,6 +170,7 @@ impl PsgParameters {
                             | custom::Event::LoopEnd
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
+                            | custom::Event::Spinlock { .. }
                             | custom::Event::TransmitGate { .. }
                             | custom::Event::GradientLevel(_)
                             | custom::Event::DecouplerFinePower(_)

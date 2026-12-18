@@ -188,15 +188,16 @@ bundle is no longer required.
   Supported real-time instructions include table and receiver phase
   assignment, integer phase arithmetic, `initval`, and the firmware
   `loop`, `rlloop`, and `starthardloop` operations with known positive
-  counts. `obsprgon` and `decprgon` use the installed DEC waveform and
-  saved RF settings. RF2 acquisition decoupling supports `dm='nny'`
+  counts. `obsprgon`, `decprgon`, `spinlock`, and `decspinlock` use the
+  installed DEC waveform and saved RF settings. RF2 acquisition decoupling supports `dm='nny'`
   or `dm='nns'` with a supported `dmm` and the saved `dmf` and `dres`.
   A saved paired 2D experiment runs its C pulse sequence for
   each indirect delay and phase value. The module has an instruction
   budget, constrained memory, and no filesystem or network imports.
   Its PSG calls go through Rust validation and firmware record generation.
-- Stock carbon `onepul`, `hahnecho1d`, `tancpx`, `tancpxecho`, and
-  `tancpxhahnecho` support proton TPPM and SPINAL. The cross-polarization sequences
+- Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
+  `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
+  SPINAL. The cross-polarization sequences
   support constant, linear, and tangent on-resonance contact, with
   contact power, ramp direction, width, and duration from the saved
   experiment. Solid-state `exsy2d` supports States phase pairing,

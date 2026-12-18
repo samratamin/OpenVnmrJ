@@ -130,6 +130,12 @@ pub(super) enum Event {
         waveform: Decoupling,
     },
     ProgramStop(usize),
+    Spinlock {
+        channel: usize,
+        waveform: Decoupling,
+        phase: u32,
+        cycles: u32,
+    },
     AcquisitionProgram(Decoupling),
     TransmitGate {
         channel: usize,
@@ -251,6 +257,13 @@ impl Element {
         })
     }
 
+    pub fn needs_rf2(&self) -> bool {
+        self.uses_decoupler()
+            || Event::any(&self.events, &|event| {
+                matches!(event, Event::Spinlock { channel: 1, .. })
+            })
+    }
+
     pub fn activates_gradient(&self) -> bool {
         Event::any(&self.events, &|event| match event {
             Event::Gradient(gradient) => gradient.amplitude != 0,
@@ -287,6 +300,9 @@ impl Event {
                 after,
                 ..
             } => width + before + after,
+            Self::Spinlock {
+                waveform, cycles, ..
+            } => waveform.cycle_ticks.saturating_mul(u64::from(cycles)),
             Self::Loop(ref loop_) => loop_
                 .body_ticks
                 .saturating_mul(u64::from(loop_.repetitions)),
@@ -314,6 +330,7 @@ impl Event {
             Self::Loop(_)
                 | Self::ProgramStart { .. }
                 | Self::ProgramStop(_)
+                | Self::Spinlock { .. }
                 | Self::AcquisitionProgram(_)
                 | Self::TransmitGate { .. }
                 | Self::Pulse { channel: 1, .. }
@@ -333,9 +350,10 @@ impl Sequence {
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
-            Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxecho" | "tancpxhahnecho") => {
-                Ok(Self::Onepul)
-            }
+            Some(
+                "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
+                | "tancpxhahnecho",
+            ) => Ok(Self::Onepul),
             Some("exsy2d") => Ok(Self::Exsy(Indirect::saved(params, true)?)),
             Some("gHSQC" | "ghsqc") => Ok(Self::Ghsqc(Ghsqc::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
@@ -693,6 +711,24 @@ impl Custom {
                         patterns.decoupling(channel, runtime, &name, [width, resolution])?;
                     programmed[channel] = true;
                     events.push(Event::ProgramStart { channel, waveform });
+                }
+                custom::Event::Spinlock {
+                    channel,
+                    name,
+                    time_base,
+                    phase,
+                    cycles,
+                } => {
+                    if !programmed[channel] {
+                        let waveform = patterns.decoupling(channel, runtime, &name, time_base)?;
+                        transmit[channel] = false;
+                        events.push(Event::Spinlock {
+                            channel,
+                            waveform,
+                            phase: firmware_phase(u32::from(phase)),
+                            cycles,
+                        });
+                    }
                 }
                 custom::Event::ProgramStop(channel) => {
                     ensure!(

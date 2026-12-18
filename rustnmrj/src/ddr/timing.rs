@@ -59,6 +59,8 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "dfrq"
                 | "aX90"
                 | "pwX90"
+                | "aX180"
+                | "pwX180"
                 | "pwH90"
                 | "aH90"
                 | "tHX"
@@ -879,6 +881,7 @@ mod tests {
             "psglib/hosthwloop.c",
             "psglib/hostprogloop.c",
             "psglib/hostprog2d.c",
+            "psglib/hostspinlock.c",
             "shapelib/waltz16.DEC",
             "shapelib/MRMod.DEC",
             "shapelib/MRExcite.RF",
@@ -896,6 +899,9 @@ mod tests {
             "400mr-noesy-zq.par",
             "400mr-noesy-cpmg.par",
             "400mr-ghsqc.par",
+            "400mr-ghsqc-tango.par",
+            "400mr-ssecho1d.par",
+            "400mr-onepuldpth.par",
             "400mr-tancpxecho.par",
             "400mr-exsy-spinal.par",
             "400mr-exsy-tppm.par",
@@ -930,6 +936,7 @@ mod tests {
                     "400mr-hosthwloop.par",
                     "400mr-hostprogloop.par",
                     "400mr-hostprog2d.par",
+                    "400mr-hostspinlock.par",
                 ]
             });
         for case in fixtures.into_iter().chain(with_c) {
@@ -973,6 +980,8 @@ mod tests {
             ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
             ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
             ("400mr-tancpx.par", "aHhx", 4096.0, "solids aHhx"),
+            ("400mr-onepuldpth.par", "aX180", 4096.0, "solids aX180"),
+            ("400mr-ghsqc.par", "pwxlvl", 64.0, "gHSQC pwxlvl is outside"),
             (
                 "400mr-tancpx-tangent.par",
                 "dHX",

@@ -84,6 +84,13 @@ pub(crate) enum Event {
         resolution: f64,
     },
     ProgramStop(usize),
+    Spinlock {
+        channel: usize,
+        name: String,
+        time_base: [f64; 2],
+        phase: u16,
+        cycles: u32,
+    },
     TransmitGate {
         channel: usize,
         on: bool,
@@ -832,6 +839,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::LoopEnd
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
+            | Event::Spinlock { .. }
             | Event::TransmitGate { .. }
             | Event::GradientLevel(_)
             | Event::DecouplerFinePower(_)

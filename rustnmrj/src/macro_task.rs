@@ -192,6 +192,8 @@ impl App {
                     params.text("seqfil"),
                     Some(
                         "onepul"
+                            | "onepuldpth"
+                            | "ssecho1d"
                             | "hahnecho1d"
                             | "tancpx"
                             | "tancpxecho"

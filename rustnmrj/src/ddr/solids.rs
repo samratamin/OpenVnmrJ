@@ -6,6 +6,8 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
+#[path = "solids/depth.rs"]
+mod depth;
 #[path = "solids/exsy.rs"]
 mod exsy;
 #[path = "solids/ramp.rs"]
@@ -35,6 +37,8 @@ pub(super) const PARAMETERS: &[&str] = &[
     "chHspinal",
     "aX90",
     "pwX90",
+    "aX180",
+    "pwX180",
     "pwH90",
     "aH90",
     "tHX",
@@ -67,6 +71,8 @@ pub(super) struct Onepul {
     contact: Option<Contact>,
     exsy: Option<exsy::Exsy>,
     contact_trigger: bool,
+    depth: Option<depth::Depth>,
+    quadrupole_echo: bool,
 }
 
 struct Contact {
@@ -181,6 +187,7 @@ impl Onepul {
         let cross_polarization =
             matches!(sequence, Some("tancpx" | "tancpxecho" | "tancpxhahnecho"));
         let contact_trigger = sequence == Some("tancpxhahnecho");
+        let quadrupole_echo = sequence == Some("ssecho1d");
         let (observe_power, observe_width) = if cross_polarization {
             (power("aXhx")?, 0.0)
         } else {
@@ -193,7 +200,7 @@ impl Onepul {
         let mut tx = observe_width + receiver_delay + acquisition_delay + acquisition;
         let echo = if matches!(
             sequence,
-            Some("hahnecho1d" | "tancpxecho" | "tancpxhahnecho")
+            Some("hahnecho1d" | "ssecho1d" | "tancpxecho" | "tancpxhahnecho")
         ) {
             let width = seconds("pwXecho", 0.05e-6, 100e-6)?;
             let before = (seconds("t1Xecho", 0.0, 1.0)? - width / 2.0).max(0.0);
@@ -202,10 +209,10 @@ impl Onepul {
             if !contact_trigger {
                 tx += before + after;
             }
-            let phases: &[u32] = if sequence == Some("tancpxecho") {
-                &[0, 2, 1, 3, 2, 0, 3, 1]
-            } else {
-                &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+            let phases: &[u32] = match sequence {
+                Some("tancpxecho") => &[0, 2, 1, 3, 2, 0, 3, 1],
+                Some("ssecho1d") => &[0, 1, 2, 3, 2, 3, 0, 1],
+                _ => &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
             };
             Some(Echo {
                 phases,
@@ -284,6 +291,20 @@ impl Onepul {
         } else {
             None
         };
+        let depth = if sequence == Some("onepuldpth") {
+            let width = seconds("pwX180", 0.0, 100e-6)?;
+            ensure!(
+                width == 0.0 || width >= 0.05e-6,
+                "400-MR DEPTH pulse must reach four ticks"
+            );
+            tx += 2.0 * width;
+            Some(depth::Depth {
+                width: delay_ticks(width),
+                power: power("aX180")?,
+            })
+        } else {
+            None
+        };
         check_duty(tx, off)?;
         Ok(Self {
             d1: delay_ticks(d1),
@@ -300,6 +321,8 @@ impl Onepul {
             contact,
             exsy,
             contact_trigger,
+            depth,
+            quadrupole_echo,
         })
     }
 
@@ -320,6 +343,7 @@ impl Onepul {
             + self.exsy.as_ref().map_or(0, |exsy| {
                 2 * self.observe_width + exsy.evolution + exsy.mixing
             })
+            + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.receiver_delay
             + self.acquisition_delay) as f64
             / super::CLOCK
@@ -396,6 +420,14 @@ impl Onepul {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
         }
+        if let Some(depth) = &self.depth {
+            depth.emit(self, &mut fifo, node);
+            if node == "ddr1" {
+                receive(&mut fifo)?;
+            }
+            fifo.flush();
+            return Ok(fifo.code);
+        }
         if let Some(exsy) = &self.exsy {
             exsy.emit(self, &mut fifo, node);
             if node == "ddr1" {
@@ -410,7 +442,11 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if self.echo.is_some() {
-            table(&mut fifo, 2, &[1, 0, 3, 2, 3, 2, 1, 0]);
+            if self.quadrupole_echo {
+                table(&mut fifo, 2, &[0, 1, 2, 3]);
+            } else {
+                table(&mut fifo, 2, &[1, 0, 3, 2, 3, 2, 1, 0]);
+            }
             fifo.code.extend([TASSIGN, 2, CTSS, PHASE_OPH]);
             table(&mut fifo, 0, &[1, 2, 3, 0]);
         } else {
