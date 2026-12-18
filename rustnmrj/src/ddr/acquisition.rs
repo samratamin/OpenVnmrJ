@@ -1238,14 +1238,10 @@ mod tests {
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
-            let exchange_timeout = if matches!(
+            let external_c = matches!(
                 fixture_name,
                 "400mr-hostadvance.par" | "400mr-hosttable.par"
-            ) {
-                Duration::from_secs(50)
-            } else {
-                Duration::from_secs(20)
-            };
+            );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -1308,6 +1304,18 @@ mod tests {
             let destination = tempfile::tempdir().unwrap();
             let canceled = Arc::new(AtomicBool::new(false));
             let request_abort = canceled.clone();
+            // Production compiles C before opening DDS sockets. Keep that
+            // order here too because the in-process peer shares the host's sockets.
+            let custom = external_c.then(|| {
+                Program::from_mr_site(
+                    &source.join("procpar"),
+                    &fixtures,
+                    &fixtures.join("global"),
+                    &BTreeMap::new(),
+                    None,
+                )
+                .unwrap()
+            });
             let simulator = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
             let qos = reliable();
             let listener = simulator.status_listener();
@@ -1377,7 +1385,7 @@ mod tests {
                 let mut operations = 0i16;
                 let mut client_finished = false;
                 let mut skipped_query = false;
-                let deadline = Instant::now() + exchange_timeout;
+                let deadline = Instant::now() + Duration::from_secs(20);
                 while Instant::now() < deadline {
                     client_finished |= stop.try_recv().is_ok();
                     if client_finished {
@@ -1535,7 +1543,16 @@ mod tests {
                     request_abort.store(true, Ordering::Release);
                 }
             };
-            let result = if rust_psg {
+            let result = if let Some(program) = &custom {
+                Acquisition {
+                    program,
+                    folder: destination.path(),
+                    cancel: &canceled,
+                    log: &log,
+                    observe: &|_| {},
+                }
+                .run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family)
+            } else if rust_psg {
                 use crate::inova::acquisition::{Event, Job, Source};
                 let (procpar, edited, decoupling): (&str, &[&str], Option<&str>) =
                     match fixture_name {
@@ -1593,7 +1610,7 @@ mod tests {
                     destination.path().into(),
                 );
                 loop {
-                    match job.progress.recv_timeout(exchange_timeout).unwrap() {
+                    match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
                         Event::Complete(result) => break result,
                         Event::Progress(text) => {
                             if abort && text.starts_with("Saved DDR FID 1") {
