@@ -1,6 +1,6 @@
 // States-TPPI NOESY. The phase tables and pulse order follow psglib/NOESY.c.
 use super::{
-    Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, Preparation, Scan,
+    Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, Preparation, Scan,
     delay_ticks,
 };
 use crate::fid::Parameters;
@@ -16,6 +16,7 @@ pub(in crate::ddr::acquisition::timing) struct Noesy {
     mixing: f64,
     settle: f64,
     observe_power: f64,
+    cpmg: Option<Cpmg>,
 }
 
 struct ZeroQuantum {
@@ -27,7 +28,7 @@ struct ZeroQuantum {
 
 impl Noesy {
     pub(super) fn read(params: &Parameters) -> Result<Self> {
-        for flag in ["satmode", "wet", "cpmgflg"] {
+        for flag in ["satmode", "wet"] {
             ensure!(
                 params
                     .text(flag)
@@ -103,6 +104,7 @@ impl Noesy {
             mixing: (bounded("mixN", 0.0, 600.0)? - correction).max(0.0),
             settle,
             observe_power: bounded("tpwr", -16.0, 63.0)?,
+            cpmg: Cpmg::read(params)?,
         })
     }
 
@@ -141,9 +143,19 @@ impl Noesy {
             d2 == 0.0 || d2 >= correction,
             "400-MR NOESY evolution is shorter than the pulse correction"
         );
+        events.push(Event::Delay(scan.d1));
+        events.push(pulse(
+            30,
+            if self.cpmg.is_some() {
+                0
+            } else {
+                delay_ticks(2e-6)
+            },
+        ));
+        if let Some(cpmg) = &self.cpmg {
+            cpmg.append(&mut events, 30);
+        }
         events.extend([
-            Event::Delay(scan.d1),
-            pulse(30, delay_ticks(2e-6)),
             Event::Delay(delay_ticks((d2 - correction).max(0.0))),
             pulse(31, scan.rof1),
             Event::Delay(delay_ticks(self.mixing * 0.7)),
@@ -186,7 +198,9 @@ impl Noesy {
         let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
         Ok(Element {
             events,
-            initial_phase: vec![(43, tppi)],
+            initial_phase: std::iter::once((43, tppi))
+                .chain(self.cpmg.as_ref().map(Cpmg::initial_phase))
+                .collect(),
             phase_code: phase_code(tppi, phase == 2),
             solid: None,
         })

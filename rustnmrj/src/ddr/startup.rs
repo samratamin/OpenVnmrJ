@@ -40,7 +40,12 @@ pub(super) struct Startup {
 }
 
 impl Startup {
-    pub fn read(params: &Parameters, runtime: &Path, site_globals: &Path) -> Result<Self> {
+    pub fn read(
+        params: &Parameters,
+        runtime: &Path,
+        site_globals: &Path,
+        status_decoupling: bool,
+    ) -> Result<Self> {
         let system = Parameters::open(&runtime.join("conpar")).context("Read the 400-MR conpar")?;
         let globals = Parameters::open(site_globals).context("Read the 400-MR VNMR globals")?;
         let site = Site {
@@ -72,7 +77,8 @@ impl Startup {
                     .is_none_or(|v| v.bytes().all(|x| x == b'n'))
                 && params
                     .text("dm")
-                    .is_none_or(|v| v.bytes().all(|x| x == b'n'))
+                    .is_none_or(|v| v.bytes().all(|x| x == b'n')
+                        || status_decoupling && matches!(v, "nny" | "nns" | "nna"))
                 && params.text("dp") == Some("y")
                 && params.text("load").is_none_or(|v| v == "n")
                 && params.text("wshim").is_none_or(|v| v == "n")

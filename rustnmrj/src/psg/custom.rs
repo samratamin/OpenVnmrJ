@@ -71,6 +71,23 @@ pub(crate) enum Event {
         power: f64,
     },
     PhaseCode(Vec<u32>),
+    LoopBegin {
+        count: u32,
+        counter: u32,
+        repetitions: u32,
+    },
+    LoopEnd,
+    ProgramStart {
+        channel: usize,
+        name: String,
+        width: f64,
+        resolution: f64,
+    },
+    ProgramStop(usize),
+    TransmitGate {
+        channel: usize,
+        on: bool,
+    },
     GradientLevel(f64),
     InitialPhase {
         register: usize,
@@ -811,6 +828,11 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             Event::ObserveFinePower(_)
             | Event::Gradient { .. }
             | Event::PhaseCode(_)
+            | Event::LoopBegin { .. }
+            | Event::LoopEnd
+            | Event::ProgramStart { .. }
+            | Event::ProgramStop(_)
+            | Event::TransmitGate { .. }
             | Event::GradientLevel(_)
             | Event::DecouplerFinePower(_)
             | Event::CoarsePower { .. }

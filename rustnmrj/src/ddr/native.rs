@@ -3,7 +3,9 @@
 use super::{
     CONTROLLERS, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO, INITSCAN, NEXTCODESET,
     NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence, acquisition_timeout,
-    apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse, read,
+    apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse,
+    pattern::Decoupling,
+    read,
     startup::{Startup, sync},
 };
 use crate::fid::Parameters;
@@ -35,8 +37,13 @@ impl Program {
             )?;
             params = Parameters::load_bytes(&bytes)?;
         }
-        let startup = Startup::read(&params, runtime, globals)?;
         let sequence = Sequence::open(&params, runtime)?;
+        let startup = Startup::read(
+            &params,
+            runtime,
+            globals,
+            sequence.allows_status_decoupling(),
+        )?;
         let nucleus = params
             .text("tn")
             .context("Missing 400-MR observe nucleus")?;
@@ -258,14 +265,8 @@ fn scan_words(
             .extend(solid.native_instructions(node, &startup.receiver, number)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
-        if node == "lock1" {
-            for event in &element.events {
-                if let Event::PhaseCode(words) = event {
-                    emit_phase_code(&mut fifo, words);
-                }
-            }
-        } else {
-            scan_events(startup, node, &mut fifo, element)?;
+        let acquiring_with_rf = scan_events(startup, node, &mut fifo, element, scan.nt)?;
+        if node != "lock1" {
             match node {
                 "rf1" => {
                     fifo.pending.extend([0x0802_f000, 0x0801_0000]);
@@ -275,7 +276,10 @@ fn scan_words(
                 "ddr1" => startup
                     .receiver
                     .sample(&mut fifo, number, startup.receiver.alfa, false),
-                _ => fifo.delay(startup.receiver.acquire + startup.receiver.alfa),
+                _ if !acquiring_with_rf => {
+                    fifo.delay(startup.receiver.acquire + startup.receiver.alfa)
+                }
+                _ => {}
             }
             if gradient_used {
                 if node == "pfg1" {
@@ -321,7 +325,13 @@ fn rf_channel(node: &str) -> Option<usize> {
     }
 }
 
-fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element) -> Result<()> {
+fn scan_events(
+    startup: &Startup,
+    node: &str,
+    fifo: &mut Fifo,
+    element: &Element,
+    scans: u32,
+) -> Result<bool> {
     let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
         0x0800_9000
@@ -332,18 +342,131 @@ fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element
     if channel == Some(0) && startup.is_shared_rf() {
         fifo.pending.push(0x0802_9029);
     }
-    for event in &element.events {
+    let mut compiler = Timeline {
+        startup,
+        node,
+        channel,
+        rf_gates,
+        scans,
+        running: None,
+    };
+    compiler.emit(fifo, &element.events)?;
+    if let Some(running) = compiler.running {
+        ensure!(
+            running.through_acquisition,
+            "Unclosed 400-MR decoupling program"
+        );
+        let ticks = running.ticks + startup.receiver.acquire + startup.receiver.alfa;
+        running.waveform.stop(fifo, ticks, 0x0803_e03e, 0x0802_e000);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+struct RunningProgram {
+    waveform: Decoupling,
+    ticks: u64,
+    through_acquisition: bool,
+}
+
+struct Timeline<'a> {
+    startup: &'a Startup,
+    node: &'a str,
+    channel: Option<usize>,
+    rf_gates: [[u32; 2]; 2],
+    scans: u32,
+    running: Option<RunningProgram>,
+}
+
+impl Timeline<'_> {
+    fn emit(&mut self, fifo: &mut Fifo, events: &[Event]) -> Result<()> {
+        for event in events {
+            match *event {
+                Event::Loop(ref loop_) => {
+                    fifo.flush();
+                    let start = fifo.code.len();
+                    fifo.code
+                        .extend([0xacd0_0082, loop_.count, loop_.counter, 0]);
+                    self.emit(fifo, &loop_.body)?;
+                    fifo.flush();
+                    let length = fifo.code.len() - start - 1;
+                    if self.running.is_some() {
+                        let ticks = loop_.body_ticks;
+                        // The controller adds this to DecInfo.vTicks after the first repetition.
+                        fifo.code
+                            .extend([0xacd0_0084, (ticks >> 32) as u32, ticks as u32]);
+                    }
+                    if self.node != "lock1" {
+                        fifo.code[start + 3] = length as u32;
+                    }
+                    fifo.code.extend([0xacd0_0083, 0, loop_.counter]);
+                }
+                Event::PhaseCode(ref words) => emit_phase_code(fifo, words),
+                Event::ProgramStart { channel, waveform } if self.channel == Some(channel) => {
+                    waveform.start(fifo, self.scans);
+                    self.running = Some(RunningProgram {
+                        waveform,
+                        ticks: 0,
+                        through_acquisition: false,
+                    });
+                }
+                Event::AcquisitionProgram(waveform) if self.channel == Some(1) => {
+                    waveform.start(fifo, self.scans);
+                    self.running = Some(RunningProgram {
+                        waveform,
+                        ticks: 0,
+                        through_acquisition: true,
+                    });
+                }
+                Event::ProgramStop(channel) if self.channel == Some(channel) => {
+                    let RunningProgram {
+                        waveform, ticks, ..
+                    } = self
+                        .running
+                        .take()
+                        .context("No 400-MR RF program to stop")?;
+                    let gate = if channel == 0 {
+                        0x0803_f03f
+                    } else {
+                        0x0803_e03e
+                    };
+                    let idle = if channel == 0 {
+                        0x0802_f000
+                    } else {
+                        0x0802_e000
+                    };
+                    waveform.stop(fifo, ticks, gate, idle);
+                }
+                _ if self.node == "lock1" => {}
+                _ => {
+                    if let Some(running) = &mut self.running {
+                        running.ticks += event.ticks();
+                    } else {
+                        self.emit_timed(fifo, event)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_timed(&self, fifo: &mut Fifo, event: &Event) -> Result<()> {
         match *event {
             Event::CoarsePower {
                 channel: target,
                 power,
-            } if Some(target) == channel => {
+            } if Some(target) == self.channel => {
                 fifo.pending
-                    .push(startup.channels[target].coarse_word(power)?);
+                    .push(self.startup.channels[target].coarse_word(power)?);
             }
-            Event::FinePower(bits) if channel == Some(0) => fifo.pending.push(0x1c00_0000 | bits),
-            Event::DecFinePower(bits) if channel == Some(1) => {
+            Event::FinePower(bits) if self.channel == Some(0) => {
                 fifo.pending.push(0x1c00_0000 | bits)
+            }
+            Event::DecFinePower(bits) if self.channel == Some(1) => {
+                fifo.pending.push(0x1c00_0000 | bits)
+            }
+            Event::TransmitGate { channel, on } if self.channel == Some(channel) => {
+                fifo.pending.push(0x0800_6000 | if on { 6 } else { 0 });
             }
             Event::Pulse {
                 channel: target,
@@ -352,41 +475,86 @@ fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element
                 after,
                 phase,
                 ref shape,
-            } if channel == Some(target) => {
+            } if self.channel == Some(target) => {
                 emit_rf_pulse(
                     fifo,
                     phase,
                     [before, width, after],
                     shape.as_ref(),
-                    rf_gates[target],
+                    self.rf_gates[target],
                 );
             }
             Event::PulsePair(ref pair) => {
-                if let Some(index) = channel.filter(|&index| pair.widths[index] > 0) {
+                if let Some(index) = self.channel.filter(|&index| pair.widths[index] > 0) {
                     emit_rf_pulse(
                         fifo,
                         pair.phases[index],
                         [pair.before[index], pair.widths[index], pair.after[index]],
                         None,
-                        rf_gates[index],
+                        self.rf_gates[index],
                     );
                 } else {
                     fifo.delay(pair.total);
                 }
             }
-            Event::Gradient(gradient) if node == "pfg1" => {
+            Event::Gradient(gradient) if self.node == "pfg1" => {
                 set_gradient(fifo, gradient.amplitude);
                 fifo.delay(gradient.ticks);
                 set_gradient(fifo, 0);
             }
-            Event::GradientLevel(amplitude) if node == "pfg1" => {
-                set_gradient(fifo, amplitude);
-            }
-            Event::PhaseCode(ref words) => emit_phase_code(fifo, words),
+            Event::GradientLevel(amplitude) if self.node == "pfg1" => set_gradient(fifo, amplitude),
             _ => fifo.delay(event.ticks()),
         }
+        Ok(())
     }
-    Ok(())
+}
+
+impl Decoupling {
+    fn start(self, fifo: &mut Fifo, scans: u32) {
+        const PROGRAM_ON: u32 = 0xacd0_0132;
+        let skip = self.cycle_ticks / u64::from(scans);
+        emit_phase_code(
+            fifo,
+            &[
+                PROGRAM_ON,
+                self.id,
+                (self.cycle_ticks >> 32) as u32,
+                self.cycle_ticks as u32,
+                0,
+                self.state_ticks,
+                self.words_per_state,
+                0,
+                (skip >> 32) as u32,
+                skip as u32,
+                1,
+                0,
+                0,
+            ],
+        );
+    }
+
+    fn stop(self, fifo: &mut Fifo, ticks: u64, gate: u32, idle: u32) {
+        const PROGRAM_OFF: u32 = 0xacd0_0133;
+        let sync = if self.async_scheme == 0 { 1 } else { 2 };
+        if ticks == 0 {
+            emit_phase_code(fifo, &[PROGRAM_OFF, 0, 3, 0, 0, sync, self.async_scheme]);
+        } else {
+            fifo.pending.extend([gate, 0x0400_0000 | self.state_ticks]);
+            emit_phase_code(
+                fifo,
+                &[
+                    PROGRAM_OFF,
+                    self.id,
+                    2,
+                    (ticks >> 32) as u32,
+                    ticks as u32,
+                    sync,
+                    self.async_scheme,
+                ],
+            );
+        }
+        fifo.pending.extend([idle, 0x1800_ffff]);
+    }
 }
 
 fn emit_phase_code(fifo: &mut Fifo, words: &[u32]) {

@@ -167,7 +167,10 @@ bundle is no longer required.
   with `array='phase'`. NOESY uses the saved mixing delay, rectangular
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
-  Saturation, WET, CPMG, and shaped or rotor-synchronized gradients need
+  Those 2D programs also support the Chempack CPMG preparation block.
+  Gradient-selected H1/C13 `gHSQC` supports paired phases, the saved
+  TANGO option, and programmable C13 decoupling during acquisition.
+  Solvent saturation, WET, and shaped or rotor-synchronized gradients need
   additional support. Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
@@ -183,13 +186,17 @@ bundle is no longer required.
   `decshaped_pulse`, and `simpulse` with H1 observe, and z-gradient
   control with `zgradpulse` and `rgradient('z',...)`.
   Supported real-time instructions include table and receiver phase
-  assignment, integer phase arithmetic, and `initval` before timed
-  operations. A saved paired 2D experiment runs its C pulse sequence for
+  assignment, integer phase arithmetic, `initval`, and the firmware
+  `loop`, `rlloop`, and `starthardloop` operations with known positive
+  counts. `obsprgon` and `decprgon` use the installed DEC waveform and
+  saved RF settings. RF2 acquisition decoupling supports `dm='nny'`
+  or `dm='nns'` with a supported `dmm` and the saved `dmf` and `dres`.
+  A saved paired 2D experiment runs its C pulse sequence for
   each indirect delay and phase value. The module has an instruction
   budget, constrained memory, and no filesystem or network imports.
   Its PSG calls go through Rust validation and firmware record generation.
-- Stock carbon `onepul`, `hahnecho1d`, `tancpx`, and `tancpxhahnecho`
-  support proton TPPM and SPINAL. The two cross-polarization sequences
+- Stock carbon `onepul`, `hahnecho1d`, `tancpx`, `tancpxecho`, and
+  `tancpxhahnecho` support proton TPPM and SPINAL. The cross-polarization sequences
   support constant, linear, and tangent on-resonance contact, with
   contact power, ramp direction, width, and duration from the saved
   experiment. Solid-state `exsy2d` supports States phase pairing,

@@ -72,6 +72,15 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "t2Xecho"
                 | "aHmix"
                 | "tXmix"
+                | "pwx"
+                | "pwxlvl"
+                | "j1xh"
+                | "mult"
+                | "cpmgpw"
+                | "cpmgbt"
+                | "cpmglt"
+                | "dmf"
+                | "dres"
                 | "gzlvlE"
                 | "gtE"
                 | "EDratio"
@@ -867,6 +876,11 @@ mod tests {
             "psglib/hostduplex2d.c",
             "psglib/hostgradient2d.c",
             "psglib/hostdecshape.c",
+            "psglib/hosthwloop.c",
+            "psglib/hostprogloop.c",
+            "psglib/hostprog2d.c",
+            "shapelib/waltz16.DEC",
+            "shapelib/MRMod.DEC",
             "shapelib/MRExcite.RF",
         ] {
             let dest = site.path().join(file);
@@ -880,6 +894,9 @@ mod tests {
             "400mr-tancpxhahnecho.par",
             "400mr-noesy.par",
             "400mr-noesy-zq.par",
+            "400mr-noesy-cpmg.par",
+            "400mr-ghsqc.par",
+            "400mr-tancpxecho.par",
             "400mr-exsy-spinal.par",
             "400mr-exsy-tppm.par",
             "400mr-dqcosy.par",
@@ -910,6 +927,9 @@ mod tests {
                     "400mr-hostduplex2d.par",
                     "400mr-hostgradient2d.par",
                     "400mr-hostdecshape.par",
+                    "400mr-hosthwloop.par",
+                    "400mr-hostprogloop.par",
+                    "400mr-hostprog2d.par",
                 ]
             });
         for case in fixtures.into_iter().chain(with_c) {
@@ -990,6 +1010,69 @@ mod tests {
             .expect("unsafe RF settings must fail before download");
             assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
+    }
+
+    #[test]
+    fn rejects_custom_400mr_invalid_loop_and_decoupler_states() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join("psglib");
+        std::fs::create_dir(&src).unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "shapelib/waltz16.DEC",
+            "shapelib/MRMod.DEC",
+        ] {
+            let target = work.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let path = fixture("400mr-hostprogloop.par/procpar");
+        let original = std::fs::read_to_string(fixture("psglib/hostprogloop.c")).unwrap();
+        for (before, after, expected) in [
+            ("endhardloop();", "", "left a hardware loop open"),
+            (
+                "obsprgoff();",
+                "",
+                "Cannot pulse RF1 during its programmed decoupling",
+            ),
+            (
+                "delay(25e-6);",
+                "incr(v1);",
+                "cannot modify an active hardware loop count",
+            ),
+            ("24e-6, 90.0", "1e-9, 90.0", "requires 4–"),
+        ] {
+            let source = original.replace(before, after);
+            assert_ne!(source, original);
+            std::fs::write(src.join("hostprogloop.c"), source).unwrap();
+            let error = Program::from_mr_site(
+                &path,
+                work.path(),
+                &work.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid PSG must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        std::fs::write(src.join("hostprogloop.c"), original).unwrap();
+        let globals = work.path().join("global");
+        let mut limited = std::fs::read(&globals).unwrap();
+        limited.extend(b"\nmaxattench2 1 1 63 -16 1 2 1 0 1 64\n1 19\n0\n");
+        std::fs::write(&globals, limited).unwrap();
+        let error = Program::from_mr_site(&path, work.path(), &globals, &BTreeMap::new(), None)
+            .err()
+            .expect("programmed RF must respect site coarse power");
+        assert!(
+            format!("{error:#}").contains("coarse power 20 is outside -16 to 19"),
+            "{error:#}"
+        );
     }
 
     #[test]

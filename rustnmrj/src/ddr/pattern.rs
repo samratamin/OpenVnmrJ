@@ -1,6 +1,6 @@
 // 400-MR RF waveform encoding from nvpsg/RFController.cpp.
 use super::{Record, TIMER_LIMIT, delay_ticks};
-use crate::psg::shape_source;
+use crate::{fid::Parameters, psg::shape_source};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
@@ -11,6 +11,15 @@ const PHASE: u32 = 0x1000_0000;
 #[derive(Default)]
 pub(super) struct Patterns([Vec<NamedPattern>; 2]);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Decoupling {
+    pub id: u32,
+    pub state_ticks: u32,
+    pub cycle_ticks: u64,
+    pub words_per_state: u32,
+    pub async_scheme: u32,
+}
+
 pub(super) struct Playback {
     pub id: u32,
     pub state_ticks: u32,
@@ -20,6 +29,7 @@ pub(super) struct Playback {
 struct NamedPattern {
     name: String,
     id: u32,
+    decoupling: Option<(u32, bool)>,
     pattern: RfPattern,
 }
 
@@ -36,26 +46,7 @@ impl Patterns {
         name: &str,
         seconds: f64,
     ) -> Result<Playback> {
-        // NVPSG allocates IDs in sequence order across RF controllers.
-        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
-        let patterns = &mut self.0[channel];
-        let index = match patterns.iter().position(|existing| existing.name == name) {
-            Some(index) => index,
-            None => {
-                ensure!(
-                    patterns.len() < 128,
-                    "Too many 400-MR RF waveforms on channel {}",
-                    channel + 1
-                );
-                patterns.push(NamedPattern {
-                    name: name.into(),
-                    id: next_id,
-                    pattern: RfPattern::load(runtime, name)?,
-                });
-                patterns.len() - 1
-            }
-        };
-        let entry = &patterns[index];
+        let entry = self.get(channel, runtime, name, None)?;
         let states = u64::from(entry.pattern.states);
         let state_ticks = delay_ticks(seconds / states as f64);
         ensure!(
@@ -67,6 +58,139 @@ impl Patterns {
             state_ticks: state_ticks as u32,
             ticks: state_ticks * states,
         })
+    }
+
+    pub fn decoupling(
+        &mut self,
+        channel: usize,
+        runtime: &Path,
+        name: &str,
+        time_base: [f64; 2],
+    ) -> Result<Decoupling> {
+        self.decoupling_with_scheme(channel, runtime, name, time_base, 0)
+    }
+
+    pub fn acquisition_decoupling(
+        &mut self,
+        runtime: &Path,
+        params: &Parameters,
+    ) -> Result<Option<Decoupling>> {
+        let dm = params.text("dm").unwrap_or("n").as_bytes();
+        let status = dm.get(2).copied().unwrap_or(b'n');
+        if status == b'n' {
+            return Ok(None);
+        }
+        let modes = params
+            .text("dmm")
+            .context("Missing 400-MR dmm for acquisition decoupling")?
+            .as_bytes();
+        let name = match modes.get(2).or_else(|| modes.last()) {
+            Some(b'c') => "hard",
+            Some(b'g') => "garp1",
+            Some(b'm') => "mlev16",
+            Some(b'p') => params
+                .text("dseq")
+                .context("Missing 400-MR acquisition dseq")?,
+            Some(b'w') => "waltz16",
+            Some(b'x') => "xy32",
+            _ => anyhow::bail!("Unsupported 400-MR acquisition decoupling mode dmm"),
+        };
+        let frequency = params
+            .number("dmf")
+            .context("Missing 400-MR dmf for acquisition decoupling")?;
+        ensure!(
+            (1.0..=1_000_000.0).contains(&frequency),
+            "Invalid 400-MR dmf"
+        );
+        let resolution = params
+            .number("dres")
+            .context("Missing 400-MR dres for acquisition decoupling")?;
+        let scheme = if status == b's' {
+            0
+        } else {
+            match params
+                .text("decasynctype")
+                .and_then(|value| value.bytes().next())
+            {
+                Some(b'r') => 2,
+                Some(b'b') => 3,
+                _ => 1,
+            }
+        };
+        self.decoupling_with_scheme(1, runtime, name, [1.0 / frequency, resolution], scheme)
+            .map(Some)
+    }
+
+    fn decoupling_with_scheme(
+        &mut self,
+        channel: usize,
+        runtime: &Path,
+        name: &str,
+        [width, resolution]: [f64; 2],
+        async_scheme: u32,
+    ) -> Result<Decoupling> {
+        ensure!(
+            (1.0..=360.0).contains(&resolution) && (0.0..=1.0).contains(&width),
+            "Invalid 400-MR programmable decoupling time base for {name}"
+        );
+        let state_ticks = delay_ticks(width * resolution / 90.0);
+        ensure!(
+            (4..TIMER_LIMIT).contains(&state_ticks),
+            "400-MR programmable decoupling state for {name} requires 4–{} ticks",
+            TIMER_LIMIT - 1
+        );
+        let entry = self.get(
+            channel,
+            runtime,
+            name,
+            Some((resolution as u32, async_scheme == 0)),
+        )?;
+        Ok(Decoupling {
+            id: entry.id,
+            state_ticks: state_ticks as u32,
+            cycle_ticks: state_ticks * u64::from(entry.pattern.states),
+            words_per_state: entry.pattern.words.len() as u32 / entry.pattern.states,
+            async_scheme,
+        })
+    }
+
+    fn get(
+        &mut self,
+        channel: usize,
+        runtime: &Path,
+        name: &str,
+        decoupling: Option<(u32, bool)>,
+    ) -> Result<&NamedPattern> {
+        // NVPSG allocates IDs in sequence order across RF controllers.
+        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
+        let patterns = &mut self.0[channel];
+        let index = match patterns
+            .iter()
+            .position(|entry| entry.name == name && entry.decoupling == decoupling)
+        {
+            Some(index) => index,
+            None => {
+                ensure!(
+                    patterns.len() < 128,
+                    "Too many 400-MR RF waveforms on channel {}",
+                    channel + 1
+                );
+                let pattern = match decoupling {
+                    Some((degrees, optimized)) => {
+                        RfPattern::decoupling(runtime, name, degrees, optimized)?
+                    }
+                    None => RfPattern::load(runtime, name)?,
+                };
+                patterns.push(NamedPattern {
+                    name: name.into(),
+                    decoupling,
+                    id: next_id,
+                    pattern,
+                });
+                patterns.len() - 1
+            }
+        };
+        Ok(&patterns[index])
     }
 
     pub fn into_records(self) -> [Vec<Record>; 2] {
@@ -84,6 +208,99 @@ pub(super) fn record(number: u32, words: Vec<u32>) -> Record {
 }
 
 impl RfPattern {
+    fn decoupling(runtime: &Path, name: &str, resolution: u32, optimized: bool) -> Result<Self> {
+        // RFController::resolveDecPattern in optimized mode.
+        let (path, text) = shape_source(runtime, name, "DEC")?;
+        let mut words = Vec::new();
+        let mut states = 0_u32;
+        let mut last_phase = None;
+        let mut last_amplitude = None;
+        let mut last_gate = None;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let location = || format!("{} line {}", path.display(), index + 1);
+            let fields = line
+                .split_ascii_whitespace()
+                .map(str::parse::<f64>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .with_context(location)?;
+            ensure!(
+                (2..=4).contains(&fields.len()) && fields.iter().all(|value| value.is_finite()),
+                "Invalid 400-MR DEC waveform {}",
+                location()
+            );
+            let [tip, phase] = [fields[0], fields[1]];
+            if (0.0..1.0).contains(&tip) && fields.len() >= 3 {
+                continue;
+            }
+            let repeats = (tip / f64::from(resolution) + 0.5).floor();
+            ensure!(
+                (0.0..=65535.0).contains(&repeats) && tip > 0.0,
+                "Invalid 400-MR DEC tip angle on {}",
+                location()
+            );
+
+            let mut row = Vec::with_capacity(3);
+            if let Some(&gate) = fields.get(3) {
+                ensure!(
+                    matches!(gate, 0.0 | 1.0),
+                    "Invalid 400-MR DEC gate on {}",
+                    location()
+                );
+                let value = 0x0800_4000 | if gate == 1.0 { 4 } else { 0 };
+                if !optimized || last_gate != Some(value) {
+                    row.push(value);
+                    last_gate = Some(value);
+                }
+            }
+            if let Some(&amplitude) = fields.get(2) {
+                ensure!(
+                    (0.0..=1023.0).contains(&amplitude),
+                    "Invalid 400-MR DEC amplitude on {}",
+                    location()
+                );
+                let value = AMPLITUDE | (amplitude * (4095.0 / 1023.0) * (65535.0 / 4095.0)) as u32;
+                if !optimized || last_amplitude != Some(value) {
+                    row.push(value);
+                    last_amplitude = Some(value);
+                }
+            }
+            let phase =
+                PHASE | (((phase.rem_euclid(360.0) * 65536.0 / 360.0 + 0.5) as u32) & 0xffff);
+            if !optimized || last_phase != Some(phase) || row.is_empty() {
+                row.push(phase);
+            }
+            last_phase = Some(phase);
+            *row.last_mut().unwrap() |= LATCH;
+            let count = (repeats as u32).max(1);
+            if optimized {
+                words.extend(row);
+                let mut extra = count - 1;
+                while extra > 0 {
+                    let clipped = extra.min(255);
+                    words.push(LATCH | PHASE | (1 << 25) | (clipped << 16));
+                    extra -= clipped;
+                }
+            } else {
+                ensure!(
+                    words.len() + count as usize * row.len() <= 1_048_576,
+                    "400-MR DEC waveform exceeds the download size limit"
+                );
+                for _ in 0..count {
+                    words.extend(&row);
+                }
+            }
+            states = states
+                .checked_add(count)
+                .context("400-MR DEC waveform exceeds the state limit")?;
+        }
+        ensure!(states > 0, "400-MR DEC waveform {name} has no states");
+        Ok(Self { words, states })
+    }
+
     fn load(runtime: &Path, name: &str) -> Result<Self> {
         let (path, text) = shape_source(runtime, name, "RF")?;
         let mut words = Vec::new();

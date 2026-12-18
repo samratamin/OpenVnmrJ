@@ -78,6 +78,18 @@ The compatibility test for the legacy bundle inspection command uses
   The simulator also checks saved F1 timing and abort after the first FID.
 
 
+- `400mr-hosthwloop.par` compares a firmware hard loop and nested
+  real-time counter loops. `400mr-hostprogloop.par` keeps programmed
+  RF2 decoupling active across a hard loop and then runs a gated
+  waveform on RF1. `400mr-hostprog2d.par` starts and stops RF2
+  decoupling inside the loop and uses saved synchronous decoupling
+  during acquisition. The loop count changes with the saved phase.
+- `400mr-ghsqc.par` verifies H1/C13 pulse alignment, opposite
+  decoding gradients, and acquisition decoupling that advances its
+  waveform phase between scans. `400mr-noesy-cpmg.par` exercises the
+  stock Chempack echo train. `400mr-tancpxecho.par` covers the solid
+  echo phase table and relaxation trigger.
+
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.
 The running abort cases use the original master1 exception encoding in

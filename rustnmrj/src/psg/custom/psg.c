@@ -6,6 +6,12 @@ HOST("number") double psg_number(const char *name, int required);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("table") void psg_table(codeint table, int count, const int *values);
 HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
+HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
+HOST("loop_end") void psg_loop_end(codeint counter);
+HOST("program_start") void psg_program_start(int channel, const char *name,
+                                            double width90, double resolution);
+HOST("program_stop") void psg_program_stop(int channel);
+HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
 HOST("delay") void psg_delay(double seconds);
 HOST("fine_power") void psg_fine_power(int channel, double amplitude);
@@ -47,6 +53,30 @@ void hlv(codeint source, codeint destination) { psg_rt(23, source, 0, destinatio
 void incr(codeint variable) { psg_rt(2, variable, 0, variable); }
 void decr(codeint variable) { psg_rt(3, variable, 0, variable); }
 void initval(double value, codeint variable) { psg_rt_init(value, variable); }
+int loop(codeint count, codeint counter) { return psg_loop_begin(count, counter); }
+void endloop(codeint counter) { psg_loop_end(counter); }
+int rlloop(int repetitions, codeint count, codeint counter)
+{
+    initval(repetitions, count);
+    return psg_loop_begin(count, counter);
+}
+void rlendloop(codeint counter) { psg_loop_end(counter); }
+void starthardloop(codeint count) { psg_loop_begin(count, 94); }
+void endhardloop(void) { psg_loop_end(94); }
+void obsprgon(const char *name, double width90, double resolution)
+{
+    psg_program_start(0, name, width90, resolution);
+}
+void obsprgoff(void) { psg_program_stop(0); }
+void decprgon(const char *name, double width90, double resolution)
+{
+    psg_program_start(1, name, width90, resolution);
+}
+void decprgoff(void) { psg_program_stop(1); }
+void xmtron(void) { psg_transmit_gate(0, 1); }
+void xmtroff(void) { psg_transmit_gate(0, 0); }
+void decon(void) { psg_transmit_gate(1, 1); }
+void decoff(void) { psg_transmit_gate(1, 0); }
 void status(int block) { psg_status(block); }
 void delay(double seconds) { psg_delay(seconds); }
 void hsdelay(double seconds) { delay(seconds); }

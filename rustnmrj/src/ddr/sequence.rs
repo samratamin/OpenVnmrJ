@@ -1,10 +1,16 @@
-use super::pattern::{Patterns, Playback};
+use super::pattern::{Decoupling, Patterns, Playback};
 use super::solids::{self, Onepul};
-use super::{CLOCK, PHASE_OPH, PHASE_ZERO, Scan, delay_ticks};
+use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};
 use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+#[path = "cpmg.rs"]
+mod cpmg;
+use cpmg::Cpmg;
+#[path = "ghsqc.rs"]
+mod ghsqc;
+use ghsqc::Ghsqc;
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
@@ -16,6 +22,7 @@ pub(super) enum Sequence {
     Exsy(Indirect),
     Custom(Custom),
     Noesy(Noesy),
+    Ghsqc(Ghsqc),
 }
 
 pub(super) struct Custom {
@@ -79,6 +86,7 @@ pub(super) struct Cosy {
     phases: u32,
     preparation: Option<Preparation>,
     selection: Option<GradientSelection>,
+    cpmg: Option<Cpmg>,
 }
 
 struct Preparation {
@@ -117,7 +125,26 @@ pub(super) enum Event {
     PulsePair(PulsePair),
     Gradient(Gradient),
     GradientLevel(u32),
+    ProgramStart {
+        channel: usize,
+        waveform: Decoupling,
+    },
+    ProgramStop(usize),
+    AcquisitionProgram(Decoupling),
+    TransmitGate {
+        channel: usize,
+        on: bool,
+    },
+    Loop(HardwareLoop),
     PhaseCode(Vec<u32>),
+}
+
+pub(super) struct HardwareLoop {
+    pub count: u32,
+    pub counter: u32,
+    pub repetitions: u32,
+    pub body_ticks: u64,
+    pub body: Vec<Event>,
 }
 
 pub(super) struct PulsePair {
@@ -210,14 +237,22 @@ impl Gradient {
 
 impl Element {
     pub fn uses_decoupler(&self) -> bool {
-        self.events.iter().any(|event| {
-            matches!(event, Event::Pulse { channel: 1, .. })
-                || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
+        Event::any(&self.events, &|event| {
+            matches!(
+                event,
+                Event::Pulse { channel: 1, .. }
+                    | Event::ProgramStart { channel: 1, .. }
+                    | Event::AcquisitionProgram(_)
+                    | Event::TransmitGate {
+                        channel: 1,
+                        on: true
+                    }
+            ) || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
         })
     }
 
     pub fn activates_gradient(&self) -> bool {
-        self.events.iter().any(|event| match event {
+        Event::any(&self.events, &|event| match event {
             Event::Gradient(gradient) => gradient.amplitude != 0,
             Event::GradientLevel(amplitude) => *amplitude != 0,
             _ => false,
@@ -225,13 +260,24 @@ impl Element {
     }
 
     pub fn uses_gradient(&self) -> bool {
-        self.events
-            .iter()
-            .any(|event| matches!(event, Event::Gradient(_) | Event::GradientLevel(_)))
+        Event::any(&self.events, &|event| {
+            matches!(event, Event::Gradient(_) | Event::GradientLevel(_))
+        })
     }
 }
 
 impl Event {
+    fn any(events: &[Self], predicate: &impl Fn(&Self) -> bool) -> bool {
+        events.iter().any(|event| {
+            predicate(event)
+                || matches!(event, Self::Loop(loop_) if Self::any(&loop_.body, predicate))
+        })
+    }
+
+    fn total_ticks(events: &[Self]) -> u64 {
+        events.iter().map(Self::ticks).fold(0, u64::saturating_add)
+    }
+
     pub fn ticks(&self) -> u64 {
         match *self {
             Self::Delay(ticks) => ticks,
@@ -241,6 +287,13 @@ impl Event {
                 after,
                 ..
             } => width + before + after,
+            Self::Loop(ref loop_) => loop_
+                .body_ticks
+                .saturating_mul(u64::from(loop_.repetitions)),
+            Self::ProgramStart { .. }
+            | Self::ProgramStop(_)
+            | Self::AcquisitionProgram(_)
+            | Self::TransmitGate { .. } => 0,
             Self::FinePower(_)
             | Self::DecFinePower(_)
             | Self::PhaseCode(_)
@@ -258,7 +311,12 @@ impl Event {
     fn requires_site(&self) -> bool {
         matches!(
             self,
-            Self::Pulse { channel: 1, .. }
+            Self::Loop(_)
+                | Self::ProgramStart { .. }
+                | Self::ProgramStop(_)
+                | Self::AcquisitionProgram(_)
+                | Self::TransmitGate { .. }
+                | Self::Pulse { channel: 1, .. }
                 | Self::DecFinePower(_)
                 | Self::CoarsePower { .. }
                 | Self::PulsePair(_)
@@ -275,8 +333,11 @@ impl Sequence {
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
-            Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxhahnecho") => Ok(Self::Onepul),
+            Some("onepul" | "hahnecho1d" | "tancpx" | "tancpxecho" | "tancpxhahnecho") => {
+                Ok(Self::Onepul)
+            }
             Some("exsy2d") => Ok(Self::Exsy(Indirect::saved(params, true)?)),
+            Some("gHSQC" | "ghsqc") => Ok(Self::Ghsqc(Ghsqc::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
                 program: custom::Program::open_mr(name, runtime)?,
@@ -286,6 +347,10 @@ impl Sequence {
             })),
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
+    }
+
+    pub fn allows_status_decoupling(&self) -> bool {
+        matches!(self, Self::Custom(_) | Self::Ghsqc(_))
     }
 
     pub fn is_solid(&self) -> bool {
@@ -300,6 +365,7 @@ impl Sequence {
                 ..
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
+            Self::Ghsqc(hsqc) => hsqc.plan.increments,
             Self::Exsy(plan) => plan.increments,
             _ => 1,
         };
@@ -314,6 +380,7 @@ impl Sequence {
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
+            Self::Ghsqc(hsqc) => hsqc.plan.phases,
             Self::Exsy(plan) => plan.phases,
             _ => 1,
         }
@@ -458,6 +525,20 @@ impl Sequence {
                     elements.push(source.element(params, scan, runtime, patterns)?);
                 }
             }
+            Self::Ghsqc(hsqc) => {
+                for index in 0..hsqc.plan.increments {
+                    for phase in 1..=hsqc.plan.phases {
+                        elements.push(hsqc.element(
+                            params,
+                            scan,
+                            runtime,
+                            patterns,
+                            index,
+                            phase == 2,
+                        )?);
+                    }
+                }
+            }
             Self::Noesy(noesy) => {
                 for index in 0..noesy.plan.increments {
                     for phase in 1..=noesy.plan.phases {
@@ -469,6 +550,16 @@ impl Sequence {
         }
         Ok(elements)
     }
+}
+
+struct LoopFrame {
+    count: u32,
+    counter: u32,
+    repetitions: u32,
+    outer: Vec<Event>,
+    programmed: [bool; 2],
+    transmit: [bool; 2],
+    gradient: u32,
 }
 
 impl Custom {
@@ -489,6 +580,10 @@ impl Custom {
         let mut phase_code = Vec::new();
         let mut initial_phase = Vec::new();
         let mut gradient_level = 0;
+        let mut loops: Vec<LoopFrame> = Vec::new();
+        let mut programmed = [false; 2];
+        let mut acquisition_program = false;
+        let mut transmit = [false; 2];
         let nf = |value| -> Result<u32> {
             ensure!(
                 (0.0..=4095.0).contains(&value),
@@ -499,30 +594,140 @@ impl Custom {
         let firmware_phase = |phase| if phase == 6 { PHASE_OPH } else { phase + 8 };
         for event in input {
             match event {
-                custom::Event::Status { .. } => {}
+                custom::Event::Status { acquire } => {
+                    ensure!(
+                        loops.is_empty(),
+                        "VNMR status must be outside a 400-MR hardware loop"
+                    );
+                    if acquire
+                        && let Some(waveform) = patterns.acquisition_decoupling(runtime, params)?
+                    {
+                        ensure!(
+                            !programmed[1] && !transmit[1],
+                            "Close explicit RF2 decoupling before status C"
+                        );
+                        events.push(Event::AcquisitionProgram(waveform));
+                        programmed[1] = true;
+                        acquisition_program = true;
+                    } else if programmed[1] {
+                        events.push(Event::ProgramStop(1));
+                        programmed[1] = false;
+                        transmit[1] = false;
+                    }
+                }
                 custom::Event::PhaseCode(words) => {
-                    if events.is_empty() {
+                    if loops.is_empty() && events.is_empty() {
                         phase_code.extend(words);
                     } else {
                         events.push(Event::PhaseCode(words));
                     }
                 }
                 custom::Event::InitialPhase { register, value } => {
-                    ensure!(
-                        events.is_empty(),
-                        "Custom 400-MR initval() must precede timed events"
-                    );
-                    phase_code.extend([super::RTINIT, value, register as u32]);
+                    let words = [super::RTINIT, value, register as u32];
+                    if events.is_empty() {
+                        phase_code.extend(words);
+                    } else {
+                        events.push(Event::PhaseCode(words.to_vec()));
+                    }
                     initial_phase.push((register, value));
                 }
+                custom::Event::LoopBegin {
+                    count,
+                    counter,
+                    repetitions,
+                } => {
+                    ensure!(
+                        repetitions > 0,
+                        "400-MR hardware loop count must be positive"
+                    );
+                    ensure!(
+                        loops.is_empty() || !programmed.contains(&true),
+                        "The 400-MR firmware accepts one hardware loop depth during programmable decoupling"
+                    );
+                    loops.push(LoopFrame {
+                        count,
+                        counter,
+                        repetitions,
+                        outer: std::mem::take(&mut events),
+                        programmed,
+                        transmit,
+                        gradient: gradient_level,
+                    });
+                }
+                custom::Event::LoopEnd => {
+                    let frame = loops.pop().context("Missing 400-MR hardware loop start")?;
+                    ensure!(
+                        transmit == frame.transmit
+                            && gradient_level == frame.gradient
+                            && programmed == frame.programmed,
+                        "400-MR hardware loop must restore its RF and held-gradient state before repeating"
+                    );
+                    let body = std::mem::replace(&mut events, frame.outer);
+                    let body_ticks = Event::total_ticks(&body);
+                    ensure!(
+                        body_ticks > 0
+                            && body_ticks.saturating_mul(u64::from(frame.repetitions))
+                                <= (86400.0 * CLOCK) as u64,
+                        "Invalid 400-MR hardware loop duration"
+                    );
+                    events.push(Event::Loop(HardwareLoop {
+                        count: frame.count,
+                        counter: frame.counter,
+                        repetitions: frame.repetitions,
+                        body_ticks,
+                        body,
+                    }));
+                }
+                custom::Event::ProgramStart {
+                    channel,
+                    name,
+                    width,
+                    resolution,
+                } => {
+                    ensure!(
+                        !programmed[channel],
+                        "400-MR RF{} already has a decoupling program",
+                        channel + 1
+                    );
+                    let waveform =
+                        patterns.decoupling(channel, runtime, &name, [width, resolution])?;
+                    programmed[channel] = true;
+                    events.push(Event::ProgramStart { channel, waveform });
+                }
+                custom::Event::ProgramStop(channel) => {
+                    ensure!(
+                        loops.iter().all(|frame| !frame.programmed[channel]),
+                        "400-MR hardware loop cannot stop a decoupling program that started outside it"
+                    );
+                    ensure!(
+                        programmed[channel] && !(channel == 1 && acquisition_program),
+                        "400-MR RF{} has no active explicit decoupling program",
+                        channel + 1
+                    );
+                    programmed[channel] = false;
+                    transmit[channel] = false;
+                    events.push(Event::ProgramStop(channel));
+                }
+                custom::Event::TransmitGate { channel, on } => {
+                    // genTxGateOnOff does not change a controller reserved by progDecOn.
+                    if !programmed[channel] {
+                        transmit[channel] = on;
+                        events.push(Event::TransmitGate { channel, on });
+                    }
+                }
                 custom::Event::Delay(seconds) => events.push(Event::Delay(delay_ticks(seconds))),
-                custom::Event::ObserveFinePower(value) => events.push(Event::FinePower(nf(value)?)),
-                custom::Event::DecouplerFinePower(value) => {
+                custom::Event::ObserveFinePower(value) if !programmed[0] => {
+                    events.push(Event::FinePower(nf(value)?))
+                }
+                custom::Event::DecouplerFinePower(value) if !programmed[1] => {
                     events.push(Event::DecFinePower(nf(value)?))
                 }
-                custom::Event::CoarsePower { channel, power } => {
+                custom::Event::CoarsePower { channel, power } if !programmed[channel] => {
                     events.push(Event::CoarsePower { channel, power })
                 }
+                custom::Event::ObserveFinePower(_)
+                | custom::Event::DecouplerFinePower(_)
+                | custom::Event::CoarsePower { .. } => {}
                 custom::Event::Gradient {
                     amplitude,
                     duration,
@@ -543,9 +748,21 @@ impl Custom {
                     before,
                     after,
                 } => {
+                    if widths
+                        .iter()
+                        .zip(programmed)
+                        .any(|(&width, running)| running && width > 0.0)
+                    {
+                        continue;
+                    }
                     if let Some(pair) =
                         PulsePair::read(widths, phases.map(firmware_phase), before, after)?
                     {
+                        for (width, gate) in pair.widths.into_iter().zip(&mut transmit) {
+                            if width > 0 {
+                                *gate = false;
+                            }
+                        }
                         events.push(Event::PulsePair(pair));
                     }
                 }
@@ -560,6 +777,12 @@ impl Custom {
                     if width == 0.0 {
                         continue;
                     }
+                    ensure!(
+                        !programmed[channel],
+                        "Cannot pulse RF{} during its programmed decoupling",
+                        channel + 1
+                    );
+                    transmit[channel] = false;
                     let shape = shape
                         .as_deref()
                         .map(|name| {
@@ -590,14 +813,29 @@ impl Custom {
             }
         }
         ensure!(
+            !programmed[0] && programmed[1] == acquisition_program && !transmit.contains(&true),
+            "Custom 400-MR PSG must turn off programmed decoupling and transmit gates before acquisition"
+        );
+        ensure!(
+            acquisition_program
+                || params
+                    .text("dm")
+                    .is_none_or(|value| value.bytes().all(|byte| byte == b'n')),
+            "Saved 400-MR acquisition decoupling requires status(C)"
+        );
+        ensure!(
+            Event::total_ticks(&events) <= (86400.0 * CLOCK) as u64,
+            "Custom 400-MR scan duration exceeds one day"
+        );
+        ensure!(
             gradient_level == 0,
             "Custom 400-MR rgradient must return to zero before receiver acquisition"
         );
         ensure!(
-            events
-                .iter()
-                .any(|event| matches!(event, Event::Pulse { channel: 0, .. })
-                    || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)),
+            Event::any(&events, &|event| matches!(
+                event,
+                Event::Pulse { channel: 0, .. }
+            ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)),
             "400-MR custom sequence needs an observe pulse"
         );
         Ok(Element {
@@ -611,7 +849,7 @@ impl Custom {
 
 impl Cosy {
     fn read(params: &Parameters, double_quantum: bool, gradient_selected: bool) -> Result<Self> {
-        for flag in ["prgflg", "satmode", "slpsat", "wet", "cpmgflg"] {
+        for flag in ["prgflg", "satmode", "slpsat", "wet"] {
             ensure!(
                 params
                     .text(flag)
@@ -693,6 +931,7 @@ impl Cosy {
             phases,
             preparation,
             selection,
+            cpmg: Cpmg::read(params)?,
         })
     }
 
@@ -726,6 +965,17 @@ impl Cosy {
             events.extend(preparation.gradient.map(Event::Gradient));
         }
         events.push(Event::Delay(scan.d1));
+        let first_after = if self.cpmg.is_some() {
+            0
+        } else if self.double_quantum {
+            delay_ticks(2e-6)
+        } else {
+            scan.rof1
+        };
+        events.push(pulse(scan.pw, scan.rof1, first_after, 30));
+        if let Some(cpmg) = &self.cpmg {
+            cpmg.append(&mut events, 30);
+        }
         if self.double_quantum {
             let recovery = delay_ticks(2e-6);
             let evolution = if d2 > 0.0 {
@@ -738,16 +988,12 @@ impl Cosy {
                 "400-MR DQCOSY indirect delay is shorter than pulse correction"
             );
             events.extend([
-                pulse(scan.pw, scan.rof1, recovery, 30),
                 Event::Delay(delay_ticks(evolution)),
                 pulse(scan.pw, recovery, scan.rof1, 31),
                 pulse(scan.pw, scan.rof1, scan.rof2, 32),
             ]);
         } else {
-            events.extend([
-                pulse(scan.pw, scan.rof1, scan.rof1, 30),
-                Event::Delay(delay_ticks(d2)),
-            ]);
+            events.push(Event::Delay(delay_ticks(d2)));
             if let Some(selection) = &self.selection {
                 events.extend(selection.encode.map(Event::Gradient));
                 events.push(Event::Delay(selection.settle));
@@ -760,7 +1006,9 @@ impl Cosy {
         }
         Ok(Element {
             events,
-            initial_phase: vec![(39, tppi)],
+            initial_phase: std::iter::once((39, tppi))
+                .chain(self.cpmg.as_ref().map(Cpmg::initial_phase))
+                .collect(),
             phase_code: cosy_phase_code(
                 tppi,
                 self.double_quantum,

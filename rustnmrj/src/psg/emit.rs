@@ -166,6 +166,11 @@ impl PsgParameters {
                             custom::Event::ObserveFinePower(_)
                             | custom::Event::Gradient { .. }
                             | custom::Event::PhaseCode(_)
+                            | custom::Event::LoopBegin { .. }
+                            | custom::Event::LoopEnd
+                            | custom::Event::ProgramStart { .. }
+                            | custom::Event::ProgramStop(_)
+                            | custom::Event::TransmitGate { .. }
                             | custom::Event::GradientLevel(_)
                             | custom::Event::DecouplerFinePower(_)
                             | custom::Event::CoarsePower { .. }

@@ -66,6 +66,7 @@ pub(super) struct Onepul {
     echo: Option<Echo>,
     contact: Option<Contact>,
     exsy: Option<exsy::Exsy>,
+    contact_trigger: bool,
 }
 
 struct Contact {
@@ -77,6 +78,7 @@ struct Contact {
 }
 
 struct Echo {
+    phases: &'static [u32],
     power: u32,
     before: u64,
     width: u64,
@@ -107,13 +109,9 @@ fn observe_phase(fifo: &mut Fifo, table: u32) {
     fifo.phase(PHASE_TABLE);
 }
 
-fn echo_table(fifo: &mut Fifo, index: u32) {
+fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
     fifo.flush();
-    table(
-        fifo,
-        index,
-        &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
-    );
+    table(fifo, index, echo.phases);
 }
 
 impl Onepul {
@@ -179,7 +177,10 @@ impl Onepul {
         let angle = bounded(ph, 0.001, 360.0)?;
         let phases = std::array::from_fn(|index| signs[index / 8] * multipliers[index % 8] * angle);
         let d1 = bounded("d1", 0.0, 600.0)?;
-        let cross_polarization = matches!(params.text("seqfil"), Some("tancpx" | "tancpxhahnecho"));
+        let sequence = params.text("seqfil");
+        let cross_polarization =
+            matches!(sequence, Some("tancpx" | "tancpxecho" | "tancpxhahnecho"));
+        let contact_trigger = sequence == Some("tancpxhahnecho");
         let (observe_power, observe_width) = if cross_polarization {
             (power("aXhx")?, 0.0)
         } else {
@@ -190,15 +191,24 @@ impl Onepul {
         let acquisition = bounded("at", 1e-6, (TIMER_LIMIT - 1) as f64 / super::CLOCK)?;
         // The stock solidspack sequence calls abort_dutycycle(d,10.0).
         let mut tx = observe_width + receiver_delay + acquisition_delay + acquisition;
-        let echo = if matches!(params.text("seqfil"), Some("hahnecho1d" | "tancpxhahnecho")) {
+        let echo = if matches!(
+            sequence,
+            Some("hahnecho1d" | "tancpxecho" | "tancpxhahnecho")
+        ) {
             let width = seconds("pwXecho", 0.05e-6, 100e-6)?;
             let before = (seconds("t1Xecho", 0.0, 1.0)? - width / 2.0).max(0.0);
             let after = (seconds("t2Xecho", 0.0, 1.0)? - width / 2.0 - receiver_delay).max(0.0);
             tx += width;
-            if !cross_polarization {
+            if !contact_trigger {
                 tx += before + after;
             }
+            let phases: &[u32] = if sequence == Some("tancpxecho") {
+                &[0, 2, 1, 3, 2, 0, 3, 1]
+            } else {
+                &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+            };
             Some(Echo {
+                phases,
                 power: power("aXecho")?,
                 before: delay_ticks(before),
                 width: delay_ticks(width),
@@ -289,11 +299,12 @@ impl Onepul {
             echo,
             contact,
             exsy,
+            contact_trigger,
         })
     }
 
     pub fn seconds(&self) -> f64 {
-        let trigger_time = if self.contact.is_some() && self.echo.is_some() {
+        let trigger_time = if self.contact_trigger {
             0
         } else {
             2 * TICKS_2US
@@ -411,8 +422,8 @@ impl Onepul {
             "rf1" => self.observe(&mut fifo),
             "rf2" => self.decouple(&mut fifo),
             "lock1" => {
-                if self.echo.is_some() {
-                    echo_table(&mut fifo, 1);
+                if let Some(echo) = &self.echo {
+                    echo_table(&mut fifo, 1, echo);
                 }
             }
             _ => {
@@ -421,7 +432,7 @@ impl Onepul {
                 fifo.delay(TICKS_2US);
                 fifo.delay(self.observe_width);
                 if let Some(echo) = &self.echo {
-                    echo_table(&mut fifo, 1);
+                    echo_table(&mut fifo, 1, echo);
                     fifo.delay(echo.before);
                     fifo.delay(echo.width);
                     fifo.delay(echo.after);
@@ -448,7 +459,12 @@ impl Onepul {
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<()> {
         let receiver_table = if self.echo.is_some() {
-            table(fifo, 4, &[2, 0, 1, 3, 0, 2, 3, 1]);
+            let phases: &[u32] = if self.contact_trigger {
+                &[2, 0, 1, 3, 0, 2, 3, 1]
+            } else {
+                &[0, 2, 1, 3]
+            };
+            table(fifo, 4, phases);
             4
         } else {
             table(fifo, 3, &[0, 2, 1, 3]);
@@ -464,7 +480,7 @@ impl Onepul {
             "rf1" => {
                 fifo.pending
                     .extend([0x1c00_0000 | self.observe_power, 0x0802_9029]);
-                if self.echo.is_some() {
+                if self.contact_trigger {
                     fifo.delay(self.d1);
                 } else {
                     self.probe_trigger(fifo);
@@ -476,7 +492,7 @@ impl Onepul {
                 fifo.pending
                     .extend([0x1c00_0000 | contact.excitation_power, 0x0802_8028]);
                 fifo.delay(self.d1);
-                if self.echo.is_none() {
+                if !self.contact_trigger {
                     fifo.delay(TICKS_2US);
                     fifo.delay(TICKS_2US);
                 }
@@ -487,7 +503,7 @@ impl Onepul {
             "lock1" => {}
             _ => {
                 fifo.delay(self.d1);
-                if self.echo.is_none() {
+                if !self.contact_trigger {
                     fifo.delay(TICKS_2US);
                     fifo.delay(TICKS_2US);
                 }
@@ -498,7 +514,7 @@ impl Onepul {
         binary_table(fifo, 2, 0b1111);
         match node {
             "rf1" => {
-                if self.echo.is_some() {
+                if self.contact_trigger {
                     fifo.code.extend([SPARE_LINE, 9]);
                 }
                 fifo.pending.push(0x0802_9029);
@@ -506,8 +522,10 @@ impl Onepul {
                 self.contact_pulse(fifo, contact, self.observe_power, true);
                 fifo.pending.extend([0x0800_6000, 0x0802_9029]);
                 if let Some(echo) = &self.echo {
-                    fifo.flush();
-                    fifo.code.extend([SPARE_LINE, 8]);
+                    if self.contact_trigger {
+                        fifo.flush();
+                        fifo.code.extend([SPARE_LINE, 8]);
+                    }
                     self.observe_echo(fifo, echo, 3);
                 }
                 self.observe_acquire(fifo);
@@ -521,14 +539,14 @@ impl Onepul {
                 self.program_decoupler(fifo);
             }
             "lock1" => {
-                if self.echo.is_some() {
-                    echo_table(fifo, 3);
+                if let Some(echo) = &self.echo {
+                    echo_table(fifo, 3, echo);
                 }
             }
             _ => {
                 fifo.delay(contact.ticks);
                 if let Some(echo) = &self.echo {
-                    echo_table(fifo, 3);
+                    echo_table(fifo, 3, echo);
                     fifo.delay(echo.before);
                     fifo.delay(echo.width);
                     fifo.delay(echo.after);
@@ -584,7 +602,7 @@ impl Onepul {
     }
 
     fn observe_echo(&self, fifo: &mut Fifo, echo: &Echo, index: u32) {
-        echo_table(fifo, index);
+        echo_table(fifo, index, echo);
         observe_phase(fifo, index);
         fifo.pending.push(0x1c00_0000 | echo.power);
         fifo.delay(echo.before);
@@ -625,7 +643,7 @@ impl Onepul {
     fn program_decoupler(&self, fifo: &mut Fifo) {
         self.start_decoupling(fifo);
         let echo_ticks = if let Some(echo) = &self.echo {
-            echo_table(fifo, if self.contact.is_some() { 3 } else { 1 });
+            echo_table(fifo, if self.contact.is_some() { 3 } else { 1 }, echo);
             self.observe_width + echo.ticks()
         } else {
             0

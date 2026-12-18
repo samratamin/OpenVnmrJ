@@ -189,6 +189,8 @@ impl Program {
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
+                known_registers: BTreeMap::new(),
+                hardware_loops: Vec::new(),
                 events: Vec::new(),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MAX_MEMORY)
@@ -205,6 +207,11 @@ impl Program {
         linker.func_wrap("psg", "number", number)?;
         linker.func_wrap("psg", "text", string)?;
         linker.func_wrap("psg", "status", status)?;
+        linker.func_wrap("psg", "loop_begin", loop_begin)?;
+        linker.func_wrap("psg", "loop_end", loop_end)?;
+        linker.func_wrap("psg", "program_start", program_start)?;
+        linker.func_wrap("psg", "program_stop", program_stop)?;
+        linker.func_wrap("psg", "transmit_gate", transmit_gate)?;
         linker.func_wrap("psg", "table", table)?;
         linker.func_wrap("psg", "table_element", table_element)?;
         linker.func_wrap("psg", "delay", delay)?;
@@ -226,6 +233,10 @@ impl Program {
             .context("Run C pulsesequence()")?;
         let state = store.into_data();
         ensure!(
+            state.hardware_loops.is_empty(),
+            "Custom C PSG left a hardware loop open"
+        );
+        ensure!(
             state.status.is_some(),
             "Custom sequence requires a VNMR status block"
         );
@@ -241,6 +252,8 @@ struct State<'a> {
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
+    known_registers: BTreeMap<i32, i32>,
+    hardware_loops: Vec<(i32, i32)>,
     events: Vec<Event>,
     limits: StoreLimits,
 }
@@ -311,6 +324,8 @@ fn table_element(
             "Unsupported C PSG phase table index or destination",
         ));
     }
+    state.check_loop_write(destination)?;
+    state.known_registers.remove(&destination);
     let table = state
         .tables
         .get_mut(&name)
@@ -351,6 +366,26 @@ fn table_element(
 }
 
 impl State<'_> {
+    fn check_loop_write(&self, register: i32) -> Result<(), Error> {
+        if self
+            .hardware_loops
+            .iter()
+            .any(|&(count, counter)| register == count || register == counter)
+        {
+            return Err(Error::new(
+                "C PSG cannot modify an active hardware loop count or counter",
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_value(&self, register: i32) -> Option<i32> {
+        match register {
+            26..=29 => Some(register - 26),
+            _ => self.known_registers.get(&register).copied(),
+        }
+    }
+
     fn emit(&mut self, event: Event) -> Result<(), Error> {
         if self.events.len() == MAX_EVENTS {
             return Err(Error::new("Custom C PSG exceeded its event limit"));
@@ -435,6 +470,90 @@ fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {
     state.emit(Event::Status {
         acquire: block == 2,
     })
+}
+
+fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Result<i32, Error> {
+    let state = caller.data_mut();
+    if !(PHASE_VARS.contains(&counter) || counter == 94)
+        || counter == count
+        || state.hardware_loops.len() == 10
+    {
+        return Err(Error::new(
+            "Invalid or excessively nested C PSG hardware loop",
+        ));
+    }
+    state.check_loop_write(counter)?;
+    let repetitions = state
+        .register_value(count)
+        .filter(|repetitions| (0..=65_535).contains(repetitions))
+        .ok_or_else(|| {
+            Error::new("Hardware loop count must be a known positive VNMR register value")
+        })?;
+    state.hardware_loops.push((count, counter));
+    state.active_phases.insert(counter);
+    state.known_registers.remove(&counter);
+    state.emit(Event::LoopBegin {
+        count: count as u32,
+        counter: counter as u32,
+        repetitions: repetitions as u32,
+    })?;
+    Ok(repetitions.max(1))
+}
+
+fn loop_end(mut caller: Caller<'_, State<'_>>, counter: i32) -> Result<(), Error> {
+    let state = caller.data_mut();
+    if !state
+        .hardware_loops
+        .pop()
+        .is_some_and(|(_, expected)| expected == counter)
+    {
+        return Err(Error::new("Mismatched C PSG hardware loop end"));
+    }
+    state.emit(Event::LoopEnd)
+}
+
+fn program_start(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    name: i32,
+    width: f64,
+    resolution: f64,
+) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1)
+        || !(0.0..=1.0).contains(&width)
+        || !(1.0..=360.0).contains(&resolution)
+    {
+        return Err(Error::new(
+            "Invalid C PSG programmable decoupling channel or time base",
+        ));
+    }
+    let name = read_string(&caller, name)?;
+    caller.data_mut().emit(Event::ProgramStart {
+        channel: channel as usize,
+        name,
+        width,
+        resolution,
+    })
+}
+
+fn program_stop(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
+    caller
+        .data_mut()
+        .emit(Event::ProgramStop(checked_channel(channel)?))
+}
+
+fn transmit_gate(mut caller: Caller<'_, State<'_>>, channel: i32, on: i32) -> Result<(), Error> {
+    caller.data_mut().emit(Event::TransmitGate {
+        channel: checked_channel(channel)?,
+        on: on != 0,
+    })
+}
+
+fn checked_channel(channel: i32) -> Result<usize, Error> {
+    if !matches!(channel, 0 | 1) {
+        return Err(Error::new("Invalid 400-MR RF channel"));
+    }
+    Ok(channel as usize)
 }
 
 fn delay(mut caller: Caller<'_, State<'_>>, seconds: f64) -> Result<(), Error> {
@@ -533,6 +652,25 @@ fn real_time(
         _ => return Err(Error::new("Invalid VNMR real-time phase operation")),
     };
     let state = caller.data_mut();
+    state.check_loop_write(destination)?;
+    let left = state.register_value(left);
+    let right = state.register_value(right);
+    let known = left.and_then(|left| match operation {
+        2 => left.checked_add(1),
+        3 => left.checked_sub(1),
+        20 => Some(left),
+        21 => Some(left & 1),
+        23 => Some(left / 2),
+        24 => left.checked_mul(2),
+        30 => left.checked_add(right?),
+        31 => left.checked_sub(right?),
+        _ => None,
+    });
+    if let Some(known) = known.filter(|_| state.hardware_loops.is_empty()) {
+        state.known_registers.insert(destination, known);
+    } else {
+        state.known_registers.remove(&destination);
+    }
     state.active_phases.insert(destination);
     state.emit(Event::PhaseCode(words))
 }
@@ -548,6 +686,11 @@ fn initial_phase(
     // lc_hdl.c::G_initval adds half a count and a small same-sign guard.
     let value = (value + 0.5005_f64.copysign(value)) as i32 as u32;
     let state = caller.data_mut();
+    state.check_loop_write(variable)?;
+    if !state.hardware_loops.is_empty() {
+        return Err(Error::new("C PSG initval() must be outside hardware loops"));
+    }
+    state.known_registers.insert(variable, value as i32);
     state.active_phases.insert(variable);
     state.emit(Event::InitialPhase {
         register: variable as usize,

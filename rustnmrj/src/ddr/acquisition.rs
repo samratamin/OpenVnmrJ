@@ -638,6 +638,12 @@ pub(crate) fn run_mr_experiment(
     log: &impl Fn(String),
     observe: &impl Fn(Snapshot),
 ) -> Result<Outcome> {
+    log(format!(
+        "Compiling saved 400-MR experiment {}\nUsing site conpar at {} and VNMR globals at {}",
+        experiment.procpar.display(),
+        experiment.runtime.join("conpar").display(),
+        experiment.globals.display(),
+    ));
     let program = Program::from_mr_site(
         &experiment.procpar,
         &experiment.runtime,
@@ -654,11 +660,8 @@ pub(crate) fn run_mr_experiment(
     }
     let parameters = Parameters::load_bytes(&program.procpar)?;
     log(format!(
-        "Compiled 400-MR {} from {}\nSite conpar: {}\nVNMR globals: {}\n{}",
+        "Compiled 400-MR {}\n{}",
         parameters.text("seqfil").unwrap_or("experiment"),
-        experiment.procpar.display(),
-        experiment.runtime.join("conpar").display(),
-        experiment.globals.display(),
         describe(&program)
     ));
     Acquisition {
@@ -1229,6 +1232,10 @@ mod tests {
             (0, ConsoleFamily::Mr, true, "400mr-exsy-spinal.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy-zq.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy-cpmg.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghsqc.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
@@ -1244,6 +1251,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdecshape.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosthwloop.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostprogloop.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostprog2d.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostprog2d.par"),
                 ]
             });
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
@@ -1258,6 +1269,9 @@ mod tests {
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par"
                     | "400mr-hostdecshape.par"
+                    | "400mr-hosthwloop.par"
+                    | "400mr-hostprogloop.par"
+                    | "400mr-hostprog2d.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1272,6 +1286,9 @@ mod tests {
                     "400mr-dqcosy-pfg.par"
                     | "400mr-noesy.par"
                     | "400mr-noesy-zq.par"
+                    | "400mr-noesy-cpmg.par"
+                    | "400mr-ghsqc.par"
+                    | "400mr-hostprog2d.par"
                     | "400mr-exsy-tppm.par"
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
