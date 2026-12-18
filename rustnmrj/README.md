@@ -162,22 +162,33 @@ bundle is no longer required.
 
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.
-- Stock H1 `COSY` supports absolute-value acquisition at `phase=1`.
-  `DQCOSY` supports phase-sensitive `phase=1,2` and `array='phase'`.
-  Both use one indirect dimension, stock phase tables, and TPPI
-  correction. These paths use the pulse programs with optional gradient,
-  saturation, WET, and CPMG preparation disabled. Use `wft2da` on the
-  completed DQCOSY archive to apply its saved F1 coefficients.
-- Custom H1 `pulsesequence()` source supports status blocks, delays, hard
-  and `.RF`-shaped observe pulses, fixed phases or `oph`, `obspwrf`,
-  and scalar C expressions, variables, branches, and bounded loops.
-  Use the configured installation or user `psglib` and `shapelib`
-  directories. Additional headers, general C libraries, and other PSG
-  hardware operations require further support.
-- Stock carbon `onepul` and `hahnecho1d` support proton TPPM and SPINAL.
-  `Hseq='tppm'` and `Hseq='spinal'` select the waveform. The compiler uses
-  the saved fine powers, pulse widths, and receiver delays and enforces
-  the original 10% duty-cycle limit before download.
+- Stock H1 `COSY` and gradient-selected `gCOSY` support absolute-value
+  acquisition at `phase=1`. `DQCOSY` supports paired `phase=1,2` with
+  `array='phase'`. These paths use one indirect dimension, the stock phase
+  tables, and TPPI correction. Rectangular `sspul` preparation uses the
+  z-gradient when `PFGflg='y'`. Saturation, WET, CPMG, and shaped or
+  rotor-synchronized gradients require additional support. Use `wft2da`
+  on completed DQCOSY archives to apply the saved F1 coefficients.
+- Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
+  installation or user `psglib` and `shapelib` directories. Supported
+  scalar-only programs compile directly in Rust. Other C sources use
+  Zig or a WebAssembly-capable Clang with `wasm-ld`. Packaged builds
+  can include Zig beside the app. Set
+  `RUSTNMRJ_PSG_CC` to an absolute compiler path when using a custom
+  installation. The compiler runs when you type `go` and uses the
+  installed source and its local headers.
+- The C runtime supports functions, macros, arrays, structs and string
+  parameters as well as VNMR delays, hard and named shaped observe pulses,
+  `obspwrf`, `zgradpulse`, and fixed or table-derived phases. Define
+  real-time table reads and `setreceiver` before the timed pulse
+  operations. The module has an instruction budget, constrained memory,
+  and no filesystem or network imports. Its PSG calls go through the
+  same Rust validation and firmware record generation.
+- Stock carbon `onepul`, `hahnecho1d`, and `tancpx` support proton TPPM
+  and SPINAL. On-resonance `tancpx` supports constant, linear, and
+  tangent contact. Its contact power, ramp direction, width, and
+  duration come from the saved experiment. The compiler checks RF
+  amplitude limits and enforces the original 10% solids duty-cycle limit.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline. This path covers the two-channel VARDDS
@@ -194,7 +205,8 @@ receiver with fresh, non-interleaved acquisition. Use
 firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
 The RTPS simulator compares all six controller payloads and the custom
-observe and solids decoupler waveforms with original NVPSG output. It tests
+observe, contact-ramp, and solids decoupler waveforms with original NVPSG
+output. It tests
 cancellation during transfer before starting firmware execution and the
 firmware's controller-tagged abort acknowledgement during COSY and DQCOSY.
 An abort after the first FID retains that FID. Complete COSY and DQCOSY

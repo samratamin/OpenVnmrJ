@@ -59,10 +59,23 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "dfrq"
                 | "aX90"
                 | "pwX90"
+                | "pwH90"
+                | "aH90"
+                | "tHX"
+                | "aHhx"
+                | "aXhx"
+                | "dHX"
+                | "bHX"
                 | "aXecho"
                 | "pwXecho"
                 | "t1Xecho"
                 | "t2Xecho"
+                | "gzlvlE"
+                | "gtE"
+                | "EDratio"
+                | "gstab"
+                | "hsglvl"
+                | "hsgt"
                 | "rd"
                 | "ad"
                 | "aHtppm"
@@ -145,6 +158,10 @@ impl Program {
         );
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        ensure!(
+            !elements.iter().any(Element::uses_gradient),
+            "Use --inspect-mr-site for 400-MR experiments with PFG gradients"
+        );
         let mut code_bytes = 0;
 
         for (node, records) in &mut program.controllers {
@@ -571,6 +588,7 @@ fn passive_timing(
                 ..
             } => fifo.delay(before + width + after),
             Event::FinePower(_) => {}
+            Event::Gradient(gradient) => fifo.delay(gradient.ticks),
         }
     }
     fifo.pending.extend_from_slice(&reference[2..]);
@@ -620,6 +638,7 @@ fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
         match *event {
             Event::Delay(ticks) => fifo.delay(ticks),
             Event::FinePower(bits) => fifo.pending.push(0x1c00_0000 | bits),
+            Event::Gradient(gradient) => fifo.delay(gradient.ticks),
             Event::Pulse {
                 width,
                 before,
@@ -824,18 +843,26 @@ mod tests {
             "psglib/hostecho.c",
             "psglib/hostshape.c",
             "psglib/hostloop.c",
+            "psglib/hostadvance.c",
+            "psglib/hostadvance.h",
+            "psglib/hosttable.c",
             "shapelib/MRExcite.RF",
         ] {
             let dest = site.path().join(file);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
             std::fs::copy(fixture(file), dest).unwrap();
         }
-        for case in [
+        let fixtures = [
             "400mr-s2pul.par",
             "400mr-site-edited.par",
             "400mr-hahnecho1d.par",
             "400mr-dqcosy.par",
             "400mr-dqcosy-states.par",
+            "400mr-dqcosy-pfg.par",
+            "400mr-gcosy.par",
+            "400mr-tancpx.par",
+            "400mr-tancpx-linear.par",
+            "400mr-tancpx-tangent.par",
             "400mr-hostloop.par",
             "400mr-s2pul-mixed.par",
             "400mr-s2pul-long.par",
@@ -846,7 +873,11 @@ mod tests {
             "400mr-hostshape.par",
             "400mr-onepul-tppm.par",
             "400mr-onepul-spinal.par",
-        ] {
+        ];
+        let with_c = std::env::var_os("RUSTNMRJ_PSG_CC")
+            .into_iter()
+            .flat_map(|_| ["400mr-hostadvance.par", "400mr-hosttable.par"]);
+        for case in fixtures.into_iter().chain(with_c) {
             let folder = fixture(case);
             let source = tempfile::tempdir().unwrap();
             let procpar = source.path().join("procpar");
@@ -886,6 +917,14 @@ mod tests {
             ("400mr-s2pul.par", "tpwr", 64.0, "tpwr=64"),
             ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
             ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
+            ("400mr-tancpx.par", "aHhx", 4096.0, "solids aHhx"),
+            (
+                "400mr-tancpx-tangent.par",
+                "dHX",
+                4000.0,
+                "CP ramp requires",
+            ),
+            ("400mr-gcosy.par", "gzlvlE", 2400.0, "gzlvlE is outside"),
             (
                 "400mr-hahnecho1d.par",
                 "d1",

@@ -60,7 +60,7 @@ impl FrequencyAxis {
                     && (params.text("refsource1") == Some("sfrq")
                         || matches!(
                             params.text("seqfil"),
-                            Some("COSY" | "cosy" | "DQCOSY" | "dqcosy")
+                            Some("COSY" | "cosy" | "gCOSY" | "gcosy" | "DQCOSY" | "dqcosy")
                         ))
                 {
                     params.number("sfrq")
@@ -109,8 +109,10 @@ pub(crate) fn transform(
     let phase = params.values("phase");
     let array = params.text("array").unwrap_or_default().trim();
     let paired = array == "phase" && phase.is_some_and(|values| values == ["1", "2"]);
-    let magnitude = matches!(params.text("seqfil"), Some("COSY" | "cosy"))
-        && array.is_empty()
+    let magnitude = matches!(
+        params.text("seqfil"),
+        Some("COSY" | "cosy" | "gCOSY" | "gcosy")
+    ) && array.is_empty()
         && phase.is_none_or(|values| values == ["1"]);
     ensure!(
         paired || magnitude,

@@ -7,9 +7,16 @@ use super::{
     waveform::{TRIGGER_DELAY, TRIGGER_RECOVERY, TRIGGER_SETUP},
 };
 
+mod wasm;
+
 const MAX_SOURCE: u64 = 64 * 1024;
 
-pub(crate) struct Program(Vec<Statement>);
+pub(crate) struct Program(Source);
+
+enum Source {
+    Native(Vec<Statement>),
+    C(wasm::Program),
+}
 
 enum Statement {
     Local(String, Kind, Expr),
@@ -52,16 +59,21 @@ enum Expr {
     Compute(String, Box<Expr>, Box<Expr>),
 }
 
-pub(crate) enum Event<'a> {
+pub(crate) enum Event {
     Status {
         acquire: bool,
     },
     Delay(f64),
     ObserveFinePower(f64),
+    PhaseCode(Vec<u32>),
+    Gradient {
+        amplitude: f64,
+        duration: f64,
+    },
     Pulse {
         width: f64,
         phase: u16,
-        shape: Option<&'a str>,
+        shape: Option<String>,
         before: f64,
         after: f64,
     },
@@ -69,6 +81,14 @@ pub(crate) enum Event<'a> {
 
 impl Program {
     pub fn open(name: &str, runtime: &Path) -> Result<Self> {
+        Self::open_source(name, runtime, false)
+    }
+
+    pub fn open_mr(name: &str, runtime: &Path) -> Result<Self> {
+        Self::open_source(name, runtime, true)
+    }
+
+    fn open_source(name: &str, runtime: &Path, allow_c: bool) -> Result<Self> {
         ensure!(
             (1..=32).contains(&name.len())
                 && name
@@ -94,8 +114,20 @@ impl Program {
             source.len() as u64 <= MAX_SOURCE,
             "Pulse sequence source exceeds {MAX_SOURCE} bytes"
         );
-        Self::parse(&source)
-            .with_context(|| format!("Read custom VNMR sequence {}", path.display()))
+        match Self::parse(&source) {
+            Ok(program) => Ok(program),
+            Err(parse) if allow_c => wasm::Program::compile(&path, &source)
+                .map(|program| Self(Source::C(program)))
+                .with_context(|| {
+                    format!(
+                        "Read custom VNMR sequence {}. Native PSG parser reported {parse:#}",
+                        path.display()
+                    )
+                }),
+            Err(error) => {
+                Err(error).with_context(|| format!("Read custom VNMR sequence {}", path.display()))
+            }
+        }
     }
 
     fn parse(source: &str) -> Result<Self> {
@@ -112,7 +144,7 @@ impl Program {
             parser.tokens.next().is_none(),
             "Expected a single pulsesequence() function"
         );
-        Ok(Self(statements))
+        Ok(Self(Source::Native(statements)))
     }
 
     pub fn events(
@@ -121,7 +153,11 @@ impl Program {
         d1: f64,
         d2: f64,
         rof: [f64; 2],
-    ) -> Result<Vec<Event<'_>>> {
+    ) -> Result<Vec<Event>> {
+        let statements = match &self.0 {
+            Source::Native(statements) => statements,
+            Source::C(program) => return program.events(params, d1, d2, rof),
+        };
         let mut context = Evaluate {
             params,
             d1,
@@ -132,7 +168,7 @@ impl Program {
             status: None,
             budget: 8192,
         };
-        context.block(&self.0)?;
+        context.block(statements)?;
         ensure!(
             context.status.is_some(),
             "Custom sequence requires a VNMR status block"
@@ -147,7 +183,7 @@ struct Evaluate<'a, 'p> {
     d2: f64,
     rof: [f64; 2],
     scopes: Vec<BTreeMap<&'a str, Scalar>>,
-    events: Vec<Event<'a>>,
+    events: Vec<Event>,
     status: Option<u8>,
     budget: usize,
 }
@@ -260,7 +296,7 @@ impl<'a> Evaluate<'a, '_> {
                 self.events.push(Event::Pulse {
                     width,
                     phase: *phase,
-                    shape: shape.as_deref(),
+                    shape: shape.clone(),
                     before,
                     after,
                 });
@@ -748,23 +784,23 @@ fn tokenize(mut source: &str) -> Result<Vec<&str>> {
     Ok(tokens)
 }
 
-pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
+pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
     let watts = 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
     let mut intervals = Vec::new();
     for event in events {
-        match *event {
+        match event {
             Event::Status { .. } => {}
-            Event::ObserveFinePower(_) => {
-                bail!("Native INOVA custom PSG does not support obspwrf()")
+            Event::ObserveFinePower(_) | Event::Gradient { .. } | Event::PhaseCode(_) => {
+                bail!("Unsupported operation in native INOVA custom PSG")
             }
-            Event::Delay(seconds) => intervals.push((seconds, false)),
+            Event::Delay(seconds) => intervals.push((*seconds, false)),
             Event::Pulse {
                 width,
                 before,
                 after,
                 ..
-            } if width >= MINIMUM_DELAY => {
-                intervals.extend([(before, false), (width, true), (after, false)]);
+            } if *width >= MINIMUM_DELAY => {
+                intervals.extend([(*before, false), (*width, true), (*after, false)]);
             }
             Event::Pulse { .. } => {}
         }
@@ -799,7 +835,7 @@ pub(super) fn check_probe(power: u16, events: &[Event<'_>]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn decoupler_timing(events: &[Event<'_>]) -> Result<(f64, f64)> {
+pub(super) fn decoupler_timing(events: &[Event]) -> Result<(f64, f64)> {
     let status = events
         .iter()
         .position(|event| matches!(event, Event::Status { acquire: true }))
@@ -811,24 +847,24 @@ pub(super) fn decoupler_timing(events: &[Event<'_>]) -> Result<(f64, f64)> {
             0.0
         }
     };
-    let time = |events: &[Event<'_>], decoupler_on| {
+    let time = |events: &[Event], decoupler_on| {
         events
             .iter()
-            .map(|event| match *event {
-                Event::Delay(seconds) => delay(seconds),
+            .map(|event| match event {
+                Event::Delay(seconds) => delay(*seconds),
                 Event::Pulse {
                     width,
                     before,
                     after,
                     shape,
                     ..
-                } if width >= MINIMUM_DELAY => {
+                } if *width >= MINIMUM_DELAY => {
                     let setup = if shape.is_some() && decoupler_on {
                         TRIGGER_SETUP + TRIGGER_DELAY + TRIGGER_RECOVERY
                     } else {
                         0.0
                     };
-                    width + delay(before) + delay(after) + setup
+                    width + delay(*before) + delay(*after) + setup
                 }
                 _ => 0.0,
             })

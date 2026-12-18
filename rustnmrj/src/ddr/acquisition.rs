@@ -639,6 +639,13 @@ pub(crate) fn run_mr_experiment(
         &experiment.edits,
         experiment.decoupling.as_deref(),
     )?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Outcome {
+            archive: None,
+            message: "400-MR acquisition canceled · 0 FID(s)".into(),
+            failed: false,
+        });
+    }
     let parameters = Parameters::load_bytes(&program.procpar)?;
     log(format!(
         "Compiled 400-MR {} from {}\nSite conpar: {}\nVNMR globals: {}\n{}",
@@ -1190,7 +1197,7 @@ mod tests {
 
     #[test]
     fn ddr_download_and_float_fids_over_rtps() {
-        for (domain, family, abort, fixture_name) in [
+        let fixtures = [
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
@@ -1204,10 +1211,24 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-hostloop.par"),
             (0, ConsoleFamily::Mr, false, "400mr-dqcosy-states.par"),
             (0, ConsoleFamily::Mr, true, "400mr-dqcosy.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dqcosy-pfg.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-gcosy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpx.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpx-linear.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpx-tangent.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hahnecho1d.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
-        ] {
+        ];
+        let with_c = std::env::var_os("RUSTNMRJ_PSG_CC")
+            .into_iter()
+            .flat_map(|_| {
+                [
+                    (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
+                ]
+            });
+        for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
@@ -1221,6 +1242,8 @@ mod tests {
                     "400mr-cosy-five.par" => (1024, 5),
                     "400mr-dqcosy.par" => (1024, 4),
                     "400mr-dqcosy-states.par" => (1024, 8),
+                    "400mr-dqcosy-pfg.par" => (1024, 6),
+                    "400mr-gcosy.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };

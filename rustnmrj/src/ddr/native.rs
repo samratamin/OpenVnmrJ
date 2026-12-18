@@ -71,6 +71,10 @@ impl Program {
         let scan = Scan::from_parameters(&params)?;
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        ensure!(
+            startup.rectangular_gradient || !elements.iter().any(Element::uses_gradient),
+            "400-MR rectangular gradients require enabled PFG output and no shaping or gradient alternation"
+        );
         let mut waveforms = patterns.into_records();
         let low_core = startup.low_core(scan, count / phases, sequence.final_tppi());
         let mut controllers = BTreeMap::new();
@@ -80,10 +84,11 @@ impl Program {
             if node == "rf1" {
                 records.append(&mut waveforms);
             }
-            if node == "rf2"
-                && let Some(solid) = &elements[0].solid
-            {
-                records.push(solid.pattern());
+            if let Some(solid) = &elements[0].solid {
+                records.extend(solid.ramp_pattern(node));
+                if node == "rf2" {
+                    records.push(solid.pattern());
+                }
             }
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
@@ -194,6 +199,7 @@ fn scan_words(
     }
     fifo.code
         .extend([NEXTSCAN, startup.points, scan.nt, 0, scan.block(), number]);
+    let gradient = element.uses_gradient();
     if let Some(solid) = &element.solid {
         fifo.code
             .extend(solid.native_instructions(node, &startup.receiver)?);
@@ -226,6 +232,15 @@ fn scan_words(
                             ..
                         } => fifo.delay(before + width + after),
                         Event::FinePower(_) => {}
+                        Event::Gradient(gradient) => {
+                            if node == "pfg1" {
+                                set_gradient(&mut fifo, gradient.amplitude);
+                            }
+                            fifo.delay(gradient.ticks);
+                            if node == "pfg1" {
+                                set_gradient(&mut fifo, 0);
+                            }
+                        }
                     }
                 }
                 if node == "ddr1" {
@@ -236,6 +251,12 @@ fn scan_words(
                     fifo.delay(startup.receiver.acquire + startup.receiver.alfa);
                 }
             }
+        }
+        if gradient && node != "lock1" {
+            if node == "pfg1" {
+                set_gradient(&mut fifo, 0);
+            }
+            fifo.delay(320);
         }
         fifo.flush();
     }
@@ -248,7 +269,7 @@ fn scan_words(
         0,
         0x206,
         2,
-        if solid { 6 } else { 2 },
+        if solid { 6 } else { 2 } | if gradient { 0x200 } else { 0 },
         0,
     ]);
     if number < count {
@@ -273,4 +294,13 @@ fn scan_words(
         fifo.code.extend([END_PARSE, 0]);
     }
     Ok(fifo.code)
+}
+
+fn set_gradient(fifo: &mut Fifo, amplitude: u32) {
+    const Z_SCALE: u32 = 0x1c00_4000;
+    const SET_Z: u32 = 0xacd0_0156;
+    const Z_AMPLITUDE: u32 = 0x1000_0000;
+    fifo.pending.push(Z_SCALE);
+    fifo.flush();
+    fifo.code.extend([SET_Z, Z_AMPLITUDE | amplitude]);
 }

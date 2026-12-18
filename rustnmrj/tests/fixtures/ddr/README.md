@@ -34,14 +34,26 @@ The compatibility test for the legacy bundle inspection command uses
   the DQCOSY pulse-delay correction, and an odd final TPPI increment.
   `400mr-dqcosy-states.par` covers both phase settings for each increment
   and verifies the native 2D transform with the saved F1 coefficients.
+  `400mr-dqcosy-pfg.par` exercises stock gradient preparation and abort.
+  `400mr-gcosy.par` exercises encoding and decoding gradients of opposite
+  signs and the native 2D transform.
 - `400mr-hostecho.par`, `400mr-hostshape.par`, and `400mr-hostloop.par`
   come from the source in `psglib` and applicable waveform in `shapelib`.
   The loop fixture covers scalar C declarations, a branch, and repeated
-  pulses with a host-side loop.
+  pulses with a host-side loop. `400mr-hostadvance.par` comes from C
+  source with a local header, function, struct array, string parameter,
+  and negative z-gradient. `400mr-hosttable.par` verifies a packed
+  observe phase table and its receiver phase assignment. Set
+  `RUSTNMRJ_PSG_CC` to a WASM-capable C compiler to run both source
+  comparisons, the instruction-limit test, and the C simulator cases.
 - `400mr-onepul-tppm.par`, `400mr-onepul-spinal.par`, and
   `400mr-hahnecho1d.par` use the stock solidspack sequences. The original
   compiler generated the Hahn echo with 5 and 12 µs hard pulses and TPPM
   running before the first pulse through the end of acquisition.
+  `400mr-tancpx.par` covers a constant CP contact. The linear and tangent
+  variants compare ramps on opposite RF channels and different
+  contact durations. The tangent experiment uses a separate SPINAL
+  decoupler pattern in the same RF controller.
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.

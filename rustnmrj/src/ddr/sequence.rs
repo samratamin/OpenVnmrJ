@@ -19,6 +19,18 @@ pub(super) struct Cosy {
     multiplier: f64,
     double_quantum: bool,
     phases: u32,
+    preparation: Option<Preparation>,
+    selection: Option<GradientSelection>,
+}
+
+struct Preparation {
+    gradient: Option<Gradient>,
+}
+
+struct GradientSelection {
+    encode: Option<Gradient>,
+    decode: Option<Gradient>,
+    settle: u64,
 }
 
 pub(super) struct Element {
@@ -37,6 +49,41 @@ pub(super) enum Event {
         shape: Option<Playback>,
     },
     FinePower(u32),
+    Gradient(Gradient),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Gradient {
+    pub ticks: u64,
+    pub amplitude: u32,
+}
+
+impl Gradient {
+    fn rectangular(amplitude: f64, duration: f64) -> Result<Option<Self>> {
+        ensure!(
+            (0.0..=1.0).contains(&duration),
+            "Invalid 400-MR z-gradient duration {duration}"
+        );
+        if duration < 2.4e-6 {
+            return Ok(None);
+        }
+        ensure!(
+            (-2047.5..=2047.5).contains(&amplitude),
+            "400-MR low-power PFG amplitude {amplitude} exceeds ±2047 DAC"
+        );
+        Ok(Some(Self {
+            ticks: delay_ticks(duration),
+            amplitude: u32::from((amplitude * 16.0).floor() as i16 as u16),
+        }))
+    }
+}
+
+impl Element {
+    pub fn uses_gradient(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::Gradient(_)))
+    }
 }
 
 impl Event {
@@ -50,6 +97,7 @@ impl Event {
                 ..
             } => width + before + after,
             Self::FinePower(_) => 0,
+            Self::Gradient(gradient) => gradient.ticks,
         };
         ticks as f64 / CLOCK
     }
@@ -59,10 +107,11 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
-            Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false)?)),
-            Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true)?)),
-            Some("onepul" | "hahnecho1d") => Ok(Self::Onepul),
-            Some(name) => custom::Program::open(name, runtime).map(Self::Custom),
+            Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
+            Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
+            Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
+            Some("onepul" | "hahnecho1d" | "tancpx") => Ok(Self::Onepul),
+            Some(name) => custom::Program::open_mr(name, runtime).map(Self::Custom),
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
     }
@@ -107,6 +156,13 @@ impl Sequence {
                         | "slpsat"
                         | "wet"
                         | "cpmgflg"
+                        | "gzlvlE"
+                        | "gtE"
+                        | "EDratio"
+                        | "gstab"
+                        | "PFGflg"
+                        | "hsglvl"
+                        | "hsgt"
                 )
     }
 
@@ -176,9 +232,17 @@ impl Sequence {
                     [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
                 )?;
                 let mut events = Vec::new();
+                let mut phase_code = Vec::new();
                 for event in input {
                     match event {
                         custom::Event::Status { .. } => {}
+                        custom::Event::PhaseCode(words) => {
+                            ensure!(
+                                events.is_empty(),
+                                "Custom 400-MR phase tables must be read before timed events"
+                            );
+                            phase_code.extend(words);
+                        }
                         custom::Event::Delay(seconds) => {
                             events.push(Event::Delay(delay_ticks(seconds)))
                         }
@@ -188,6 +252,14 @@ impl Sequence {
                                 "400-MR obspwrf({value}) exceeds the 0–4095 hardware range"
                             );
                             events.push(Event::FinePower((value * (65535.0 / 4095.0)) as u32));
+                        }
+                        custom::Event::Gradient {
+                            amplitude,
+                            duration,
+                        } => {
+                            events.extend(
+                                Gradient::rectangular(amplitude, duration)?.map(Event::Gradient),
+                            );
                         }
                         custom::Event::Pulse {
                             width,
@@ -200,6 +272,7 @@ impl Sequence {
                                 continue;
                             }
                             let shape = shape
+                                .as_deref()
                                 .filter(|name| !name.is_empty())
                                 .map(|name| patterns.playback(runtime, name, width))
                                 .transpose()?;
@@ -236,7 +309,7 @@ impl Sequence {
                 );
                 elements.push(Element {
                     events,
-                    phase_code: Vec::new(),
+                    phase_code,
                     solid: None,
                 });
             }
@@ -246,8 +319,8 @@ impl Sequence {
 }
 
 impl Cosy {
-    fn read(params: &Parameters, double_quantum: bool) -> Result<Self> {
-        for flag in ["prgflg", "satmode", "sspul", "slpsat", "wet", "cpmgflg"] {
+    fn read(params: &Parameters, double_quantum: bool, gradient_selected: bool) -> Result<Self> {
+        for flag in ["prgflg", "satmode", "slpsat", "wet", "cpmgflg"] {
             ensure!(
                 params
                     .text(flag)
@@ -255,6 +328,16 @@ impl Cosy {
                 "Native 400-MR COSY requires {flag} to be off"
             );
         }
+        let preparation = match params.text("sspul") {
+            None | Some("n") => None,
+            Some("y") if params.text("PFGflg") == Some("y") => Some(Preparation {
+                gradient: Gradient::rectangular(
+                    params.number("hsglvl").context("Missing 400-MR hsglvl")?,
+                    params.number("hsgt").context("Missing 400-MR hsgt")?,
+                )?,
+            }),
+            _ => anyhow::bail!("Native 400-MR COSY preparation requires rectangular PFG gradients"),
+        };
         let phases = match (params.text("array"), params.values("phase")) {
             (Some(""), Some(phase)) if phase == ["1"] => 1,
             (Some("phase"), Some(phase)) if double_quantum && phase == ["1", "2"] => 2,
@@ -289,6 +372,23 @@ impl Cosy {
             start + (count - 1.0) / sweep <= 600.0,
             "400-MR COSY indirect delay exceeds the timer range"
         );
+        let selection = if gradient_selected {
+            ensure!(
+                params.text("probetype") != Some("nano"),
+                "400-MR gCOSY does not support the rotor-synchronized nano probe gradients"
+            );
+            let level = bounded("gzlvlE", -2047.5, 2047.5)?;
+            let duration = bounded("gtE", 0.0, 1.0)?;
+            let ratio = bounded("EDratio", -1000.0, 1000.0)?;
+            ensure!(ratio != 0.0, "400-MR gCOSY EDratio must be nonzero");
+            Some(GradientSelection {
+                encode: Gradient::rectangular(level, duration)?,
+                decode: Gradient::rectangular(level / ratio, duration)?,
+                settle: delay_ticks(bounded("gstab", 0.0, 1.0)?),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             increments: count as u32,
             start,
@@ -300,6 +400,8 @@ impl Cosy {
             },
             double_quantum,
             phases,
+            preparation,
+            selection,
         })
     }
 
@@ -318,7 +420,7 @@ impl Cosy {
     ) -> Result<Element> {
         let d2 = self.start + f64::from(increment) / self.sweep;
         let tppi = self.tppi(increment);
-        let mut events = vec![Event::Delay(delay_ticks(50e-6)), Event::Delay(scan.d1)];
+        let mut events = vec![Event::Delay(delay_ticks(50e-6))];
         let pulse = |width, before, after, phase| Event::Pulse {
             width,
             before,
@@ -326,6 +428,12 @@ impl Cosy {
             phase,
             shape: None,
         };
+        if let Some(preparation) = &self.preparation {
+            events.extend(preparation.gradient.map(Event::Gradient));
+            events.push(pulse(scan.pw, scan.rof1, scan.rof1, PHASE_ZERO));
+            events.extend(preparation.gradient.map(Event::Gradient));
+        }
+        events.push(Event::Delay(scan.d1));
         if self.double_quantum {
             let recovery = delay_ticks(2e-6);
             let evolution = if d2 > 0.0 {
@@ -347,18 +455,36 @@ impl Cosy {
             events.extend([
                 pulse(scan.pw, scan.rof1, scan.rof1, 30),
                 Event::Delay(delay_ticks(d2)),
-                pulse(second_width, scan.rof1, scan.rof2, 31),
             ]);
+            if let Some(selection) = &self.selection {
+                events.extend(selection.encode.map(Event::Gradient));
+                events.push(Event::Delay(selection.settle));
+            }
+            events.push(pulse(second_width, scan.rof1, scan.rof2, 31));
+            if let Some(selection) = &self.selection {
+                events.extend(selection.decode.map(Event::Gradient));
+                events.push(Event::Delay(selection.settle));
+            }
         }
         Ok(Element {
             events,
-            phase_code: cosy_phase_code(tppi, self.double_quantum, quadrature),
+            phase_code: cosy_phase_code(
+                tppi,
+                self.double_quantum,
+                quadrature,
+                self.selection.is_some(),
+            ),
             solid: None,
         })
     }
 }
 
-fn cosy_phase_code(tppi: u32, double_quantum: bool, quadrature: bool) -> Vec<u32> {
+fn cosy_phase_code(
+    tppi: u32,
+    double_quantum: bool,
+    quadrature: bool,
+    gradient_selected: bool,
+) -> Vec<u32> {
     // COSY.c, nvpsg/aptable.c and lc.h. Code for assign, getelem, and
     // the TPPI correction is broadcast to every controller.
     const RT2OP: u32 = 0xacd0_0065;
@@ -392,11 +518,19 @@ fn cosy_phase_code(tppi: u32, double_quantum: bool, quadrature: bool) -> Vec<u32
         ]
     } else {
         code.extend([RT2OP, ASSIGN, PHASE_ZERO, V4]);
-        &[
-            (0, V1, &[0, 0, 1, 1, 2, 2, 3, 3]),
-            (1, V2, &[0, 1, 3, 0, 2, 3, 1, 2]),
-            (2, PHASE_OPH, &[0, 2, 1, 3, 2, 0, 3, 1]),
-        ]
+        if gradient_selected {
+            &[
+                (0, V1, &[0, 2, 1, 3]),
+                (1, V2, &[0, 2, 1, 3]),
+                (2, PHASE_OPH, &[0, 2, 1, 3]),
+            ]
+        } else {
+            &[
+                (0, V1, &[0, 0, 1, 1, 2, 2, 3, 3]),
+                (1, V2, &[0, 1, 3, 0, 2, 3, 1, 2]),
+                (2, PHASE_OPH, &[0, 2, 1, 3, 2, 0, 3, 1]),
+            ]
+        }
     };
     for &(index, dst, phases) in tables {
         let size = phases.len() as u32;
@@ -418,7 +552,12 @@ fn cosy_phase_code(tppi: u32, double_quantum: bool, quadrature: bool) -> Vec<u32
         code.extend([RT1OP, INCR, V1, RT1OP, INCR, V6]);
     }
     code.extend([RTINIT, tppi, V10]);
-    for dst in [V1, if double_quantum { V6 } else { V4 }, PHASE_OPH] {
+    let correction = if gradient_selected {
+        [V1, PHASE_OPH, V4]
+    } else {
+        [V1, if double_quantum { V6 } else { V4 }, PHASE_OPH]
+    };
+    for dst in correction {
         code.extend([RT3OP, ADD, dst, V10, dst]);
     }
     code

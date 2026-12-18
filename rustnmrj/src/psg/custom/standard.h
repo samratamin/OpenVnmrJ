@@ -1,0 +1,45 @@
+/* The VNMR PSG functions currently provided by RustNMRJ's C runtime. */
+#ifndef RUSTNMRJ_STANDARD_H
+#define RUSTNMRJ_STANDARD_H
+
+#define MAXSTR 256
+#define PI 3.14159265358979323846
+
+typedef int codeint;
+enum { A, B, C };
+enum { ct = 2, ctss = 9, oph = 13, zero = 26, one = 27, two = 28, three = 29 };
+enum {
+    v1 = 30, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+    v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27,
+    v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42
+};
+enum {
+    t1 = 128, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15,
+    t16, t17, t18, t19, t20, t21, t22, t23, t24, t25, t26, t27, t28, t29, t30,
+    t31, t32, t33, t34, t35, t36, t37, t38, t39, t40, t41, t42, t43, t44, t45,
+    t46, t47, t48, t49, t50, t51, t52, t53, t54, t55, t56, t57, t58, t59, t60
+};
+
+extern double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
+extern double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq;
+extern double satdly, satfrq, satpwr;
+extern char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
+
+double getval(const char *name);
+void getstr(const char *name, char result[MAXSTR]);
+int getflag(const char *name);
+void settable(codeint table, int count, const int *values);
+void getelem(codeint table, codeint index, codeint destination);
+void setreceiver(codeint table);
+void status(int block);
+void delay(double seconds);
+void hsdelay(double seconds);
+void obspwrf(double amplitude);
+void zgradpulse(double amplitude, double duration);
+void pulse(double width, codeint phase);
+void rgpulse(double width, codeint phase, double before, double after);
+void shaped_pulse(const char *name, double width, codeint phase,
+                  double before, double after);
+void abort_message(const char *message, ...);
+
+#endif

@@ -163,9 +163,13 @@ impl PsgParameters {
                                 self.emit_status(&mut code, &mut waveforms, acquire)?;
                             }
                             custom::Event::Delay(seconds) => code.delay(seconds),
-                            custom::Event::ObserveFinePower(_) => unreachable!(
-                                "INOVA fine power changes are rejected before emission"
-                            ),
+                            custom::Event::ObserveFinePower(_)
+                            | custom::Event::Gradient { .. }
+                            | custom::Event::PhaseCode(_) => {
+                                unreachable!(
+                                    "Unsupported INOVA events are rejected before emission"
+                                )
+                            }
                             custom::Event::Pulse {
                                 width,
                                 phase,
@@ -178,7 +182,7 @@ impl PsgParameters {
                                         !self.observe_on_second,
                                         "This INOVA shaped pulse requires the first physical RF channel"
                                     );
-                                    let address = waveforms.pulse(shape, width)?;
+                                    let address = waveforms.pulse(&shape, width)?;
                                     code.shaped_pulse(address, width, phase, before, after);
                                 } else {
                                     code.hard_pulse(width, phase, before, after);

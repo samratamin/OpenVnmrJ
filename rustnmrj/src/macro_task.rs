@@ -188,10 +188,12 @@ impl App {
                 .current_parameters()
                 .context("Open a 400-MR solids experiment first")?;
             ensure!(
-                matches!(params.text("seqfil"), Some("onepul" | "hahnecho1d"))
-                    && params.is_string(name)
+                matches!(
+                    params.text("seqfil"),
+                    Some("onepul" | "hahnecho1d" | "tancpx")
+                ) && params.is_string(name)
                     && params.values(name).is_some_and(|values| values.len() == 1),
-                "Hseq requires a stock 400-MR onepul or hahnecho1d experiment"
+                "Hseq requires a stock 400-MR onepul, hahnecho1d, or tancpx experiment"
             );
             ensure!(
                 matches!(value.text()?, "tppm" | "spinal"),

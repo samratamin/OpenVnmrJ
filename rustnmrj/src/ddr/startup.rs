@@ -36,6 +36,7 @@ pub(super) struct Startup {
     probe_interlock: u32,
     gain: u32,
     shared_rf: bool,
+    pub rectangular_gradient: bool,
 }
 
 impl Startup {
@@ -239,6 +240,9 @@ impl Startup {
             probe_interlock,
             gain,
             shared_rf,
+            rectangular_gradient: site.text("gradientdisable").is_none_or(|v| v != "y")
+                && site.text("gradientshaping").is_none_or(|v| v != "y")
+                && params.number("gradalt").is_none_or(|v| v == 1.0),
         })
     }
 
