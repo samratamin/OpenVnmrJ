@@ -16,7 +16,7 @@ HOST("rt") void psg_rt(int op, codeint left, codeint right, codeint destination)
 HOST("rt_init") void psg_rt_init(double value, codeint variable);
 HOST("gradient_level") void psg_gradient_level(int axis, double amplitude);
 HOST("gradient") void psg_gradient(double amplitude, double duration);
-HOST("pulse") void psg_pulse(const char *shape, double width, codeint phase,
+HOST("pulse") void psg_pulse(int channel, const char *shape, double width, codeint phase,
                              double before, double after);
 HOST("abort") void psg_abort(const char *message);
 
@@ -64,7 +64,7 @@ void pulse(double width, codeint phase)
 
 void rgpulse(double width, codeint phase, double before, double after)
 {
-    psg_pulse(0, width, phase, before, after);
+    psg_pulse(0, 0, width, phase, before, after);
 }
 
 void decrgpulse(double width, codeint phase, double before, double after)
@@ -82,7 +82,13 @@ void simpulse(double observe_width, double decoupler_width, codeint observe_phas
 void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after)
 {
-    psg_pulse(name, width, phase, before, after);
+    psg_pulse(0, name, width, phase, before, after);
+}
+
+void decshaped_pulse(const char *name, double width, codeint phase,
+                     double before, double after)
+{
+    psg_pulse(1, name, width, phase, before, after);
 }
 
 void abort_message(const char *message, ...)

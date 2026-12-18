@@ -57,6 +57,8 @@ void simpulse(double observe_width, double decoupler_width,
               double before, double after);
 void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after);
+void decshaped_pulse(const char *name, double width, codeint phase,
+                     double before, double after);
 void abort_message(const char *message, ...);
 
 #endif

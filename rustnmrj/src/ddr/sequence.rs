@@ -101,6 +101,7 @@ pub(super) struct Element {
 pub(super) enum Event {
     Delay(u64),
     Pulse {
+        channel: usize,
         width: u64,
         before: u64,
         after: u64,
@@ -209,9 +210,10 @@ impl Gradient {
 
 impl Element {
     pub fn uses_decoupler(&self) -> bool {
-        self.events
-            .iter()
-            .any(|event| matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0))
+        self.events.iter().any(|event| {
+            matches!(event, Event::Pulse { channel: 1, .. })
+                || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
+        })
     }
 
     pub fn activates_gradient(&self) -> bool {
@@ -256,7 +258,8 @@ impl Event {
     fn requires_site(&self) -> bool {
         matches!(
             self,
-            Self::DecFinePower(_)
+            Self::Pulse { channel: 1, .. }
+                | Self::DecFinePower(_)
                 | Self::CoarsePower { .. }
                 | Self::PulsePair(_)
                 | Self::GradientLevel(_)
@@ -377,6 +380,7 @@ impl Sequence {
                 let mut events = vec![Event::Delay(scan.d1)];
                 if scan.p1 > 0 {
                     events.push(Event::Pulse {
+                        channel: 0,
                         width: scan.p1,
                         before: scan.rof1,
                         after: scan.rof2,
@@ -386,6 +390,7 @@ impl Sequence {
                 }
                 events.push(Event::Delay(scan.d2));
                 events.push(Event::Pulse {
+                    channel: 0,
                     width: scan.pw,
                     before: scan.rof1,
                     after: scan.rof2,
@@ -541,16 +546,11 @@ impl Custom {
                     if let Some(pair) =
                         PulsePair::read(widths, phases.map(firmware_phase), before, after)?
                     {
-                        if pair.widths[1] > 0 {
-                            ensure!(
-                                params.text("dn") == Some("C13"),
-                                "400-MR custom second-channel pulses require the C13 decoupler"
-                            );
-                        }
                         events.push(Event::PulsePair(pair));
                     }
                 }
                 custom::Event::Pulse {
+                    channel,
                     width,
                     before,
                     after,
@@ -562,8 +562,10 @@ impl Custom {
                     }
                     let shape = shape
                         .as_deref()
-                        .filter(|name| !name.is_empty())
-                        .map(|name| patterns.playback(runtime, name, width))
+                        .map(|name| {
+                            let name = if name.is_empty() { "hard" } else { name };
+                            patterns.playback(channel, runtime, name, width)
+                        })
                         .transpose()?;
                     let width = shape
                         .as_ref()
@@ -577,6 +579,7 @@ impl Custom {
                         "400-MR custom hard pulses must be 1–100 µs and recovery zero or 1–100 µs"
                     );
                     events.push(Event::Pulse {
+                        channel,
                         width,
                         before,
                         after,
@@ -593,7 +596,7 @@ impl Custom {
         ensure!(
             events
                 .iter()
-                .any(|event| matches!(event, Event::Pulse { .. })
+                .any(|event| matches!(event, Event::Pulse { channel: 0, .. })
                     || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)),
             "400-MR custom sequence needs an observe pulse"
         );
@@ -710,6 +713,7 @@ impl Cosy {
         let tppi = self.tppi(increment);
         let mut events = vec![Event::Delay(delay_ticks(50e-6))];
         let pulse = |width, before, after, phase| Event::Pulse {
+            channel: 0,
             width,
             before,
             after,

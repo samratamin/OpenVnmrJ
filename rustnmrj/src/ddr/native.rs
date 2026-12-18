@@ -94,15 +94,16 @@ impl Program {
             .collect::<Vec<_>>();
         let low_core = startup.low_core(scan, count / phases, &initial_phase);
         ensure!(
-            !startup.is_shared_rf() || !elements.iter().any(Element::uses_decoupler),
+            (params.text("dn") == Some("C13") && !startup.is_shared_rf())
+                || !elements.iter().any(Element::uses_decoupler),
             "Native custom RF2 pulses require the low-band C13 channel with H1 observe"
         );
         let mut controllers = BTreeMap::new();
         let mut used = 0;
         for node in CONTROLLERS {
             let mut records = vec![low_core.clone(), startup.initialize(node, scan, count)?];
-            if node == "rf1" {
-                records.append(&mut waveforms);
+            if let Some(index) = rf_channel(node) {
+                records.append(&mut waveforms[index]);
             }
             if let Some(solid) = &elements[0].solid {
                 records.extend(solid.ramp_pattern(node));
@@ -312,12 +313,16 @@ fn scan_words(
     Ok(fifo.code)
 }
 
-fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element) -> Result<()> {
-    let channel = match node {
+fn rf_channel(node: &str) -> Option<usize> {
+    match node {
         "rf1" => Some(0),
         "rf2" => Some(1),
         _ => None,
-    };
+    }
+}
+
+fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element) -> Result<()> {
+    let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
         0x0800_9000
     } else {
@@ -341,18 +346,19 @@ fn scan_events(startup: &Startup, node: &str, fifo: &mut Fifo, element: &Element
                 fifo.pending.push(0x1c00_0000 | bits)
             }
             Event::Pulse {
+                channel: target,
                 width,
                 before,
                 after,
                 phase,
                 ref shape,
-            } if channel == Some(0) => {
+            } if channel == Some(target) => {
                 emit_rf_pulse(
                     fifo,
                     phase,
                     [before, width, after],
                     shape.as_ref(),
-                    rf_gates[0],
+                    rf_gates[target],
                 );
             }
             Event::PulsePair(ref pair) => {

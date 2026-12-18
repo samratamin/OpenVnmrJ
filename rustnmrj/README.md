@@ -179,8 +179,9 @@ bundle is no longer required.
   installed source and its local headers.
 - The C runtime supports functions, macros, arrays, structs and string
   parameters as well as VNMR delays, hard and named shaped observe pulses,
-  coarse and fine observe and decoupler power, C13 `decrgpulse` and
-  `simpulse` with H1 observe, and `zgradpulse` and `rgradient('z',...)`.
+  coarse and fine observe and decoupler power, C13 `decrgpulse`,
+  `decshaped_pulse`, and `simpulse` with H1 observe, and z-gradient
+  control with `zgradpulse` and `rgradient('z',...)`.
   Supported real-time instructions include table and receiver phase
   assignment, integer phase arithmetic, and `initval` before timed
   operations. A saved paired 2D experiment runs its C pulse sequence for

@@ -579,12 +579,16 @@ fn gradient(mut caller: Caller<'_, State<'_>>, amplitude: f64, duration: f64) ->
 
 fn pulse(
     mut caller: Caller<'_, State<'_>>,
+    channel: i32,
     shape: i32,
     width: f64,
     phase: i32,
     before: f64,
     after: f64,
 ) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1) || (channel == 1 && shape == 0) {
+        return Err(Error::new("Invalid 400-MR RF channel or shaped pulse name"));
+    }
     let phase = pulse_phase(caller.data(), phase)?;
     for (time, label) in [
         (width, "pulse width"),
@@ -597,6 +601,7 @@ fn pulse(
         .then(|| read_string(&caller, shape))
         .transpose()?;
     caller.data_mut().emit(Event::Pulse {
+        channel: channel as usize,
         width,
         phase,
         shape,

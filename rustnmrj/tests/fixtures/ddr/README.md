@@ -52,7 +52,9 @@ The compatibility test for the legacy bundle inspection command uses
   values, recomputed `d2`, and F1 TPPI through `initval`.
   `400mr-hostgradient2d.par` also applies and clears a continuous
   negative z-gradient and changes real-time and receiver phases
-  between pulses.
+  between pulses. `400mr-hostdecshape.par` loads the same RF shape
+  separately on RF1 and RF2 and verifies controller-specific playback
+  and sequence-wide waveform numbering.
 - `400mr-noesy.par` and `400mr-noesy-zq.par` use stock NOESY with three
   States-TPPI pairs and a negative mixing gradient. The latter also
   covers rectangular steady-state preparation, a named zero-quantum

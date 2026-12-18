@@ -1,4 +1,4 @@
-// 400-MR observe waveform encoding from nvpsg/RFController.cpp.
+// 400-MR RF waveform encoding from nvpsg/RFController.cpp.
 use super::{Record, TIMER_LIMIT, delay_ticks};
 use crate::psg::shape_source;
 use anyhow::{Context, Result, ensure};
@@ -9,12 +9,18 @@ const AMPLITUDE: u32 = 0x1800_0000;
 const PHASE: u32 = 0x1000_0000;
 
 #[derive(Default)]
-pub(super) struct Patterns(Vec<(String, RfPattern)>);
+pub(super) struct Patterns([Vec<NamedPattern>; 2]);
 
 pub(super) struct Playback {
     pub id: u32,
     pub state_ticks: u32,
     pub ticks: u64,
+}
+
+struct NamedPattern {
+    name: String,
+    id: u32,
+    pattern: RfPattern,
 }
 
 struct RfPattern {
@@ -23,34 +29,53 @@ struct RfPattern {
 }
 
 impl Patterns {
-    pub fn playback(&mut self, runtime: &Path, name: &str, seconds: f64) -> Result<Playback> {
-        let index = match self.0.iter().position(|(existing, _)| name == existing) {
+    pub fn playback(
+        &mut self,
+        channel: usize,
+        runtime: &Path,
+        name: &str,
+        seconds: f64,
+    ) -> Result<Playback> {
+        // NVPSG allocates IDs in sequence order across RF controllers.
+        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
+        let patterns = &mut self.0[channel];
+        let index = match patterns.iter().position(|existing| existing.name == name) {
             Some(index) => index,
             None => {
-                ensure!(self.0.len() < 128, "Too many 400-MR observe waveforms");
-                self.0.push((name.into(), RfPattern::load(runtime, name)?));
-                self.0.len() - 1
+                ensure!(
+                    patterns.len() < 128,
+                    "Too many 400-MR RF waveforms on channel {}",
+                    channel + 1
+                );
+                patterns.push(NamedPattern {
+                    name: name.into(),
+                    id: next_id,
+                    pattern: RfPattern::load(runtime, name)?,
+                });
+                patterns.len() - 1
             }
         };
-        let states = u64::from(self.0[index].1.states);
+        let entry = &patterns[index];
+        let states = u64::from(entry.pattern.states);
         let state_ticks = delay_ticks(seconds / states as f64);
         ensure!(
             (4..TIMER_LIMIT).contains(&state_ticks),
             "400-MR waveform {name} state duration exceeds the firmware timer range"
         );
         Ok(Playback {
-            id: index as u32 + 1,
+            id: entry.id,
             state_ticks: state_ticks as u32,
             ticks: state_ticks * states,
         })
     }
 
-    pub fn into_records(self) -> Vec<Record> {
-        self.0
-            .into_iter()
-            .enumerate()
-            .map(|(index, (_, shape))| record(index as u32 + 1, shape.words))
-            .collect()
+    pub fn into_records(self) -> [Vec<Record>; 2] {
+        self.0.map(|patterns| {
+            patterns
+                .into_iter()
+                .map(|entry| record(entry.id, entry.pattern.words))
+                .collect()
+        })
     }
 }
 

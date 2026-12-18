@@ -87,6 +87,7 @@ pub(crate) enum Event {
         duration: f64,
     },
     Pulse {
+        channel: usize,
         width: f64,
         phase: u16,
         shape: Option<String>,
@@ -310,6 +311,7 @@ impl<'a> Evaluate<'a, '_> {
                     validate_time(seconds, 1.0, "receiver recovery delay")?;
                 }
                 self.events.push(Event::Pulse {
+                    channel: 0,
                     width,
                     phase: *phase,
                     shape: shape.clone(),
@@ -813,6 +815,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::DecouplerFinePower(_)
             | Event::CoarsePower { .. }
             | Event::PulsePair { .. }
+            | Event::Pulse { channel: 1.., .. }
             | Event::InitialPhase { .. } => {
                 bail!("Unsupported operation in native INOVA custom PSG")
             }

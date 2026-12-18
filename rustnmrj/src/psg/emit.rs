@@ -170,12 +170,14 @@ impl PsgParameters {
                             | custom::Event::DecouplerFinePower(_)
                             | custom::Event::CoarsePower { .. }
                             | custom::Event::PulsePair { .. }
+                            | custom::Event::Pulse { channel: 1.., .. }
                             | custom::Event::InitialPhase { .. } => {
                                 unreachable!(
                                     "Unsupported INOVA events are rejected before emission"
                                 )
                             }
                             custom::Event::Pulse {
+                                channel: 0,
                                 width,
                                 phase,
                                 shape,

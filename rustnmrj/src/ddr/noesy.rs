@@ -116,6 +116,7 @@ impl Noesy {
         phase: u32,
     ) -> Result<Element> {
         let pulse = |phase, after| Event::Pulse {
+            channel: 0,
             width: scan.pw,
             before: scan.rof1,
             after,
@@ -150,7 +151,7 @@ impl Noesy {
         if self.pfg {
             let settle = delay_ticks(self.settle);
             if let Some(zq) = &self.zero_quantum {
-                let shape = patterns.playback(runtime, &zq.shape, zq.width)?;
+                let shape = patterns.playback(0, runtime, &zq.shape, zq.width)?;
                 events.extend([
                     Event::CoarsePower {
                         channel: 0,
@@ -159,6 +160,7 @@ impl Noesy {
                     Event::GradientLevel(zq.gradient),
                     Event::Delay(delay_ticks(100e-6)),
                     Event::Pulse {
+                        channel: 0,
                         width: shape.ticks,
                         before: scan.rof1,
                         after: scan.rof1,

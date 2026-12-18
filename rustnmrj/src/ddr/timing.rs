@@ -263,7 +263,8 @@ impl Program {
             .iter()
             .position(|record| (record.kind, record.number) == (2, 1))
             .context("Missing 400-MR observe scan code")?;
-        observe.splice(start..start, patterns.into_records());
+        let [waveforms, _] = patterns.into_records();
+        observe.splice(start..start, waveforms);
         if let Some(solid) = &elements[0].solid {
             let decoupler = program
                 .controllers
@@ -638,6 +639,7 @@ fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
         match *event {
             Event::FinePower(bits) => fifo.pending.push(0x1c00_0000 | bits),
             Event::Pulse {
+                channel: 0,
                 width,
                 before,
                 after,
@@ -864,6 +866,7 @@ mod tests {
             "psglib/hostduplex.c",
             "psglib/hostduplex2d.c",
             "psglib/hostgradient2d.c",
+            "psglib/hostdecshape.c",
             "shapelib/MRExcite.RF",
         ] {
             let dest = site.path().join(file);
@@ -906,6 +909,7 @@ mod tests {
                     "400mr-hostduplex.par",
                     "400mr-hostduplex2d.par",
                     "400mr-hostgradient2d.par",
+                    "400mr-hostdecshape.par",
                 ]
             });
         for case in fixtures.into_iter().chain(with_c) {
