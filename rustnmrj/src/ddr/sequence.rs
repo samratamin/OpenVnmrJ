@@ -10,7 +10,7 @@ mod cpmg;
 use cpmg::Cpmg;
 #[path = "ghsqc.rs"]
 mod ghsqc;
-use ghsqc::Ghsqc;
+use ghsqc::Hsqc;
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
@@ -19,10 +19,10 @@ pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
     Onepul,
-    Exsy(Indirect),
+    SolidIndirect(Indirect),
     Custom(Custom),
     Noesy(Noesy),
-    Ghsqc(Ghsqc),
+    Hsqc(Hsqc),
 }
 
 pub(super) struct Custom {
@@ -137,6 +137,9 @@ pub(super) enum Event {
         cycles: u32,
     },
     AcquisitionProgram(Decoupling),
+    StartAcquisition(u64),
+    Acquire(u64),
+    EndAcquisition,
     TransmitGate {
         channel: usize,
         on: bool,
@@ -148,7 +151,7 @@ pub(super) enum Event {
 pub(super) struct HardwareLoop {
     pub count: u32,
     pub counter: u32,
-    pub repetitions: u32,
+    pub repetitions: [u32; 2],
     pub body_ticks: u64,
     pub body: Vec<Event>,
 }
@@ -272,6 +275,12 @@ impl Element {
         })
     }
 
+    pub fn has_explicit_acquisition(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::StartAcquisition(_)))
+    }
+
     pub fn uses_gradient(&self) -> bool {
         Event::any(&self.events, &|event| {
             matches!(event, Event::Gradient(_) | Event::GradientLevel(_))
@@ -305,7 +314,9 @@ impl Event {
             } => waveform.cycle_ticks.saturating_mul(u64::from(cycles)),
             Self::Loop(ref loop_) => loop_
                 .body_ticks
-                .saturating_mul(u64::from(loop_.repetitions)),
+                .saturating_mul(u64::from(loop_.repetitions[1])),
+            Self::StartAcquisition(ticks) | Self::Acquire(ticks) => ticks,
+            Self::EndAcquisition => 0,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
             | Self::AcquisitionProgram(_)
@@ -328,6 +339,9 @@ impl Event {
         matches!(
             self,
             Self::Loop(_)
+                | Self::StartAcquisition(_)
+                | Self::Acquire(_)
+                | Self::EndAcquisition
                 | Self::ProgramStart { .. }
                 | Self::ProgramStop(_)
                 | Self::Spinlock { .. }
@@ -354,8 +368,11 @@ impl Sequence {
                 "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
                 | "tancpxhahnecho",
             ) => Ok(Self::Onepul),
-            Some("exsy2d") => Ok(Self::Exsy(Indirect::saved(params, true)?)),
-            Some("gHSQC" | "ghsqc") => Ok(Self::Ghsqc(Ghsqc::read(params)?)),
+            Some("exsy2d" | "wisetancp2d") => {
+                Ok(Self::SolidIndirect(Indirect::saved(params, true)?))
+            }
+            Some("gHSQC" | "ghsqc") => Ok(Self::Hsqc(Hsqc::read(params, true)?)),
+            Some("HSQC" | "hsqc") => Ok(Self::Hsqc(Hsqc::read(params, false)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
                 program: custom::Program::open_mr(name, runtime)?,
@@ -368,11 +385,11 @@ impl Sequence {
     }
 
     pub fn allows_status_decoupling(&self) -> bool {
-        matches!(self, Self::Custom(_) | Self::Ghsqc(_))
+        matches!(self, Self::Custom(_) | Self::Hsqc(_))
     }
 
     pub fn is_solid(&self) -> bool {
-        matches!(self, Self::Onepul | Self::Exsy(_))
+        matches!(self, Self::Onepul | Self::SolidIndirect(_))
     }
 
     pub fn count(&self) -> u32 {
@@ -383,8 +400,8 @@ impl Sequence {
                 ..
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
-            Self::Ghsqc(hsqc) => hsqc.plan.increments,
-            Self::Exsy(plan) => plan.increments,
+            Self::Hsqc(hsqc) => hsqc.plan.increments,
+            Self::SolidIndirect(plan) => plan.increments,
             _ => 1,
         };
         increments * self.phases()
@@ -398,14 +415,16 @@ impl Sequence {
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
-            Self::Ghsqc(hsqc) => hsqc.plan.phases,
-            Self::Exsy(plan) => plan.phases,
+            Self::Hsqc(hsqc) => hsqc.plan.phases,
+            Self::SolidIndirect(plan) => plan.phases,
             _ => 1,
         }
     }
 
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
-        let Self::Exsy(plan) = self else { return None };
+        let Self::SolidIndirect(plan) = self else {
+            return None;
+        };
         let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
         Some([
             saved(plan.delay(plan.increments - 1)),
@@ -514,7 +533,7 @@ impl Sequence {
                 initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
-            Self::Exsy(plan) => {
+            Self::SolidIndirect(plan) => {
                 let maximum = plan.delay(plan.increments - 1);
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
@@ -523,7 +542,12 @@ impl Sequence {
                             events: Vec::new(),
                             phase_code: Vec::new(),
                             initial_phase: Vec::new(),
-                            solid: Some(Onepul::read_exsy(params, evolution, maximum, phase == 2)?),
+                            solid: Some(Onepul::read_indirect(
+                                params,
+                                evolution,
+                                maximum,
+                                phase == 2,
+                            )?),
                         });
                     }
                 }
@@ -543,7 +567,7 @@ impl Sequence {
                     elements.push(source.element(params, scan, runtime, patterns)?);
                 }
             }
-            Self::Ghsqc(hsqc) => {
+            Self::Hsqc(hsqc) => {
                 for index in 0..hsqc.plan.increments {
                     for phase in 1..=hsqc.plan.phases {
                         elements.push(hsqc.element(
@@ -570,10 +594,62 @@ impl Sequence {
     }
 }
 
+#[derive(Default)]
+struct ExplicitAcquisition {
+    active: bool,
+    closed: bool,
+    points: u32,
+    ticks: u64,
+}
+
+impl ExplicitAcquisition {
+    fn start(&mut self, delay: f64) -> Result<Event> {
+        ensure!(
+            !self.active && !self.closed,
+            "400-MR supports one explicit acquisition per scan"
+        );
+        ensure!(
+            (2e-6..=1e-3).contains(&delay),
+            "400-MR startacq delay must be 2–1000 µs"
+        );
+        self.active = true;
+        Ok(Event::StartAcquisition(delay_ticks(delay)))
+    }
+
+    fn segment(&mut self, params: &Parameters, points: f64, dwell: f64) -> Result<Event> {
+        let sw = params.number("sw").context("Missing 400-MR sweep width")?;
+        let expected = params.number("np").context("Missing 400-MR sample count")?;
+        ensure!(
+            (dwell * sw - 1.0).abs() <= 1e-9,
+            "400-MR explicit acquisition dwell must match 1/sw"
+        );
+        ensure!(
+            f64::from(self.points) + points <= expected,
+            "400-MR explicit acquisition exceeds saved np"
+        );
+        let ticks = delay_ticks(0.5 * points * dwell);
+        self.points += points as u32;
+        self.ticks += ticks;
+        Ok(Event::Acquire(ticks))
+    }
+
+    fn finish(&mut self, params: &Parameters) -> Result<Event> {
+        ensure!(self.active, "400-MR endacq needs an open acquisition");
+        ensure!(
+            params.number("np") == Some(f64::from(self.points))
+                && params.number("at").map(delay_ticks) == Some(self.ticks),
+            "400-MR explicit acquisition must collect all saved points in the configured acquisition time"
+        );
+        self.active = false;
+        self.closed = true;
+        Ok(Event::EndAcquisition)
+    }
+}
+
 struct LoopFrame {
     count: u32,
     counter: u32,
-    repetitions: u32,
+    repetitions: [u32; 2],
     outer: Vec<Event>,
     programmed: [bool; 2],
     transmit: [bool; 2],
@@ -602,6 +678,7 @@ impl Custom {
         let mut programmed = [false; 2];
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
+        let mut acquisition = ExplicitAcquisition::default();
         let nf = |value| -> Result<u32> {
             ensure!(
                 (0.0..=4095.0).contains(&value),
@@ -611,6 +688,15 @@ impl Custom {
         };
         let firmware_phase = |phase| if phase == 6 { PHASE_OPH } else { phase + 8 };
         for event in input {
+            if acquisition.active {
+                ensure!(
+                    matches!(
+                        event,
+                        custom::Event::Acquire { .. } | custom::Event::EndAcquisition
+                    ) || matches!(event, custom::Event::Delay(value) if value == 0.0),
+                    "400-MR explicit acquisition segments must be contiguous"
+                );
+            }
             match event {
                 custom::Event::Status { acquire } => {
                     ensure!(
@@ -655,8 +741,8 @@ impl Custom {
                     repetitions,
                 } => {
                     ensure!(
-                        repetitions > 0,
-                        "400-MR hardware loop count must be positive"
+                        repetitions[0] > 0 || !programmed.contains(&true),
+                        "A 400-MR loop inside programmed decoupling needs a positive count on every scan"
                     );
                     ensure!(
                         loops.is_empty() || !programmed.contains(&true),
@@ -684,7 +770,7 @@ impl Custom {
                     let body_ticks = Event::total_ticks(&body);
                     ensure!(
                         body_ticks > 0
-                            && body_ticks.saturating_mul(u64::from(frame.repetitions))
+                            && body_ticks.saturating_mul(u64::from(frame.repetitions[1]))
                                 <= (86400.0 * CLOCK) as u64,
                         "Invalid 400-MR hardware loop duration"
                     );
@@ -696,6 +782,29 @@ impl Custom {
                         body,
                     }));
                 }
+                custom::Event::StartAcquisition(delay) => {
+                    ensure!(
+                        loops.is_empty() && !programmed[0] && !transmit[0],
+                        "400-MR startacq needs an idle observe transmitter outside hardware loops"
+                    );
+                    events.push(acquisition.start(delay)?);
+                }
+                custom::Event::Acquire { points, dwell } => {
+                    ensure!(
+                        loops.is_empty() && !programmed[0] && !transmit[0],
+                        "400-MR acquire needs an idle observe transmitter outside hardware loops"
+                    );
+                    if !acquisition.active {
+                        let delay = if params.is_active("alfa") {
+                            params.number("alfa").context("Missing 400-MR alfa")? * 1e-6
+                        } else {
+                            3e-6
+                        };
+                        events.push(acquisition.start(delay)?);
+                    }
+                    events.push(acquisition.segment(params, points, dwell)?);
+                }
+                custom::Event::EndAcquisition => events.push(acquisition.finish(params)?),
                 custom::Event::ProgramStart {
                     channel,
                     name,
@@ -847,6 +956,9 @@ impl Custom {
                     });
                 }
             }
+        }
+        if acquisition.active {
+            events.push(acquisition.finish(params)?);
         }
         ensure!(
             !programmed[0] && programmed[1] == acquisition_program && !transmit.contains(&true),

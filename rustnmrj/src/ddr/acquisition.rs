@@ -81,6 +81,27 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
+fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
+    if case != "400mr-hostwinacq.par"
+        || node != "lock1"
+        || record[0] >> 4 != 2
+        || record[..4] == [0x20, 0, 0, 0]
+    {
+        return;
+    }
+    // NVPSG leaves the lock controller's offset unset. Firmware's zero-count
+    // branch pops the loop and must jump past ENDNVLOOP and its two operands.
+    let original = [0xacd0_0082_u32, 30, 31, 0, 0xacd0_0083, 0, 31].map(u32::to_be_bytes);
+    let (words, trailing) = record.as_chunks_mut::<4>();
+    assert!(trailing.is_empty());
+    let start = words
+        .windows(original.len())
+        .position(|part| part == original)
+        .unwrap();
+    words[start + 3] = 3_u32.to_be_bytes();
+}
+
 fn decode_records(data: &[u8]) -> Result<Vec<Record>> {
     let mut cursor = data;
     let mut records = Vec::new();
@@ -1239,6 +1260,9 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-ghsqc-tango.par"),
             (0, ConsoleFamily::Mr, false, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqc.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hsqc.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-wise.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
@@ -1259,6 +1283,9 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostprog2d.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostprog2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostspinlock.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostrtacq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwinacq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwinacq.par"),
                 ]
             });
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
@@ -1277,6 +1304,8 @@ mod tests {
                     | "400mr-hostprogloop.par"
                     | "400mr-hostprog2d.par"
                     | "400mr-hostspinlock.par"
+                    | "400mr-hostrtacq.par"
+                    | "400mr-hostwinacq.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1294,6 +1323,9 @@ mod tests {
                     | "400mr-noesy-cpmg.par"
                     | "400mr-ghsqc.par"
                     | "400mr-ghsqc-tango.par"
+                    | "400mr-hsqc.par"
+                    | "400mr-wise.par"
+                    | "400mr-hostwinacq.par"
                     | "400mr-hostprog2d.par"
                     | "400mr-exsy-tppm.par"
                     | "400mr-exsy-spinal.par"
@@ -1327,10 +1359,9 @@ mod tests {
                             as usize
                             + 24;
                     let end = offset + size;
-                    expected.insert(
-                        (node.to_owned(), format!("f{index}")),
-                        acquisition[offset..end].to_vec(),
-                    );
+                    let mut expected_bytes = acquisition[offset..end].to_vec();
+                    adjust_original_zero_loop(fixture_name, node, &mut expected_bytes);
+                    expected.insert((node.to_owned(), format!("f{index}")), expected_bytes);
                     offset = end;
                 }
                 assert_eq!(offset, acquisition.len());

@@ -1,8 +1,8 @@
 // Generate the resident A-code records from the VNMR parameter trees.
 // No compiler executable or previously compiled acquisition runs here.
 use super::{
-    CONTROLLERS, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO, INITSCAN, NEXTCODESET,
-    NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence, acquisition_timeout,
+    CLOCK, CONTROLLERS, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO, INITSCAN,
+    NEXTCODESET, NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence, acquisition_timeout,
     apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse,
     pattern::Decoupling,
     read,
@@ -166,13 +166,18 @@ impl Program {
         let scan_time = elements
             .iter()
             .map(|element| {
-                element.solid.as_ref().map_or_else(
-                    || element.events.iter().map(Event::seconds).sum(),
-                    super::solids::Onepul::seconds,
-                )
+                if let Some(solid) = &element.solid {
+                    solid.seconds() + startup.receiver.acquire as f64 / CLOCK
+                } else {
+                    let implicit = if element.has_explicit_acquisition() {
+                        0
+                    } else {
+                        startup.receiver.acquire + startup.receiver.alfa
+                    };
+                    element.events.iter().map(Event::seconds).sum::<f64>() + implicit as f64 / CLOCK
+                }
             })
-            .sum::<f64>()
-            + f64::from(count) * params.number("at").unwrap_or_default();
+            .sum::<f64>();
         let timeout = Duration::from_secs_f64(
             (120.0 + f64::from(scan.nt) * scan_time).clamp(120.0, 86_400.0),
         )
@@ -271,9 +276,10 @@ fn scan_words(
             .extend(solid.native_instructions(node, &startup.receiver, number)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
-        let acquiring_with_rf = scan_events(startup, node, &mut fifo, element, scan.nt)?;
+        let acquiring_with_rf = scan_events(startup, node, &mut fifo, element, scan.nt, number)?;
         if node != "lock1" {
             match node {
+                _ if element.has_explicit_acquisition() => {}
                 "rf1" => {
                     fifo.pending.extend([0x0802_f000, 0x0801_0000]);
                     fifo.delay(startup.receiver.acquire + startup.receiver.alfa);
@@ -337,6 +343,7 @@ fn scan_events(
     fifo: &mut Fifo,
     element: &Element,
     scans: u32,
+    number: u32,
 ) -> Result<bool> {
     let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
@@ -354,6 +361,8 @@ fn scan_events(
         channel,
         rf_gates,
         scans,
+        number,
+        sampled: false,
         running: None,
     };
     compiler.emit(fifo, &element.events)?;
@@ -362,7 +371,12 @@ fn scan_events(
             running.through_acquisition,
             "Unclosed 400-MR decoupling program"
         );
-        let ticks = running.ticks + startup.receiver.acquire + startup.receiver.alfa;
+        let ticks = running.ticks
+            + if element.has_explicit_acquisition() {
+                0
+            } else {
+                startup.receiver.acquire + startup.receiver.alfa
+            };
         running.waveform.stop(fifo, ticks, 0x0803_e03e, 0x0802_e000);
         return Ok(true);
     }
@@ -381,6 +395,8 @@ struct Timeline<'a> {
     channel: Option<usize>,
     rf_gates: [[u32; 2]; 2],
     scans: u32,
+    number: u32,
+    sampled: bool,
     running: Option<RunningProgram>,
 }
 
@@ -402,7 +418,10 @@ impl Timeline<'_> {
                         fifo.code
                             .extend([0xacd0_0084, (ticks >> 32) as u32, ticks as u32]);
                     }
-                    if self.node != "lock1" {
+                    // NVPSG leaves lock's offset at zero because it has no FIFO timing.
+                    // The A32 interpreter still needs to reach the word after ENDNVLOOP
+                    // if a runtime count allows it to skip the loop.
+                    if self.node != "lock1" || loop_.repetitions[0] == 0 {
                         fifo.code[start + 3] = length as u32;
                     }
                     fifo.code.extend([0xacd0_0083, 0, loop_.counter]);
@@ -456,8 +475,23 @@ impl Timeline<'_> {
         Ok(())
     }
 
-    fn emit_timed(&self, fifo: &mut Fifo, event: &Event) -> Result<()> {
+    fn emit_timed(&mut self, fifo: &mut Fifo, event: &Event) -> Result<()> {
         match *event {
+            Event::StartAcquisition(ticks) if self.channel == Some(0) => {
+                fifo.pending.extend([0x0802_f000, 0x0801_0000]);
+                fifo.delay(ticks);
+            }
+            Event::StartAcquisition(ticks) if self.node == "ddr1" => {
+                self.startup.receiver.begin(fifo, self.number, ticks);
+            }
+            Event::Acquire(ticks) if self.node == "ddr1" => {
+                self.startup
+                    .receiver
+                    .explicit_segment(fifo, ticks, !self.sampled);
+                self.sampled = true;
+            }
+            Event::EndAcquisition if self.channel == Some(0) => fifo.pending.push(0x0801_0010),
+            Event::EndAcquisition if self.node == "ddr1" => self.startup.receiver.end(fifo),
             Event::CoarsePower {
                 channel: target,
                 power,

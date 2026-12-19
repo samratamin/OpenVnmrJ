@@ -901,6 +901,19 @@ impl Receiver {
     }
 
     pub fn sample(&self, fifo: &mut Fifo, index: u32, delay: u64, explicit: bool) {
+        self.begin(fifo, index, delay);
+        if explicit {
+            self.explicit_segment(fifo, self.acquire, true);
+        } else {
+            fifo.pending.push(0x0800_9009);
+            fifo.flush();
+            fifo.code.extend([SETACQ_DDR, 1]);
+            fifo.delay(self.acquire);
+        }
+        self.end(fifo);
+    }
+
+    pub fn begin(&self, fifo: &mut Fifo, index: u32, delay: u64) {
         fifo.flush();
         fifo.code
             .extend([NEXTSCANDDR, 9, index, 0, 0x42, MIN_DELAY as u32]);
@@ -909,14 +922,19 @@ impl Receiver {
         fifo.pending
             .extend([0x0804_7000, DURATION | (160 - 4), 0x0800_9009]);
         fifo.delay(delay - 160);
-        fifo.pending
-            .push(if explicit { 0x0800_1001 } else { 0x0800_9009 });
-        fifo.flush();
-        fifo.code.extend([SETACQ_DDR, 1]);
-        fifo.delay(self.acquire);
-        if explicit {
-            fifo.pending.push(0x0800_1000);
+    }
+
+    pub fn explicit_segment(&self, fifo: &mut Fifo, ticks: u64, first: bool) {
+        fifo.pending.push(0x0800_1001);
+        if first {
+            fifo.flush();
+            fifo.code.extend([SETACQ_DDR, 1]);
         }
+        fifo.delay(ticks);
+        fifo.pending.push(0x0800_1000);
+    }
+
+    pub fn end(&self, fifo: &mut Fifo) {
         fifo.pending.push(0x0800_d000);
     }
 }

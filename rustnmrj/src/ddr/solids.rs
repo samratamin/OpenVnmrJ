@@ -12,6 +12,8 @@ mod depth;
 mod exsy;
 #[path = "solids/ramp.rs"]
 mod ramp;
+#[path = "solids/wise.rs"]
+mod wise;
 use ramp::Ramp;
 
 const RT_TABLE: u32 = 0xacd0_0081;
@@ -52,6 +54,7 @@ pub(super) const PARAMETERS: &[&str] = &[
     "t2Xecho",
     "aHmix",
     "tXmix",
+    "tHmix",
     "rd",
     "ad",
 ];
@@ -70,6 +73,7 @@ pub(super) struct Onepul {
     echo: Option<Echo>,
     contact: Option<Contact>,
     exsy: Option<exsy::Exsy>,
+    wise: Option<wise::Wise>,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
@@ -125,7 +129,7 @@ impl Onepul {
         Self::read_for_scan(params, None)
     }
 
-    pub fn read_exsy(
+    pub fn read_indirect(
         params: &Parameters,
         evolution: f64,
         maximum: f64,
@@ -134,7 +138,7 @@ impl Onepul {
         Self::read_for_scan(params, Some((evolution, maximum, quadrature)))
     }
 
-    fn read_for_scan(params: &Parameters, exsy: Option<(f64, f64, bool)>) -> Result<Self> {
+    fn read_for_scan(params: &Parameters, indirect: Option<(f64, f64, bool)>) -> Result<Self> {
         ensure!(
             params.text("tn") == Some("C13")
                 && params.text("dn") == Some("H1")
@@ -184,8 +188,10 @@ impl Onepul {
         let phases = std::array::from_fn(|index| signs[index / 8] * multipliers[index % 8] * angle);
         let d1 = bounded("d1", 0.0, 600.0)?;
         let sequence = params.text("seqfil");
-        let cross_polarization =
-            matches!(sequence, Some("tancpx" | "tancpxecho" | "tancpxhahnecho"));
+        let cross_polarization = matches!(
+            sequence,
+            Some("tancpx" | "tancpxecho" | "tancpxhahnecho" | "wisetancp2d")
+        );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
         let (observe_power, observe_width) = if cross_polarization {
@@ -267,30 +273,42 @@ impl Onepul {
             None
         };
         let mut off = d1 + 4e-6;
-        let exsy = if let Some((evolution, maximum, quadrature)) = exsy {
-            let mixing = seconds("tXmix", 0.0, 600.0)?;
-            let proton_mix = bounded("aHmix", 0.0, 4095.0)?;
-            tx += 2.0 * observe_width + maximum;
-            off += mixing;
-            // The solidspack duty calculation counts the mixing delay as off.
-            // Count the actual CW gate window as well when mixing uses proton RF.
-            if proton_mix > 0.0 {
-                let duty = duty_percent(tx + mixing, off - mixing);
-                ensure!(
-                    duty <= 10.0,
-                    "400-MR EXSY RF duty with the proton mixing gate on is {duty:.2}%, above 10%"
-                );
+        let mut exsy = None;
+        let mut wise = None;
+        if let Some((evolution, maximum, quadrature)) = indirect {
+            if sequence == Some("wisetancp2d") {
+                let mixing = seconds("tHmix", 0.0, 600.0)?;
+                tx += 2.0 * seconds("pwH90", 0.05e-6, 100e-6)?;
+                // Check each scan with its own RF-off interval.
+                off += evolution + mixing;
+                wise = Some(wise::Wise {
+                    evolution: delay_ticks(evolution),
+                    mixing: delay_ticks(mixing),
+                    quadrature,
+                });
+            } else {
+                let mixing = seconds("tXmix", 0.0, 600.0)?;
+                let proton_mix = bounded("aHmix", 0.0, 4095.0)?;
+                tx += 2.0 * observe_width + maximum;
+                off += mixing;
+                // The solidspack duty calculation counts the mixing delay as off.
+                // Count the actual CW gate window as well when mixing uses proton RF.
+                if proton_mix > 0.0 {
+                    let duty = duty_percent(tx + mixing, off - mixing);
+                    ensure!(
+                        duty <= 10.0,
+                        "400-MR EXSY RF duty with the proton mixing gate on is {duty:.2}%, above 10%"
+                    );
+                }
+                exsy = Some(exsy::Exsy {
+                    evolution: delay_ticks(evolution),
+                    mixing: delay_ticks(mixing),
+                    proton_mix_power: (proton_mix > 0.0)
+                        .then_some((proton_mix * (65535.0 / 4095.0)) as u32),
+                    quadrature,
+                });
             }
-            Some(exsy::Exsy {
-                evolution: delay_ticks(evolution),
-                mixing: delay_ticks(mixing),
-                proton_mix_power: (proton_mix > 0.0)
-                    .then_some((proton_mix * (65535.0 / 4095.0)) as u32),
-                quadrature,
-            })
-        } else {
-            None
-        };
+        }
         let depth = if sequence == Some("onepuldpth") {
             let width = seconds("pwX180", 0.0, 100e-6)?;
             ensure!(
@@ -320,6 +338,7 @@ impl Onepul {
             echo,
             contact,
             exsy,
+            wise,
             contact_trigger,
             depth,
             quadrupole_echo,
@@ -343,6 +362,13 @@ impl Onepul {
             + self.exsy.as_ref().map_or(0, |exsy| {
                 2 * self.observe_width + exsy.evolution + exsy.mixing
             })
+            + self
+                .wise
+                .as_ref()
+                .zip(self.contact.as_ref())
+                .map_or(0, |(wise, contact)| {
+                    2 * contact.proton_width + wise.evolution + wise.mixing
+                })
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.receiver_delay
             + self.acquisition_delay) as f64
@@ -437,7 +463,12 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            self.emit_contact(&mut fifo, node, contact, receive)?;
+            if let Some(wise) = &self.wise {
+                wise.prepare(self, &mut fifo, node, contact);
+                self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
+            } else {
+                self.emit_contact(&mut fifo, node, contact, receive)?;
+            }
             fifo.flush();
             return Ok(fifo.code);
         }
@@ -548,13 +579,24 @@ impl Onepul {
         }
         fifo.flush();
         binary_table(fifo, 2, 0b1111);
+        self.finish_contact(fifo, node, contact, [1, 2], receive)
+    }
+
+    fn finish_contact(
+        &self,
+        fifo: &mut Fifo,
+        node: &str,
+        contact: &Contact,
+        [observe_table, proton_table]: [u32; 2],
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
         match node {
             "rf1" => {
                 if self.contact_trigger {
                     fifo.code.extend([SPARE_LINE, 9]);
                 }
                 fifo.pending.push(0x0802_9029);
-                observe_phase(fifo, 1);
+                observe_phase(fifo, observe_table);
                 self.contact_pulse(fifo, contact, self.observe_power, true);
                 fifo.pending.extend([0x0800_6000, 0x0802_9029]);
                 if let Some(echo) = &self.echo {
@@ -567,9 +609,9 @@ impl Onepul {
                 self.observe_acquire(fifo);
             }
             "rf2" => {
-                observe_phase(fifo, 2);
+                observe_phase(fifo, proton_table);
                 fifo.pending.push(0x0802_8028);
-                observe_phase(fifo, 2);
+                observe_phase(fifo, proton_table);
                 self.contact_pulse(fifo, contact, contact.proton_power, false);
                 fifo.pending.extend([0x0800_6000, 0x0802_8028]);
                 self.program_decoupler(fifo);

@@ -78,7 +78,7 @@ impl Cpmg {
             Event::Loop(HardwareLoop {
                 count: Self::COUNT,
                 counter: 94,
-                repetitions: self.count,
+                repetitions: [self.count; 2],
                 body_ticks: 2 * self.gap + 2 * self.recovery + self.pulse,
                 body: vec![
                     Event::Delay(self.gap),

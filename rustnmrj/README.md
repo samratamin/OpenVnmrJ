@@ -170,8 +170,10 @@ in the new acquisition's parameter copy.
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
   Those 2D programs also support the Chempack CPMG preparation block.
-  Gradient-selected H1/C13 `gHSQC` supports paired phases, the saved
-  TANGO option, and programmable C13 decoupling during acquisition.
+  H1/C13 `HSQC` and `gHSQC` support paired phases and programmable C13
+  decoupling during acquisition. Both support TANGO preparation.
+  Phase-sensitive `HSQC` also supports BIRD preparation without solvent
+  saturation.
   Solvent saturation, WET, and shaped or rotor-synchronized gradients need
   additional support. Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
@@ -189,10 +191,14 @@ in the new acquisition's parameter copy.
   control with `zgradpulse` and `rgradient('z',...)`.
   Supported real-time instructions include table and receiver phase
   assignment, integer phase arithmetic, `initval`, and the firmware
-  `loop`, `rlloop`, and `starthardloop` operations with known positive
-  counts. `obsprgon`, `decprgon`, `spinlock`, and `decspinlock` use the
-  installed DEC waveform and saved RF settings. RF2 acquisition decoupling supports `dm='nny'`
-  or `dm='nns'` with a supported `dmm` and the saved `dmf` and `dres`.
+  `loop`, `rlloop`, and `starthardloop` operations with bounded runtime
+  counts. Loops running concurrently with programmed RF require at least
+  one iteration on every scan. Explicit `startacq`, `acquire`, and
+  `endacq` can collect the saved sample count over contiguous segments
+  at the saved sweep width. `obsprgon`, `decprgon`, `spinlock`, and
+  `decspinlock` use the installed DEC waveform and saved RF settings.
+  RF2 acquisition decoupling supports `dm='nny'` or `dm='nns'` with a
+  supported `dmm` and the saved `dmf` and `dres`.
   A saved paired 2D experiment runs its C pulse sequence for
   each indirect delay and phase value. The module has an instruction
   budget, constrained memory, and no filesystem or network imports.
@@ -204,7 +210,9 @@ in the new acquisition's parameter copy.
   contact power, ramp direction, width, and duration from the saved
   experiment. Solid-state `exsy2d` supports States phase pairing,
   TPPM or SPINAL during F1 evolution and acquisition, and optional
-  proton irradiation during mixing. The compiler checks RF amplitude
+  proton irradiation during mixing. `wisetancp2d` supports proton
+  wideline evolution, States phase pairing, the saved proton mixing delay
+  and carbon CP readout with TPPM or SPINAL. The compiler checks RF amplitude
   limits and enforces the 10% duty-cycle limit, including the EXSY
   proton mixing interval when that RF gate is on.
 

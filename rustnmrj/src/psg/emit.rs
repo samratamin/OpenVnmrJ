@@ -168,6 +168,9 @@ impl PsgParameters {
                             | custom::Event::PhaseCode(_)
                             | custom::Event::LoopBegin { .. }
                             | custom::Event::LoopEnd
+                            | custom::Event::StartAcquisition(_)
+                            | custom::Event::Acquire { .. }
+                            | custom::Event::EndAcquisition
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
                             | custom::Event::Spinlock { .. }

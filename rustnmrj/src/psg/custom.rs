@@ -74,9 +74,15 @@ pub(crate) enum Event {
     LoopBegin {
         count: u32,
         counter: u32,
-        repetitions: u32,
+        repetitions: [u32; 2],
     },
     LoopEnd,
+    StartAcquisition(f64),
+    Acquire {
+        points: f64,
+        dwell: f64,
+    },
+    EndAcquisition,
     ProgramStart {
         channel: usize,
         name: String,
@@ -837,6 +843,9 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::PhaseCode(_)
             | Event::LoopBegin { .. }
             | Event::LoopEnd
+            | Event::StartAcquisition(_)
+            | Event::Acquire { .. }
+            | Event::EndAcquisition
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
             | Event::Spinlock { .. }

@@ -189,7 +189,9 @@ impl Program {
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
-                known_registers: BTreeMap::new(),
+                registers: BTreeMap::new(),
+                initial_values: BTreeMap::new(),
+                receiver_modified: false,
                 hardware_loops: Vec::new(),
                 events: Vec::new(),
                 limits: StoreLimitsBuilder::new()
@@ -207,6 +209,9 @@ impl Program {
         linker.func_wrap("psg", "number", number)?;
         linker.func_wrap("psg", "text", string)?;
         linker.func_wrap("psg", "status", status)?;
+        linker.func_wrap("psg", "startacq", startacq)?;
+        linker.func_wrap("psg", "acquire", acquire)?;
+        linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
         linker.func_wrap("psg", "program_start", program_start)?;
@@ -245,6 +250,18 @@ impl Program {
     }
 }
 
+#[path = "register.rs"]
+mod register;
+use register::Bounds;
+
+struct ActiveLoop {
+    count: i32,
+    counter: i32,
+    may_skip: bool,
+    initialized: BTreeSet<i32>,
+    protected: BTreeSet<i32>,
+}
+
 struct State<'a> {
     params: &'a Parameters,
     d1: f64,
@@ -253,15 +270,17 @@ struct State<'a> {
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
-    known_registers: BTreeMap<i32, i32>,
-    hardware_loops: Vec<(i32, i32)>,
+    registers: BTreeMap<i32, Bounds>,
+    initial_values: BTreeMap<i32, i32>,
+    receiver_modified: bool,
+    hardware_loops: Vec<ActiveLoop>,
     events: Vec<Event>,
     limits: StoreLimits,
 }
 
 struct PhaseTable {
     phases: Vec<u32>,
-    written: bool,
+    written: Option<usize>,
 }
 
 fn table_index(table: i32) -> Result<u32, Error> {
@@ -304,7 +323,7 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
         index,
         PhaseTable {
             phases,
-            written: false,
+            written: None,
         },
     );
     Ok(())
@@ -326,7 +345,8 @@ fn table_element(
         ));
     }
     state.check_loop_write(destination)?;
-    state.known_registers.remove(&destination);
+    let scope = state.hardware_loops.iter().position(|frame| frame.may_skip);
+    state.registers.remove(&destination);
     let table = state
         .tables
         .get_mut(&name)
@@ -334,7 +354,7 @@ fn table_element(
     const RT_TABLE: u32 = 0xacd0_0081;
     const TASSIGN: u32 = 0xacd0_007f;
     let mut words = Vec::new();
-    if !table.written {
+    if table.written.is_none() {
         let length = table.phases.len() as u32;
         let packed = length > 1 && table.phases.iter().all(|&phase| phase <= 1);
         let payload = if packed { length.div_ceil(32) } else { length };
@@ -359,20 +379,26 @@ fn table_element(
         } else {
             words.extend_from_slice(&table.phases);
         }
-        table.written = true;
+        table.written = Some(scope.map_or(0, |level| level + 1));
     }
     words.extend([TASSIGN, name, index as u32, destination as u32]);
+    if state.hardware_loops.is_empty() {
+        let lo = table.phases.iter().copied().min().unwrap_or_default() as i32;
+        let hi = table.phases.iter().copied().max().unwrap_or_default() as i32;
+        state.registers.insert(destination, Bounds(lo, hi));
+    }
+    state.receiver_modified |= destination == 13;
     state.active_phases.insert(destination);
     state.emit(Event::PhaseCode(words))
 }
 
 impl State<'_> {
     fn check_loop_write(&self, register: i32) -> Result<(), Error> {
-        if self
-            .hardware_loops
-            .iter()
-            .any(|&(count, counter)| register == count || register == counter)
-        {
+        if self.hardware_loops.iter().any(|frame| {
+            register == frame.count
+                || register == frame.counter
+                || frame.protected.contains(&register)
+        }) {
             return Err(Error::new(
                 "C PSG cannot modify an active hardware loop count or counter",
             ));
@@ -380,11 +406,32 @@ impl State<'_> {
         Ok(())
     }
 
-    fn register_value(&self, register: i32) -> Option<i32> {
-        match register {
-            26..=29 => Some(register - 26),
-            _ => self.known_registers.get(&register).copied(),
+    fn bounds(&self, register: i32) -> Bounds {
+        if let Some(bounds) = self.registers.get(&register) {
+            return *bounds;
         }
+        match register {
+            2 | 9 => self.transient_bounds(),
+            // NEXTSCAN copies the unmasked phase-cycle index into oph.
+            13 if !self.receiver_modified => self.transient_bounds(),
+            23 => Bounds(
+                0,
+                self.params
+                    .number("ni")
+                    .map_or(0, |ni| (ni as i32).saturating_sub(1).max(0)),
+            ),
+            26..=29 => Bounds::exact(register - 26),
+            _ => Bounds::ALL,
+        }
+    }
+
+    fn transient_bounds(&self) -> Bounds {
+        Bounds(
+            0,
+            self.params
+                .number("nt")
+                .map_or(i32::MAX, |nt| (nt as i32).saturating_sub(1).max(0)),
+        )
     }
 
     fn emit(&mut self, event: Event) -> Result<(), Error> {
@@ -476,6 +523,7 @@ fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {
 fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Result<i32, Error> {
     let state = caller.data_mut();
     if !(PHASE_VARS.contains(&counter) || counter == 94)
+        || !(matches!(count, 2 | 9 | 13 | 23 | 26..=29) || state.active_phases.contains(&count))
         || counter == count
         || state.hardware_loops.len() == 10
     {
@@ -484,33 +532,86 @@ fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Re
         ));
     }
     state.check_loop_write(counter)?;
-    let repetitions = state
-        .register_value(count)
-        .filter(|repetitions| (0..=65_535).contains(repetitions))
-        .ok_or_else(|| {
-            Error::new("Hardware loop count must be a known positive VNMR register value")
-        })?;
-    state.hardware_loops.push((count, counter));
+    let Bounds(lo, hi) = state.bounds(count);
+    if hi == i32::MAX {
+        return Err(Error::new(
+            "400-MR hardware loop count needs a bounded runtime register",
+        ));
+    }
+    let repetitions = [lo.max(0) as u32, hi.max(0) as u32];
+    for parent in &mut state.hardware_loops {
+        parent.protected.insert(count);
+    }
+    let nominal = match count {
+        26..=29 => count - 26,
+        _ => state
+            .initial_values
+            .get(&count)
+            .copied()
+            .unwrap_or_default(),
+    };
+    state.hardware_loops.push(ActiveLoop {
+        count,
+        counter,
+        may_skip: repetitions[0] == 0,
+        initialized: state.active_phases.clone(),
+        protected: BTreeSet::new(),
+    });
     state.active_phases.insert(counter);
-    state.known_registers.remove(&counter);
+    state
+        .registers
+        .insert(counter, Bounds(0, hi.saturating_sub(1).max(0)));
     state.emit(Event::LoopBegin {
         count: count as u32,
         counter: counter as u32,
-        repetitions: repetitions as u32,
+        repetitions,
     })?;
-    Ok(repetitions.max(1))
+    Ok(nominal.max(1))
 }
 
 fn loop_end(mut caller: Caller<'_, State<'_>>, counter: i32) -> Result<(), Error> {
     let state = caller.data_mut();
-    if !state
+    let Some(frame) = state
         .hardware_loops
         .pop()
-        .is_some_and(|(_, expected)| expected == counter)
-    {
+        .filter(|frame| frame.counter == counter)
+    else {
         return Err(Error::new("Mismatched C PSG hardware loop end"));
+    };
+    state.registers.remove(&counter);
+    if frame.may_skip {
+        state
+            .active_phases
+            .retain(|phase| frame.initialized.contains(phase));
+        for table in state.tables.values_mut() {
+            if table.written == Some(state.hardware_loops.len() + 1) {
+                table.written = None;
+            }
+        }
     }
     state.emit(Event::LoopEnd)
+}
+
+fn startacq(mut caller: Caller<'_, State<'_>>, delay: f64) -> Result<(), Error> {
+    validate_time(delay, 1.0, "startacq delay").map_err(|error| Error::new(error.to_string()))?;
+    caller.data_mut().emit(Event::StartAcquisition(delay))
+}
+
+fn acquire(mut caller: Caller<'_, State<'_>>, points: f64, dwell: f64) -> Result<(), Error> {
+    if !(2.0..=8_388_608.0).contains(&points)
+        || points % 2.0 != 0.0
+        || !(0.0..=1.0).contains(&dwell)
+        || dwell == 0.0
+    {
+        return Err(Error::new(
+            "C PSG acquire needs an even sample count and a positive dwell",
+        ));
+    }
+    caller.data_mut().emit(Event::Acquire { points, dwell })
+}
+
+fn endacq(mut caller: Caller<'_, State<'_>>) -> Result<(), Error> {
+    caller.data_mut().emit(Event::EndAcquisition)
 }
 
 fn program_start(
@@ -663,13 +764,13 @@ fn real_time(
     }
     let words = match operation {
         2 | 3 if destination == left => vec![0xacd0_0064, operation as u32, left as u32],
-        20 | 21 | 23 | 24 => vec![
+        20..=24 => vec![
             0xacd0_0065,
             operation as u32,
             left as u32,
             destination as u32,
         ],
-        30 | 31 if read(right) => vec![
+        30..=34 if read(right) => vec![
             0xacd0_0066,
             operation as u32,
             left as u32,
@@ -680,24 +781,25 @@ fn real_time(
     };
     let state = caller.data_mut();
     state.check_loop_write(destination)?;
-    let left = state.register_value(left);
-    let right = state.register_value(right);
-    let known = left.and_then(|left| match operation {
-        2 => left.checked_add(1),
-        3 => left.checked_sub(1),
-        20 => Some(left),
-        21 => Some(left & 1),
-        23 => Some(left / 2),
-        24 => left.checked_mul(2),
-        30 => left.checked_add(right?),
-        31 => left.checked_sub(right?),
-        _ => None,
-    });
-    if let Some(known) = known.filter(|_| state.hardware_loops.is_empty()) {
-        state.known_registers.insert(destination, known);
-    } else {
-        state.known_registers.remove(&destination);
+    let left = state.bounds(left);
+    let right = state.bounds(right);
+    if (operation == 33 && right.0 <= 0 && right.1 >= 0)
+        || (operation == 33 && left.0 == i32::MIN && right.0 <= -1 && right.1 >= -1)
+        || (operation == 34 && right.0 < 1)
+    {
+        return Err(Error::new(
+            "400-MR real-time division or modulus has an unsafe divisor",
+        ));
     }
+    if let Some(bounds) = left
+        .arithmetic(operation, right)
+        .filter(|_| state.hardware_loops.is_empty())
+    {
+        state.registers.insert(destination, bounds);
+    } else {
+        state.registers.remove(&destination);
+    }
+    state.receiver_modified |= destination == 13;
     state.active_phases.insert(destination);
     state.emit(Event::PhaseCode(words))
 }
@@ -717,7 +819,10 @@ fn initial_phase(
     if !state.hardware_loops.is_empty() {
         return Err(Error::new("C PSG initval() must be outside hardware loops"));
     }
-    state.known_registers.insert(variable, value as i32);
+    state.initial_values.insert(variable, value as i32);
+    state
+        .registers
+        .insert(variable, Bounds::exact(value as i32));
     state.active_phases.insert(variable);
     state.emit(Event::InitialPhase {
         register: variable as usize,

@@ -15,6 +15,9 @@ HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
+HOST("startacq") void psg_startacq(double delay);
+HOST("acquire") void psg_acquire(double points, double dwell);
+HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
 HOST("fine_power") void psg_fine_power(int channel, double amplitude);
 HOST("coarse_power") void psg_coarse_power(int channel, double power);
@@ -50,6 +53,10 @@ void assign(codeint source, codeint destination) { psg_rt(20, source, 0, destina
 void add(codeint left, codeint right, codeint destination) { psg_rt(30, left, right, destination); }
 void sub(codeint left, codeint right, codeint destination) { psg_rt(31, left, right, destination); }
 void mod2(codeint source, codeint destination) { psg_rt(21, source, 0, destination); }
+void mod4(codeint source, codeint destination) { psg_rt(22, source, 0, destination); }
+void mult(codeint left, codeint right, codeint destination) { psg_rt(32, left, right, destination); }
+void divn(codeint left, codeint right, codeint destination) { psg_rt(33, left, right, destination); }
+void modn(codeint left, codeint right, codeint destination) { psg_rt(34, left, right, destination); }
 void dbl(codeint source, codeint destination) { psg_rt(24, source, 0, destination); }
 void hlv(codeint source, codeint destination) { psg_rt(23, source, 0, destination); }
 void incr(codeint variable) { psg_rt(2, variable, 0, variable); }
@@ -88,6 +95,9 @@ void xmtroff(void) { psg_transmit_gate(0, 0); }
 void decon(void) { psg_transmit_gate(1, 1); }
 void decoff(void) { psg_transmit_gate(1, 0); }
 void status(int block) { psg_status(block); }
+void startacq(double delay) { psg_startacq(delay); }
+void acquire(double points, double dwell) { psg_acquire(points, dwell); }
+void endacq(void) { psg_endacq(); }
 void delay(double seconds) { psg_delay(seconds); }
 void hsdelay(double seconds) { delay(seconds); }
 void obspwrf(double amplitude) { psg_fine_power(0, amplitude); }

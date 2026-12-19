@@ -882,6 +882,8 @@ mod tests {
             "psglib/hostprogloop.c",
             "psglib/hostprog2d.c",
             "psglib/hostspinlock.c",
+            "psglib/hostrtacq.c",
+            "psglib/hostwinacq.c",
             "shapelib/waltz16.DEC",
             "shapelib/MRMod.DEC",
             "shapelib/MRExcite.RF",
@@ -899,6 +901,8 @@ mod tests {
             "400mr-noesy-zq.par",
             "400mr-noesy-cpmg.par",
             "400mr-ghsqc.par",
+            "400mr-hsqc.par",
+            "400mr-wise.par",
             "400mr-ghsqc-tango.par",
             "400mr-ssecho1d.par",
             "400mr-onepuldpth.par",
@@ -937,6 +941,8 @@ mod tests {
                     "400mr-hostprogloop.par",
                     "400mr-hostprog2d.par",
                     "400mr-hostspinlock.par",
+                    "400mr-hostrtacq.par",
+                    "400mr-hostwinacq.par",
                 ]
             });
         for case in fixtures.into_iter().chain(with_c) {
@@ -957,9 +963,10 @@ mod tests {
                 assert_eq!(records.len(), native.controllers[&node].len());
                 for (expected, actual) in records.iter().zip(&native.controllers[&node]) {
                     let prefix = format!("{case} {node} {}:{}", expected.kind, expected.number);
-                    assert_eq!(expected.bytes.len(), actual.bytes.len(), "{prefix}");
-                    for (index, (left, right)) in expected
-                        .bytes
+                    let mut expected_bytes = expected.bytes.clone();
+                    super::super::adjust_original_zero_loop(case, &node, &mut expected_bytes);
+                    assert_eq!(expected_bytes.len(), actual.bytes.len(), "{prefix}");
+                    for (index, (left, right)) in expected_bytes
                         .as_chunks::<4>()
                         .0
                         .iter()
@@ -1117,6 +1124,67 @@ mod tests {
             format!("{error:#}").contains("coarse power 20 is outside -16 to 19"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn rejects_unbounded_rf_loop_and_invalid_explicit_sampling_before_download() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "shapelib/waltz16.DEC",
+            "psglib/hostrtacq.c",
+        ] {
+            let target = work.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let path = fixture("400mr-hostrtacq.par/procpar");
+        let source = work.path().join("psglib/hostrtacq.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (before, after, expected) in [
+            ("incr(v1);", "", "positive count on every scan"),
+            (
+                "mod2(ct, v1);",
+                "sub(three, oph, v1);",
+                "positive count on every scan",
+            ),
+            ("incr(v1);", "divn(one, v1, v1);", "unsafe divisor"),
+            ("delay(25e-6);", "startacq(4e-6);", "outside hardware loops"),
+            (
+                "acquire(np, 1.0/sw);",
+                "acquire(np, 1.01/sw);",
+                "dwell must match 1/sw",
+            ),
+            (
+                "acquire(np, 1.0/sw);",
+                "acquire(np / 2.0, 1.0/sw);",
+                "collect all saved points",
+            ),
+            (
+                "endacq();",
+                "delay(5e-6); endacq();",
+                "segments must be contiguous",
+            ),
+        ] {
+            let changed = original.replace(before, after);
+            assert_ne!(changed, original);
+            std::fs::write(&source, changed).unwrap();
+            let error = Program::from_mr_site(
+                &path,
+                work.path(),
+                &work.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid explicit acquisition must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
