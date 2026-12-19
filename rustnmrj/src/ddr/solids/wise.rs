@@ -13,7 +13,7 @@ impl Wise {
     pub(super) fn prepare(&self, scan: &Onepul, fifo: &mut Fifo, node: &str, contact: &Contact) {
         table(fifo, 5, &[0, 2, 1, 3]);
         fifo.code.extend([TASSIGN, 5, CTSS, PHASE_OPH]);
-        binary_table(fifo, 3, 0b1100);
+        binary_table(fifo, 3, 4, 0b1100);
         if node == "rf1" {
             observe_phase(fifo, 3);
         }
@@ -74,6 +74,6 @@ impl Wise {
             fifo.delay(after);
         }
         fifo.flush();
-        binary_table(fifo, 4, 0b1111);
+        binary_table(fifo, 4, 4, 0b1111);
     }
 }

@@ -99,6 +99,8 @@ The compatibility test for the legacy bundle inspection command uses
   `400mr-wise.par` uses the original stock `wisetancp2d.c` in paired
   acquisition mode with a proton tangent ramp and SPINAL. The simulator
   checks the six controller downloads, F1 processing, and running abort.
+  `400mr-tancpxt1.par` checks ramped CP inversion recovery across three
+  saved `d2` values and preservation of the recovery array in the FID.
 - `400mr-ghsqc.par` verifies H1/C13 pulse alignment, opposite
   decoding gradients, and acquisition decoupling that advances its
   waveform phase between scans. `400mr-noesy-cpmg.par` exercises the

@@ -212,9 +212,11 @@ in the new acquisition's parameter copy.
   TPPM or SPINAL during F1 evolution and acquisition, and optional
   proton irradiation during mixing. `wisetancp2d` supports proton
   wideline evolution, States phase pairing, the saved proton mixing delay
-  and carbon CP readout with TPPM or SPINAL. The compiler checks RF amplitude
-  limits and enforces the 10% duty-cycle limit, including the EXSY
-  proton mixing interval when that RF gate is on.
+  and carbon CP readout with TPPM or SPINAL. `tancpxt1` uses the two
+  carbon pulses and the saved recovery delay or `d2` array for CP inversion
+  recovery. The compiler checks RF amplitude limits and enforces the 10%
+  duty-cycle limit, including the EXSY proton mixing interval when that RF
+  gate is on.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline. This path covers the two-channel VARDDS

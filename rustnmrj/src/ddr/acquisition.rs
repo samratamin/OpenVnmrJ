@@ -1263,6 +1263,8 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-hsqc.par"),
             (0, ConsoleFamily::Mr, false, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, true, "400mr-wise.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxt1.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxt1.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
@@ -1331,7 +1333,7 @@ mod tests {
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
-                    "400mr-gcosy.par" => (1024, 3),
+                    "400mr-gcosy.par" | "400mr-tancpxt1.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
@@ -1748,8 +1750,16 @@ mod tests {
                 assert_eq!(dataset.params.number("d2acqret"), Some(0.000889));
                 assert_eq!(dataset.params.number("d2dwret"), Some(0.000444));
             }
+            if fixture_name == "400mr-tancpxt1.par" {
+                assert_eq!(
+                    dataset.params.values("d2").unwrap(),
+                    ["0.01", "0.04", "0.17"]
+                );
+            }
             if !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
+            }
+            if !abort && saved.number("ni").unwrap_or_default() >= 2.0 {
                 let spectrum = crate::two_d::transform(
                     &dataset,
                     &dataset.params,

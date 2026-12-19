@@ -20,6 +20,7 @@ pub(super) enum Sequence {
     Cosy(Cosy),
     Onepul,
     SolidIndirect(Indirect),
+    TancpxT1(Vec<f64>),
     Custom(Custom),
     Noesy(Noesy),
     Hsqc(Hsqc),
@@ -371,6 +372,30 @@ impl Sequence {
             Some("exsy2d" | "wisetancp2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?))
             }
+            Some("tancpxt1") => {
+                let delays = params.values("d2").context("Missing tancpxt1 d2")?;
+                ensure!(
+                    params.number("ni").unwrap_or_default() <= 1.0
+                        && matches!(
+                            (params.text("array").unwrap_or_default(), delays.len()),
+                            ("", 1) | ("d2", 2..=8192)
+                        ),
+                    "400-MR tancpxt1 accepts a single d2 or array='d2'"
+                );
+                let delays = delays
+                    .iter()
+                    .map(|delay| {
+                        let seconds: f64 =
+                            delay.parse().context("Invalid tancpxt1 recovery delay")?;
+                        ensure!(
+                            (0.0..=600.0).contains(&seconds),
+                            "tancpxt1 d2 outside 0–600 seconds"
+                        );
+                        Ok(seconds)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Self::TancpxT1(delays))
+            }
             Some("gHSQC" | "ghsqc") => Ok(Self::Hsqc(Hsqc::read(params, true)?)),
             Some("HSQC" | "hsqc") => Ok(Self::Hsqc(Hsqc::read(params, false)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
@@ -389,7 +414,10 @@ impl Sequence {
     }
 
     pub fn is_solid(&self) -> bool {
-        matches!(self, Self::Onepul | Self::SolidIndirect(_))
+        matches!(
+            self,
+            Self::Onepul | Self::SolidIndirect(_) | Self::TancpxT1(_)
+        )
     }
 
     pub fn count(&self) -> u32 {
@@ -402,6 +430,7 @@ impl Sequence {
             Self::Noesy(noesy) => noesy.plan.increments,
             Self::Hsqc(hsqc) => hsqc.plan.increments,
             Self::SolidIndirect(plan) => plan.increments,
+            Self::TancpxT1(delays) => delays.len() as u32,
             _ => 1,
         };
         increments * self.phases()
@@ -438,6 +467,10 @@ impl Sequence {
                 || element.events.iter().any(Event::requires_site)
                 || matches!(self, Self::Custom(_)) && !element.initial_phase.is_empty()),
             "Use --inspect-mr-site for this 400-MR sequence"
+        );
+        ensure!(
+            !matches!(self, Self::TancpxT1(_)),
+            "Use --inspect-mr-site for 400-MR CP inversion recovery"
         );
         Ok(())
     }
@@ -533,6 +566,16 @@ impl Sequence {
                 initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
+            Self::TancpxT1(delays) => {
+                for &delay in delays {
+                    elements.push(Element {
+                        events: Vec::new(),
+                        phase_code: Vec::new(),
+                        initial_phase: Vec::new(),
+                        solid: Some(Onepul::read_relaxation(params, delay)?),
+                    });
+                }
+            }
             Self::SolidIndirect(plan) => {
                 let maximum = plan.delay(plan.increments - 1);
                 for index in 0..plan.increments {

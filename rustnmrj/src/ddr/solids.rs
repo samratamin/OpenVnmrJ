@@ -12,6 +12,8 @@ mod depth;
 mod exsy;
 #[path = "solids/ramp.rs"]
 mod ramp;
+#[path = "solids/relaxation.rs"]
+mod relaxation;
 #[path = "solids/wise.rs"]
 mod wise;
 use ramp::Ramp;
@@ -74,6 +76,7 @@ pub(super) struct Onepul {
     contact: Option<Contact>,
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
+    relaxation: Option<relaxation::Relaxation>,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
@@ -108,9 +111,9 @@ fn table(fifo: &mut Fifo, index: u32, phases: &[u32]) {
     fifo.code.extend_from_slice(phases);
 }
 
-fn binary_table(fifo: &mut Fifo, index: u32, bits: u32) {
+fn binary_table(fifo: &mut Fifo, index: u32, size: u32, bits: u32) {
     fifo.code
-        .extend([RT_TABLE, 0x4000_0000 | index, 4, 0, 1, 0, 1, 8, bits]);
+        .extend([RT_TABLE, 0x4000_0000 | index, size, 0, 1, 0, 1, 8, bits]);
 }
 
 fn observe_phase(fifo: &mut Fifo, table: u32) {
@@ -126,7 +129,7 @@ fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
 
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
-        Self::read_for_scan(params, None)
+        Self::read_for_scan(params, None, None)
     }
 
     pub fn read_indirect(
@@ -135,10 +138,18 @@ impl Onepul {
         maximum: f64,
         quadrature: bool,
     ) -> Result<Self> {
-        Self::read_for_scan(params, Some((evolution, maximum, quadrature)))
+        Self::read_for_scan(params, Some((evolution, maximum, quadrature)), None)
     }
 
-    fn read_for_scan(params: &Parameters, indirect: Option<(f64, f64, bool)>) -> Result<Self> {
+    pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
+        Self::read_for_scan(params, None, Some(delay))
+    }
+
+    fn read_for_scan(
+        params: &Parameters,
+        indirect: Option<(f64, f64, bool)>,
+        relaxation: Option<f64>,
+    ) -> Result<Self> {
         ensure!(
             params.text("tn") == Some("C13")
                 && params.text("dn") == Some("H1")
@@ -190,7 +201,7 @@ impl Onepul {
         let sequence = params.text("seqfil");
         let cross_polarization = matches!(
             sequence,
-            Some("tancpx" | "tancpxecho" | "tancpxhahnecho" | "wisetancp2d")
+            Some("tancpx" | "tancpxecho" | "tancpxhahnecho" | "wisetancp2d" | "tancpxt1")
         );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
@@ -309,6 +320,18 @@ impl Onepul {
                 });
             }
         }
+        let relaxation = if let Some(delay) = relaxation {
+            let width = seconds("pwX90", 0.05e-6, 100e-6)?;
+            tx += 2.0 * width;
+            off += delay;
+            Some(relaxation::Relaxation {
+                delay: delay_ticks(delay),
+                width: delay_ticks(width),
+                power: power("aX90")?,
+            })
+        } else {
+            None
+        };
         let depth = if sequence == Some("onepuldpth") {
             let width = seconds("pwX180", 0.0, 100e-6)?;
             ensure!(
@@ -339,6 +362,7 @@ impl Onepul {
             contact,
             exsy,
             wise,
+            relaxation,
             contact_trigger,
             depth,
             quadrupole_echo,
@@ -369,6 +393,10 @@ impl Onepul {
                 .map_or(0, |(wise, contact)| {
                     2 * contact.proton_width + wise.evolution + wise.mixing
                 })
+            + self
+                .relaxation
+                .as_ref()
+                .map_or(0, |cycle| 2 * cycle.width + cycle.delay)
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.receiver_delay
             + self.acquisition_delay) as f64
@@ -525,7 +553,10 @@ impl Onepul {
         contact: &Contact,
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<()> {
-        let receiver_table = if self.echo.is_some() {
+        let receiver_table = if self.relaxation.is_some() {
+            table(fifo, 5, &[0, 2, 2, 0, 1, 3, 3, 1]);
+            5
+        } else if self.echo.is_some() {
             let phases: &[u32] = if self.contact_trigger {
                 &[2, 0, 1, 3, 0, 2, 3, 1]
             } else {
@@ -538,11 +569,17 @@ impl Onepul {
             3
         };
         fifo.code.extend([TASSIGN, receiver_table, CTSS, PHASE_OPH]);
-        binary_table(fifo, 1, 0b1100);
+        let (count, observe_bits, proton_bits, excite): (u32, u32, u32, &[u32]) =
+            if self.relaxation.is_some() {
+                (8, 0b1111_0000, 0b1111_1111, &[0, 2, 2, 0, 0, 2, 2, 0])
+            } else {
+                (4, 0b1100, 0b1111, &[0, 2, 0, 2])
+            };
+        binary_table(fifo, 1, count, observe_bits);
         if node == "rf1" {
             observe_phase(fifo, 1);
         }
-        table(fifo, 0, &[0, 2, 0, 2]);
+        table(fifo, 0, excite);
         match node {
             "rf1" => {
                 fifo.pending
@@ -578,7 +615,7 @@ impl Onepul {
             }
         }
         fifo.flush();
-        binary_table(fifo, 2, 0b1111);
+        binary_table(fifo, 2, count, proton_bits);
         self.finish_contact(fifo, node, contact, [1, 2], receive)
     }
 
@@ -606,6 +643,9 @@ impl Onepul {
                     }
                     self.observe_echo(fifo, echo, 3);
                 }
+                if let Some(cycle) = &self.relaxation {
+                    cycle.emit(self, fifo, node, observe_table);
+                }
                 self.observe_acquire(fifo);
             }
             "rf2" => {
@@ -614,15 +654,24 @@ impl Onepul {
                 observe_phase(fifo, proton_table);
                 self.contact_pulse(fifo, contact, contact.proton_power, false);
                 fifo.pending.extend([0x0800_6000, 0x0802_8028]);
+                if let Some(cycle) = &self.relaxation {
+                    cycle.emit(self, fifo, node, observe_table);
+                }
                 self.program_decoupler(fifo);
             }
             "lock1" => {
                 if let Some(echo) = &self.echo {
                     echo_table(fifo, 3, echo);
                 }
+                if let Some(cycle) = &self.relaxation {
+                    cycle.emit(self, fifo, node, observe_table);
+                }
             }
             _ => {
                 fifo.delay(contact.ticks);
+                if let Some(cycle) = &self.relaxation {
+                    cycle.emit(self, fifo, node, observe_table);
+                }
                 if let Some(echo) = &self.echo {
                     echo_table(fifo, 3, echo);
                     fifo.delay(echo.before);

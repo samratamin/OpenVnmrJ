@@ -903,6 +903,7 @@ mod tests {
             "400mr-ghsqc.par",
             "400mr-hsqc.par",
             "400mr-wise.par",
+            "400mr-tancpxt1.par",
             "400mr-ghsqc-tango.par",
             "400mr-ssecho1d.par",
             "400mr-onepuldpth.par",
