@@ -166,6 +166,10 @@ impl PsgParameters {
                             custom::Event::ObserveFinePower(_)
                             | custom::Event::Gradient { .. }
                             | custom::Event::PhaseCode(_)
+                            | custom::Event::SetPhase { .. }
+                            | custom::Event::ConditionalBegin { .. }
+                            | custom::Event::ConditionalElse
+                            | custom::Event::ConditionalEnd
                             | custom::Event::LoopBegin { .. }
                             | custom::Event::LoopEnd
                             | custom::Event::RotorSync { .. }
@@ -181,6 +185,7 @@ impl PsgParameters {
                             | custom::Event::CoarsePower { .. }
                             | custom::Event::PulsePair { .. }
                             | custom::Event::Pulse { channel: 1.., .. }
+                            | custom::Event::Pulse { table: Some(_), .. }
                             | custom::Event::InitialPhase { .. } => {
                                 unreachable!(
                                     "Unsupported INOVA events are rejected before emission"
@@ -190,6 +195,7 @@ impl PsgParameters {
                                 channel: 0,
                                 width,
                                 phase,
+                                table: None,
                                 shape,
                                 before,
                                 after,

@@ -170,10 +170,14 @@ in the new acquisition's parameter copy.
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
   Those 2D programs also support the Chempack CPMG preparation block.
+  `ROESY` supports States-TPPI, CW, TROESY and DANTE spin locks, and the
+  rectangular gradient z-filter. Shaped flipback remains pending.
   H1/C13 `HSQC`, `gHSQC`, `HMQC`, and `gHMQC` support paired phases,
   TANGO preparation, and programmable C13 decoupling during acquisition.
   Phase-sensitive `HSQC` and `HMQC` also support BIRD preparation.
-  These four sequences and `NOESY` support four-pulse WET solvent
+  `gHMBC` supports the saved J filter, S6 composite pulse, paired phases,
+  gradient selection, and status-C acquisition decoupling.
+  These sequences and `NOESY` and `ROESY` support four-pulse WET solvent
   suppression with `c13wet='n'`. NOESY uses the saved relaxation and
   mixing placement flags. Solvent presaturation, WET-time C13
   irradiation, and shaped or rotor-synchronized gradients remain pending.
@@ -193,8 +197,11 @@ in the new acquisition's parameter copy.
   control with `zgradpulse` and `rgradient('z',...)`.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
-  multiplication and division variants, integer phase arithmetic, `initval`,
-  and the firmware
+  multiplication and division variants, integer phase arithmetic, and
+  `initval`. `txphase`, `decphase`, and single-channel hard and shaped
+  pulses accept table references. `ifzero`, `ifmod2zero`, `elsenz`, and
+  `endif` run on the firmware. Branches must start and finish with RF and
+  gradients idle. The firmware
   `loop`, `rlloop`, and `starthardloop` operations with bounded runtime
   counts. Loops running concurrently with programmed RF require at least
   one iteration on every scan. Explicit `startacq`, `acquire`, and
@@ -221,7 +228,10 @@ in the new acquisition's parameter copy.
   wideline evolution, States phase pairing, the saved proton mixing delay
   and carbon CP readout with TPPM or SPINAL. `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
-  recovery. `onepultoss` and `tancpxtoss` use the saved MAS rate and
+  recovery. `twopul` and `tancpht1` use the saved delay array for direct
+  carbon and proton CP inversion recovery respectively. `satrec1d` uses
+  the saved on-resonance saturation train and recovery delay array.
+  `onepultoss` and `tancpxtoss` use the saved MAS rate and
   TOSS4 phase cycle for sideband suppression. The compiler checks RF
   amplitude and the 10% duty-cycle limit, including the TOSS4 decoupling
   window and the EXSY proton mixing interval when that RF gate is on.

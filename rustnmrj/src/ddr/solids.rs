@@ -10,10 +10,14 @@ use anyhow::{Context, Result, ensure};
 mod depth;
 #[path = "solids/exsy.rs"]
 mod exsy;
+#[path = "solids/inversion.rs"]
+mod inversion;
 #[path = "solids/ramp.rs"]
 mod ramp;
 #[path = "solids/relaxation.rs"]
 mod relaxation;
+#[path = "solids/saturation.rs"]
+mod saturation;
 #[path = "solids/toss.rs"]
 mod toss;
 #[path = "solids/wise.rs"]
@@ -47,6 +51,12 @@ pub(super) const PARAMETERS: &[&str] = &[
     "pwX180",
     "pwH90",
     "aH90",
+    "pwH180",
+    "aH180",
+    "pwXsat",
+    "tXsat",
+    "qXsat",
+    "aXsat",
     "tHX",
     "aHhx",
     "aXhx",
@@ -82,6 +92,7 @@ pub(super) struct Onepul {
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
     relaxation: Option<relaxation::Relaxation>,
+    inversion: Option<inversion::Inversion>,
     toss: Option<toss::Toss>,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
@@ -213,6 +224,7 @@ impl Onepul {
                     | "tancpxhahnecho"
                     | "wisetancp2d"
                     | "tancpxt1"
+                    | "tancpht1"
                     | "tancpxtoss"
             )
         );
@@ -343,18 +355,54 @@ impl Onepul {
                 });
             }
         }
-        let relaxation = if let Some(delay) = relaxation {
-            let width = seconds("pwX90", 0.05e-6, 100e-6)?;
-            tx += 2.0 * width;
-            off += delay;
-            Some(relaxation::Relaxation {
-                delay: delay_ticks(delay),
-                width: delay_ticks(width),
-                power: power("aX90")?,
-            })
-        } else {
-            None
-        };
+        let mut cp_relaxation = None;
+        let mut inversion = None;
+        if let Some(delay) = relaxation {
+            if sequence != Some("satrec1d") {
+                off += delay;
+            }
+            if sequence == Some("tancpxt1") {
+                let width = seconds("pwX90", 0.05e-6, 100e-6)?;
+                tx += 2.0 * width;
+                cp_relaxation = Some(relaxation::Relaxation {
+                    delay: delay_ticks(delay),
+                    width: delay_ticks(width),
+                    power: power("aX90")?,
+                });
+            } else if sequence == Some("satrec1d") {
+                ensure!(
+                    params.number("ofXsat") == Some(0.0),
+                    "400-MR satrec1d requires on-resonance saturation"
+                );
+                let count = bounded("qXsat", 1.0, 32_767.0)?;
+                ensure!(
+                    count.fract() == 0.0,
+                    "400-MR satrec1d qXsat must be an integer"
+                );
+                let width = seconds("pwXsat", 0.2e-6, 100e-6)?;
+                let cycle = seconds("tXsat", 0.4e-6, 0.1)?;
+                let saturation = saturation::Saturation::new(width, cycle, count as u32)?;
+                tx += saturation.rf_ticks() as f64 / super::CLOCK;
+                inversion = Some(inversion::Inversion {
+                    delay: delay_ticks(delay),
+                    preparation: inversion::Preparation::Saturation(saturation),
+                    power: power("aXsat")?,
+                });
+            } else {
+                let (width_name, power_name) = if cross_polarization {
+                    ("pwH180", "aH180")
+                } else {
+                    ("pwX180", "aX180")
+                };
+                let width = seconds(width_name, 0.05e-6, 100e-6)?;
+                tx += width;
+                inversion = Some(inversion::Inversion {
+                    delay: delay_ticks(delay),
+                    preparation: inversion::Preparation::Pulse(delay_ticks(width)),
+                    power: power(power_name)?,
+                });
+            }
+        }
         let depth = if sequence == Some("onepuldpth") {
             let width = seconds("pwX180", 0.0, 100e-6)?;
             ensure!(
@@ -385,7 +433,8 @@ impl Onepul {
             contact,
             exsy,
             wise,
-            relaxation,
+            relaxation: cp_relaxation,
+            inversion,
             toss,
             contact_trigger,
             depth,
@@ -421,6 +470,10 @@ impl Onepul {
                 .relaxation
                 .as_ref()
                 .map_or(0, |cycle| 2 * cycle.width + cycle.delay)
+            + self
+                .inversion
+                .as_ref()
+                .map_or(0, |cycle| cycle.preparation.ticks() + cycle.delay)
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.receiver_delay
@@ -438,7 +491,15 @@ impl Onepul {
         super::pattern::record(self.decoupler_pattern_id(), phase_words.to_vec())
     }
 
-    pub fn ramp_pattern(&self, node: &str) -> Option<Record> {
+    pub fn preparation_pattern(&self, node: &str) -> Option<Record> {
+        if node == "rf1"
+            && let Some(inversion::Inversion {
+                preparation: inversion::Preparation::Saturation(saturation),
+                ..
+            }) = &self.inversion
+        {
+            return Some(saturation.record());
+        }
         let ramp = self.contact.as_ref()?.ramp.as_ref()?;
         ((ramp.observe && node == "rf1") || (!ramp.observe && node == "rf2")).then(|| ramp.record())
     }
@@ -448,6 +509,9 @@ impl Onepul {
             .contact
             .as_ref()
             .is_some_and(|contact| contact.ramp.is_some())
+            || self.inversion.as_ref().is_some_and(|inversion| {
+                matches!(inversion.preparation, inversion::Preparation::Saturation(_))
+            })
         {
             2
         } else {
@@ -523,6 +587,31 @@ impl Onepul {
                 fifo.flush();
                 return Ok(fifo.code);
             }
+        }
+        if let Some(inversion) = &self.inversion {
+            if let Some(contact) = &self.contact {
+                inversion.prepare(self, &mut fifo, node, Some(contact));
+                self.finish_contact(&mut fifo, node, contact, [2, 3], receive)?;
+            } else {
+                inversion.prepare(self, &mut fifo, node, None);
+                match node {
+                    "rf1" => self.observe_acquire(&mut fifo),
+                    "rf2" => self.program_decoupler(&mut fifo),
+                    "lock1" => {}
+                    "ddr1" => {
+                        fifo.delay(self.receiver_delay);
+                        fifo.flush();
+                        receive(&mut fifo)?;
+                    }
+                    _ => {
+                        fifo.delay(self.receiver_delay);
+                        fifo.delay(self.acquisition_delay);
+                        fifo.delay(self.acquisition);
+                    }
+                }
+            }
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
             if let Some(wise) = &self.wise {

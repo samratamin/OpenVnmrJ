@@ -139,6 +139,7 @@ impl Noesy {
             before: scan.rof1,
             after,
             phase,
+            table: None,
             shape: None,
         };
         let observe_power = Event::CoarsePower {
@@ -198,6 +199,7 @@ impl Noesy {
                         before: scan.rof1,
                         after: scan.rof1,
                         phase: PHASE_ZERO,
+                        table: None,
                         shape: Some(shape),
                     },
                     Event::Delay(delay_ticks(100e-6)),

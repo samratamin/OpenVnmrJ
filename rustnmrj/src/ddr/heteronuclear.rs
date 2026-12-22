@@ -7,6 +7,8 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+#[path = "hmbc.rs"]
+mod hmbc;
 #[path = "hmqc.rs"]
 mod hmqc;
 
@@ -16,6 +18,7 @@ pub(super) enum Correlation {
     Ghsqc,
     Hmqc,
     Ghmqc,
+    Ghmbc,
 }
 
 impl Correlation {
@@ -25,6 +28,7 @@ impl Correlation {
             Self::Ghsqc => "gHSQC",
             Self::Hmqc => "HMQC",
             Self::Ghmqc => "gHMQC",
+            Self::Ghmbc => "gHMBC",
         }
     }
 }
@@ -46,6 +50,7 @@ pub(in crate::ddr::acquisition::timing) struct Heteronuclear {
     pub(super) plan: Indirect,
     tau: f64,
     multiple: bool,
+    hmbc: Option<hmbc::Hmbc>,
     selection: Option<Selection>,
     taug: f64,
     clean: Option<[Gradient; 2]>,
@@ -99,9 +104,16 @@ impl Heteronuclear {
             Gradient::rectangular(level, seconds)?
                 .with_context(|| format!("400-MR {label} gradient must last at least 2.4 µs"))
         };
-        let coupling = bounded("j1xh", 10.0, 500.0)?;
-        let tau = if multiple { 0.5 } else { 0.25 } / coupling;
-        let mult = if multiple {
+        let hmbc = matches!(kind, Correlation::Ghmbc)
+            .then(|| hmbc::Hmbc::read(params))
+            .transpose()?;
+        let tau = if hmbc.is_some() {
+            0.0
+        } else {
+            let coupling = bounded("j1xh", 10.0, 500.0)?;
+            (if multiple { 0.5 } else { 0.25 }) / coupling
+        };
+        let mult = if multiple || hmbc.is_some() {
             0.0
         } else {
             bounded("mult", 0.0, 2.0)?
@@ -134,8 +146,9 @@ impl Heteronuclear {
         };
         let pfg = params.text("PFGflg") == Some("y");
         let sspul = params.text("sspul") == Some("y");
-        let null_gradient = (selected || pfg) && params.text("nullflg") == Some("y");
-        let clean_enabled = !multiple && (selected || pfg);
+        let null_gradient =
+            hmbc.is_none() && (selected || pfg) && params.text("nullflg") == Some("y");
+        let clean_enabled = hmbc.is_none() && !multiple && (selected || pfg);
         let (preparation, clean) = if sspul && pfg || null_gradient || clean_enabled {
             let hsgt = bounded("hsgt", 2.4e-6, 0.5)?;
             let hsglvl = bounded("hsglvl", -2047.5, 2047.5)?;
@@ -156,12 +169,15 @@ impl Heteronuclear {
         } else {
             (None, None)
         };
-        let bird =
-            if !selected && !null_gradient && params.number("null").unwrap_or_default() != 0.0 {
-                bounded("null", 0.0, 600.0)?
-            } else {
-                0.0
-            };
+        let bird = if hmbc.is_none()
+            && !selected
+            && !null_gradient
+            && params.number("null").unwrap_or_default() != 0.0
+        {
+            bounded("null", 0.0, 600.0)?
+        } else {
+            0.0
+        };
         let pwx = if params.is_pulse("pwx") {
             bounded("pwx", 1.0, 50.0)? * 1e-6
         } else {
@@ -171,6 +187,7 @@ impl Heteronuclear {
             plan: Indirect::saved(params, true)?,
             tau,
             multiple,
+            hmbc,
             selection,
             taug,
             clean,
@@ -202,10 +219,13 @@ impl Heteronuclear {
         index: u32,
         quadrature: bool,
     ) -> Result<Element> {
-        let mut events = vec![Event::CoarsePower {
-            channel: 0,
-            power: self.power[0],
-        }];
+        let mut events = Vec::new();
+        if self.hmbc.is_none() {
+            events.push(Event::CoarsePower {
+                channel: 0,
+                power: self.power[0],
+            });
+        }
         let delay = |seconds| Event::Delay(delay_ticks(seconds));
         let pulse = |width, phase, before, after| self.pulse(width, phase, before, after);
         let observe = |phase| pulse(self.observe_width, phase, self.rof1, self.rof1);
@@ -271,7 +291,7 @@ impl Heteronuclear {
             ]);
         }
         let d2 = self.plan.delay(index);
-        let excite = if self.multiple && self.selection.is_none() {
+        let excite = if self.hmbc.is_some() || self.multiple && self.selection.is_none() {
             30
         } else {
             35
@@ -280,9 +300,20 @@ impl Heteronuclear {
             events.push(pulse(self.observe_width, excite, self.rof1, 0.0));
             cpmg.append(&mut events, excite);
         } else {
-            events.push(observe(excite));
+            events.push(pulse(
+                self.observe_width,
+                excite,
+                self.rof1,
+                if self.hmbc.is_some() {
+                    self.rof2
+                } else {
+                    self.rof1
+                },
+            ));
         }
-        if self.multiple {
+        if let Some(hmbc) = &self.hmbc {
+            hmbc.append(self, &mut events, d2, quadrature)?;
+        } else if self.multiple {
             self.append_hmqc(&mut events, d2, quadrature)?;
         } else {
             self.append_hsqc(&mut events, d2, quadrature)?;
@@ -294,7 +325,9 @@ impl Heteronuclear {
         );
         let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
         let selected = self.selection.is_some();
-        let (tppi_register, phase_code) = if self.multiple {
+        let (tppi_register, phase_code) = if self.hmbc.is_some() {
+            (39, hmbc::phase_code(tppi))
+        } else if self.multiple {
             hmqc::phase_code(tppi, quadrature, selected)
         } else {
             (
@@ -405,6 +438,7 @@ impl Heteronuclear {
             before: delay_ticks(before),
             after: delay_ticks(after),
             phase,
+            table: None,
             shape: None,
         }
     }

@@ -123,7 +123,7 @@ impl Program {
                 records.append(&mut waveforms[index]);
             }
             if let Some(solid) = &elements[0].solid {
-                records.extend(solid.ramp_pattern(node));
+                records.extend(solid.preparation_pattern(node));
                 if node == "rf2" {
                     records.push(solid.pattern());
                 }
@@ -431,6 +431,17 @@ impl Timeline<'_> {
                     fifo.code.extend([0xacd0_0083, 0, loop_.counter]);
                 }
                 Event::PhaseCode(ref words) => emit_phase_code(fifo, words),
+                Event::Conditional(ref branch) => self.conditional(fifo, branch)?,
+                Event::SetPhase {
+                    channel,
+                    register,
+                    table,
+                } if self.channel == Some(channel) => {
+                    if let Some([table, index]) = table {
+                        emit_phase_code(fifo, &[0xacd0_007f, table, index, register]);
+                    }
+                    fifo.phase(register);
+                }
                 Event::RotorSync { register, .. } => {
                     emit_phase_code(fifo, &[0xacd0_01f4, 1, register]);
                 }
@@ -469,6 +480,17 @@ impl Timeline<'_> {
                     };
                     waveform.stop(fifo, ticks, gate, idle);
                 }
+                Event::Pulse {
+                    table: Some(ref table),
+                    ..
+                } if self.node == "lock1" || self.running.is_some() => {
+                    if !table.definition.is_empty() {
+                        emit_phase_code(fifo, &table.definition);
+                    }
+                    if let Some(program) = &mut self.running {
+                        program.ticks += event.ticks();
+                    }
+                }
                 _ if self.node == "lock1" => {}
                 _ => {
                     if let Some(running) = &mut self.running {
@@ -479,6 +501,39 @@ impl Timeline<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn conditional(
+        &mut self,
+        fifo: &mut Fifo,
+        branch: &super::sequence::Conditional,
+    ) -> Result<()> {
+        const IFZERO: u32 = 0xacd0_0087;
+        const IFMOD2ZERO: u32 = 0xacd0_008a;
+        const ELSENZ: u32 = 0xacd0_0088;
+        const ENDIFZERO: u32 = 0xacd0_0089;
+        if self.node == "lock1" && !branch.changes_broadcast_state() {
+            return Ok(());
+        }
+        fifo.flush();
+        let start = fifo.code.len();
+        let opcode = if branch.even { IFMOD2ZERO } else { IFZERO };
+        fifo.code.extend([opcode, branch.register, 0, 0, 0]);
+        self.emit(fifo, &branch.when_true)?;
+        fifo.flush();
+        let false_start = fifo.code.len();
+        if let Some(when_false) = &branch.when_false {
+            fifo.code.extend([ELSENZ, branch.register, 0]);
+            self.emit(fifo, when_false)?;
+            fifo.flush();
+            fifo.code[false_start + 2] = (fifo.code.len() - false_start - 3) as u32;
+        }
+        let body = start + 5;
+        fifo.code[start + 2] = u32::from(branch.when_false.is_some());
+        fifo.code[start + 3] = (false_start - body) as u32;
+        fifo.code[start + 4] = (fifo.code.len() - body) as u32;
+        fifo.code.extend([ENDIFZERO, branch.register]);
         Ok(())
     }
 
@@ -512,6 +567,10 @@ impl Timeline<'_> {
             Event::DecFinePower(bits) if self.channel == Some(1) => {
                 fifo.pending.push(0x1c00_0000 | bits)
             }
+            Event::ObserveBlank(blank) if self.channel == Some(0) => {
+                fifo.pending
+                    .push(if blank { 0x0802_f000 } else { 0x0802_9029 });
+            }
             Event::TransmitGate { channel, on } if self.channel == Some(channel) => {
                 fifo.pending.push(0x0800_6000 | if on { 6 } else { 0 });
             }
@@ -542,6 +601,7 @@ impl Timeline<'_> {
                 before,
                 after,
                 phase,
+                ref table,
                 ref shape,
             } if self.channel == Some(target) => {
                 emit_rf_pulse(
@@ -549,8 +609,18 @@ impl Timeline<'_> {
                     phase,
                     [before, width, after],
                     shape.as_ref(),
+                    table.as_ref(),
                     self.rf_gates[target],
                 );
+            }
+            Event::Pulse {
+                table: Some(ref table),
+                ..
+            } => {
+                if !table.definition.is_empty() {
+                    emit_phase_code(fifo, &table.definition);
+                }
+                fifo.delay(event.ticks());
             }
             Event::PulsePair(ref pair) => {
                 if let Some(index) = self.channel.filter(|&index| pair.widths[index] > 0) {
@@ -558,6 +628,7 @@ impl Timeline<'_> {
                         fifo,
                         pair.phases[index],
                         [pair.before[index], pair.widths[index], pair.after[index]],
+                        None,
                         None,
                         self.rf_gates[index],
                     );

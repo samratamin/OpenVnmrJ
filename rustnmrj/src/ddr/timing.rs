@@ -656,12 +656,14 @@ fn emit_observe_events(element: &Element, fifo: &mut Fifo, restore: &[u32]) {
                 after,
                 phase,
                 ref shape,
+                ..
             } => {
                 emit_rf_pulse(
                     fifo,
                     phase,
                     [before, width, after],
                     shape.as_ref(),
+                    None,
                     [0x0803_9039, restore[2]],
                 );
             }
@@ -675,9 +677,16 @@ fn emit_rf_pulse(
     phase: u32,
     [before, width, after]: [u64; 3],
     shape: Option<&pattern::Playback>,
+    table: Option<&crate::psg::custom::TablePhase>,
     [pre_gate, post_gate]: [u32; 2],
 ) {
     fifo.pending.push(pre_gate);
+    if let Some(table) = table {
+        fifo.flush();
+        fifo.code.extend_from_slice(&table.definition);
+        let [id, index] = table.lookup;
+        fifo.code.extend([0xacd0_007f, id, index, phase]);
+    }
     fifo.phase(phase);
     fifo.delay(before);
     fifo.pending.push(0x0800_6006);
@@ -875,6 +884,9 @@ mod tests {
             "psglib/hostadvance.h",
             "psglib/hosttable.c",
             "psglib/hosttabmath.c",
+            "psglib/hostbranch.c",
+            "psglib/hostphases.c",
+            "psglib/hostptable.c",
             "psglib/hostrotor.c",
             "psglib/hostduplex.c",
             "psglib/hostduplex2d.c",
@@ -908,6 +920,13 @@ mod tests {
             "400mr-hmqc-wet.par",
             "400mr-noesy-wet.par",
             "400mr-ghmqc.par",
+            "400mr-ghmbc.par",
+            "400mr-twopul.par",
+            "400mr-tancpht1.par",
+            "400mr-satrec1d.par",
+            "400mr-roesy-cw.par",
+            "400mr-roesy-troesy.par",
+            "400mr-roesy-dante.par",
             "400mr-onepultoss.par",
             "400mr-tancpxtoss.par",
             "400mr-hsqc.par",
@@ -944,6 +963,9 @@ mod tests {
                     "400mr-hostadvance.par",
                     "400mr-hosttable.par",
                     "400mr-hosttabmath.par",
+                    "400mr-hostbranch.par",
+                    "400mr-hostphases.par",
+                    "400mr-hostptable.par",
                     "400mr-hostrotor.par",
                     "400mr-hostduplex.par",
                     "400mr-hostduplex2d.par",
@@ -1000,6 +1022,16 @@ mod tests {
                 "pwXtoss overlaps",
             ),
             ("400mr-hmqc-wet.par", "wetpwr", 58.1, "WET wetpwr"),
+            ("400mr-ghmbc.par", "pwxlvlS6", 64.0, "gHMBC pwxlvlS6"),
+            ("400mr-tancpht1.par", "aH180", 4096.0, "solids aH180"),
+            ("400mr-satrec1d.par", "tXsat", 4.0, "positive gap"),
+            ("400mr-roesy-cw.par", "slpwrR", 64.0, "ROESY slpwrR"),
+            (
+                "400mr-roesy-troesy.par",
+                "mixR",
+                0.5,
+                "spin-lock window exceeds 10%",
+            ),
             ("400mr-s2pul.par", "tpwr", 64.0, "tpwr=64"),
             ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
             ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
@@ -1200,6 +1232,60 @@ mod tests {
             )
             .err()
             .expect("invalid explicit acquisition must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_conditionals_reject_incomplete_phase_and_rf_paths() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostbranch.c",
+        ] {
+            let dest = site.path().join(file);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), dest).unwrap();
+        }
+        let source = site.path().join("psglib/hostbranch.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (from, to, expected) in [
+            (
+                "delay(8e-6);",
+                "assign(one, v2);",
+                "configured real-time phase",
+            ),
+            (
+                "delay(8e-6);",
+                "xmtron();",
+                "must end with RF and gradients idle",
+            ),
+            ("delay(8e-6);", "status(C);", "cannot change status"),
+        ] {
+            let mut code = original.replace(from, to);
+            if to == "assign(one, v2);" {
+                code = code.replace(
+                    "rgpulse(pw, oph, rof1, rof2);",
+                    "rgpulse(pw, v2, rof1, rof2);",
+                );
+            } else if to == "status(C);" {
+                code = code.replace("\n    status(C);\n}", "\n}");
+            }
+            std::fs::write(&source, code).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostbranch.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid conditional must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }

@@ -59,6 +59,11 @@ enum Expr {
     Compute(String, Box<Expr>, Box<Expr>),
 }
 
+pub(crate) struct TablePhase {
+    pub definition: Vec<u32>,
+    pub lookup: [u32; 2],
+}
+
 pub(crate) enum Event {
     Status {
         acquire: bool,
@@ -71,6 +76,17 @@ pub(crate) enum Event {
         power: f64,
     },
     PhaseCode(Vec<u32>),
+    SetPhase {
+        channel: usize,
+        register: u32,
+        table: Option<[u32; 2]>,
+    },
+    ConditionalBegin {
+        register: u32,
+        even: bool,
+    },
+    ConditionalElse,
+    ConditionalEnd,
     LoopBegin {
         count: u32,
         counter: u32,
@@ -124,6 +140,7 @@ pub(crate) enum Event {
         channel: usize,
         width: f64,
         phase: u16,
+        table: Option<TablePhase>,
         shape: Option<String>,
         before: f64,
         after: f64,
@@ -348,6 +365,7 @@ impl<'a> Evaluate<'a, '_> {
                     channel: 0,
                     width,
                     phase: *phase,
+                    table: None,
                     shape: shape.clone(),
                     before,
                     after,
@@ -845,6 +863,10 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             Event::ObserveFinePower(_)
             | Event::Gradient { .. }
             | Event::PhaseCode(_)
+            | Event::SetPhase { .. }
+            | Event::ConditionalBegin { .. }
+            | Event::ConditionalElse
+            | Event::ConditionalEnd
             | Event::LoopBegin { .. }
             | Event::LoopEnd
             | Event::RotorSync { .. }
@@ -860,6 +882,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::CoarsePower { .. }
             | Event::PulsePair { .. }
             | Event::Pulse { channel: 1.., .. }
+            | Event::Pulse { table: Some(_), .. }
             | Event::InitialPhase { .. } => {
                 bail!("Unsupported operation in native INOVA custom PSG")
             }

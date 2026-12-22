@@ -14,6 +14,9 @@ use heteronuclear::{Correlation, Heteronuclear};
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
+#[path = "roesy.rs"]
+mod roesy;
+use roesy::Roesy;
 #[path = "wet.rs"]
 mod wet;
 use wet::Wet4;
@@ -23,9 +26,10 @@ pub(super) enum Sequence {
     Cosy(Cosy),
     Onepul,
     SolidIndirect(Indirect),
-    TancpxT1(Vec<f64>),
+    SolidRecovery(Vec<f64>),
     Custom(Custom),
     Noesy(Noesy),
+    Roesy(Roesy),
     Heteronuclear(Heteronuclear),
 }
 
@@ -118,6 +122,7 @@ pub(super) enum Event {
         before: u64,
         after: u64,
         phase: u32,
+        table: Option<custom::TablePhase>,
         shape: Option<Playback>,
     },
     FinePower(u32),
@@ -148,12 +153,40 @@ pub(super) enum Event {
         channel: usize,
         on: bool,
     },
+    ObserveBlank(bool),
     Loop(HardwareLoop),
     RotorSync {
         register: u32,
         estimated_ticks: u64,
     },
     PhaseCode(Vec<u32>),
+    SetPhase {
+        channel: usize,
+        register: u32,
+        table: Option<[u32; 2]>,
+    },
+    Conditional(Conditional),
+}
+
+pub(super) struct Conditional {
+    pub register: u32,
+    pub even: bool,
+    pub when_true: Vec<Event>,
+    pub when_false: Option<Vec<Event>>,
+}
+
+impl Conditional {
+    pub fn changes_broadcast_state(&self) -> bool {
+        let phase_code = |event: &Event| {
+            matches!(event, Event::PhaseCode(_))
+                || matches!(event, Event::Pulse { table: Some(table), .. } if !table.definition.is_empty())
+        };
+        Event::any(&self.when_true, &phase_code)
+            || self
+                .when_false
+                .as_ref()
+                .is_some_and(|events| Event::any(events, &phase_code))
+    }
 }
 
 pub(super) struct HardwareLoop {
@@ -306,7 +339,17 @@ impl Event {
     fn any(events: &[Self], predicate: &impl Fn(&Self) -> bool) -> bool {
         events.iter().any(|event| {
             predicate(event)
-                || matches!(event, Self::Loop(loop_) if Self::any(&loop_.body, predicate))
+                || match event {
+                    Self::Loop(loop_) => Self::any(&loop_.body, predicate),
+                    Self::Conditional(branch) => {
+                        Self::any(&branch.when_true, predicate)
+                            || branch
+                                .when_false
+                                .as_ref()
+                                .is_some_and(|events| Self::any(events, predicate))
+                    }
+                    _ => false,
+                }
         })
     }
 
@@ -329,6 +372,13 @@ impl Event {
             Self::Loop(ref loop_) => loop_
                 .body_ticks
                 .saturating_mul(u64::from(loop_.repetitions[1])),
+            Self::Conditional(ref branch) => Self::total_ticks(&branch.when_true).max(
+                branch
+                    .when_false
+                    .as_ref()
+                    .map_or(0, |events| Self::total_ticks(events)),
+            ),
+            Self::SetPhase { .. } => 0,
             Self::StartAcquisition(ticks) | Self::Acquire(ticks) => ticks,
             Self::RotorSync {
                 estimated_ticks, ..
@@ -337,7 +387,8 @@ impl Event {
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
             | Self::AcquisitionProgram(_)
-            | Self::TransmitGate { .. } => 0,
+            | Self::TransmitGate { .. }
+            | Self::ObserveBlank(_) => 0,
             Self::FinePower(_)
             | Self::DecFinePower(_)
             | Self::PhaseCode(_)
@@ -356,6 +407,10 @@ impl Event {
         matches!(
             self,
             Self::Loop(_)
+                | Self::Conditional(_)
+                | Self::SetPhase { .. }
+                | Self::ObserveBlank(_)
+                | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
                 | Self::StartAcquisition(_)
                 | Self::Acquire(_)
@@ -389,29 +444,32 @@ impl Sequence {
             Some("exsy2d" | "wisetancp2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?))
             }
-            Some("tancpxt1") => {
-                let delays = params.values("d2").context("Missing tancpxt1 d2")?;
+            Some(name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d")) => {
+                let delays = params
+                    .values("d2")
+                    .with_context(|| format!("Missing {name} d2"))?;
                 ensure!(
                     params.number("ni").unwrap_or_default() <= 1.0
                         && matches!(
                             (params.text("array").unwrap_or_default(), delays.len()),
                             ("", 1) | ("d2", 2..=8192)
                         ),
-                    "400-MR tancpxt1 accepts a single d2 or array='d2'"
+                    "400-MR {name} accepts a single d2 or array='d2'"
                 );
                 let delays = delays
                     .iter()
                     .map(|delay| {
-                        let seconds: f64 =
-                            delay.parse().context("Invalid tancpxt1 recovery delay")?;
+                        let seconds: f64 = delay
+                            .parse()
+                            .with_context(|| format!("Invalid {name} recovery delay"))?;
                         ensure!(
                             (0.0..=600.0).contains(&seconds),
-                            "tancpxt1 d2 outside 0–600 seconds"
+                            "{name} d2 outside 0–600 seconds"
                         );
                         Ok(seconds)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(Self::TancpxT1(delays))
+                Ok(Self::SolidRecovery(delays))
             }
             Some("gHSQC" | "ghsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
                 params,
@@ -429,6 +487,11 @@ impl Sequence {
                 params,
                 Correlation::Hmqc,
             )?)),
+            Some("gHMBC" | "ghmbc") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Ghmbc,
+            )?)),
+            Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
                 program: custom::Program::open_mr(name, runtime)?,
@@ -447,7 +510,7 @@ impl Sequence {
     pub fn is_solid(&self) -> bool {
         matches!(
             self,
-            Self::Onepul | Self::SolidIndirect(_) | Self::TancpxT1(_)
+            Self::Onepul | Self::SolidIndirect(_) | Self::SolidRecovery(_)
         )
     }
 
@@ -459,9 +522,10 @@ impl Sequence {
                 ..
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
+            Self::Roesy(roesy) => roesy.plan.increments,
             Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan) => plan.increments,
-            Self::TancpxT1(delays) => delays.len() as u32,
+            Self::SolidRecovery(delays) => delays.len() as u32,
             _ => 1,
         };
         increments * self.phases()
@@ -475,6 +539,7 @@ impl Sequence {
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
+            Self::Roesy(roesy) => roesy.plan.phases,
             Self::Heteronuclear(correlation) => correlation.plan.phases,
             Self::SolidIndirect(plan) => plan.phases,
             _ => 1,
@@ -500,8 +565,8 @@ impl Sequence {
             "Use --inspect-mr-site for this 400-MR sequence"
         );
         ensure!(
-            !matches!(self, Self::TancpxT1(_)),
-            "Use --inspect-mr-site for 400-MR CP inversion recovery"
+            !matches!(self, Self::SolidRecovery(_)),
+            "Use --inspect-mr-site for 400-MR inversion recovery"
         );
         Ok(())
     }
@@ -553,6 +618,7 @@ impl Sequence {
                         before: scan.rof1,
                         after: scan.rof2,
                         phase: PHASE_ZERO,
+                        table: None,
                         shape: None,
                     });
                 }
@@ -563,6 +629,7 @@ impl Sequence {
                     before: scan.rof1,
                     after: scan.rof2,
                     phase: PHASE_OPH,
+                    table: None,
                     shape: None,
                 });
                 elements.push(Element {
@@ -597,7 +664,7 @@ impl Sequence {
                 initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
-            Self::TancpxT1(delays) => {
+            Self::SolidRecovery(delays) => {
                 for &delay in delays {
                     elements.push(Element {
                         events: Vec::new(),
@@ -652,6 +719,13 @@ impl Sequence {
                             index,
                             phase == 2,
                         )?);
+                    }
+                }
+            }
+            Self::Roesy(roesy) => {
+                for index in 0..roesy.plan.increments {
+                    for phase in 1..=roesy.plan.phases {
+                        elements.push(roesy.element(scan, runtime, patterns, index, phase)?);
                     }
                 }
             }
@@ -730,6 +804,13 @@ struct LoopFrame {
     gradient: u32,
 }
 
+struct ConditionalFrame {
+    register: u32,
+    even: bool,
+    prior: Vec<Event>,
+    when_true: Option<Vec<Event>>,
+}
+
 impl Custom {
     fn element(
         &self,
@@ -749,6 +830,7 @@ impl Custom {
         let mut initial_phase = Vec::new();
         let mut gradient_level = 0;
         let mut loops: Vec<LoopFrame> = Vec::new();
+        let mut conditionals: Vec<ConditionalFrame> = Vec::new();
         let mut programmed = [false; 2];
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
@@ -769,6 +851,21 @@ impl Custom {
                         custom::Event::Acquire { .. } | custom::Event::EndAcquisition
                     ) || matches!(event, custom::Event::Delay(value) if value == 0.0),
                     "400-MR explicit acquisition segments must be contiguous"
+                );
+            }
+            if !conditionals.is_empty() {
+                ensure!(
+                    !matches!(
+                        event,
+                        custom::Event::Status { .. }
+                            | custom::Event::ProgramStart { .. }
+                            | custom::Event::ProgramStop(_)
+                            | custom::Event::RotorSync { .. }
+                            | custom::Event::StartAcquisition(_)
+                            | custom::Event::Acquire { .. }
+                            | custom::Event::EndAcquisition
+                    ),
+                    "400-MR real-time conditionals cannot change status, gate the receiver, wait for the rotor or start/stop programmable decoupling"
                 );
             }
             match event {
@@ -794,10 +891,65 @@ impl Custom {
                     }
                 }
                 custom::Event::PhaseCode(words) => {
-                    if loops.is_empty() && events.is_empty() {
+                    if loops.is_empty() && conditionals.is_empty() && events.is_empty() {
                         phase_code.extend(words);
                     } else {
                         events.push(Event::PhaseCode(words));
+                    }
+                }
+                custom::Event::SetPhase {
+                    channel,
+                    register,
+                    table,
+                } => {
+                    ensure!(
+                        !programmed[channel],
+                        "Cannot set RF{} phase during programmable decoupling",
+                        channel + 1
+                    );
+                    events.push(Event::SetPhase {
+                        channel,
+                        register,
+                        table,
+                    });
+                }
+                custom::Event::ConditionalBegin { register, even } => {
+                    ensure!(
+                        !programmed.contains(&true)
+                            && !transmit.contains(&true)
+                            && gradient_level == 0,
+                        "Custom 400-MR conditionals require idle RF and gradients at entry"
+                    );
+                    conditionals.push(ConditionalFrame {
+                        register,
+                        even,
+                        prior: std::mem::take(&mut events),
+                        when_true: None,
+                    });
+                }
+                custom::Event::ConditionalElse | custom::Event::ConditionalEnd => {
+                    ensure!(
+                        !transmit.contains(&true) && gradient_level == 0,
+                        "Custom 400-MR conditional branches must end with RF and gradients idle"
+                    );
+                    let mut frame = conditionals
+                        .pop()
+                        .context("Missing 400-MR conditional start")?;
+                    if matches!(event, custom::Event::ConditionalElse) {
+                        frame.when_true = Some(std::mem::take(&mut events));
+                        conditionals.push(frame);
+                    } else {
+                        let last = std::mem::replace(&mut events, frame.prior);
+                        let (when_true, when_false) = match frame.when_true {
+                            Some(when_true) => (when_true, Some(last)),
+                            None => (last, None),
+                        };
+                        events.push(Event::Conditional(Conditional {
+                            register: frame.register,
+                            even: frame.even,
+                            when_true,
+                            when_false,
+                        }));
                     }
                 }
                 custom::Event::InitialPhase { register, value } => {
@@ -1016,6 +1168,7 @@ impl Custom {
                     before,
                     after,
                     phase,
+                    table,
                     shape,
                 } => {
                     if width == 0.0 {
@@ -1051,6 +1204,7 @@ impl Custom {
                         before,
                         after,
                         phase: firmware_phase(u32::from(phase)),
+                        table,
                         shape,
                     });
                 }
@@ -1204,6 +1358,7 @@ impl Cosy {
             before,
             after,
             phase,
+            table: None,
             shape: None,
         };
         if let Some(preparation) = &self.preparation {

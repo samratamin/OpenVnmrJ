@@ -88,6 +88,7 @@ impl Cpmg {
                         before: self.recovery,
                         after: self.recovery,
                         phase,
+                        table: None,
                         shape: None,
                     },
                     Event::Delay(self.gap),

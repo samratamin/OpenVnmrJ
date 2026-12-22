@@ -99,6 +99,7 @@ impl Wet4 {
                     before: delay_ticks(20e-6),
                     after: delay_ticks(10e-6),
                     phase: PHASE_ZERO + u32::from(index > 0),
+                    table: None,
                     shape: Some(shape),
                 },
             ]);

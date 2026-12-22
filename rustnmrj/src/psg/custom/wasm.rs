@@ -193,6 +193,7 @@ impl Program {
                 initial_values: BTreeMap::new(),
                 receiver_modified: false,
                 hardware_loops: Vec::new(),
+                conditionals: Vec::new(),
                 events: Vec::new(),
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MAX_MEMORY)
@@ -214,6 +215,8 @@ impl Program {
         linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
+        linker.func_wrap("psg", "branch", branch::branch)?;
+        linker.func_wrap("psg", "set_phase", set_phase)?;
         linker.func_wrap("psg", "rotor_sync", rotor_sync)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
@@ -245,6 +248,10 @@ impl Program {
             "Custom C PSG left a hardware loop open"
         );
         ensure!(
+            state.conditionals.is_empty(),
+            "Custom C PSG left a real-time conditional open"
+        );
+        ensure!(
             state.status.is_some(),
             "Custom sequence requires a VNMR status block"
         );
@@ -252,6 +259,8 @@ impl Program {
     }
 }
 
+#[path = "branch.rs"]
+mod branch;
 #[path = "register.rs"]
 mod register;
 use register::Bounds;
@@ -276,6 +285,7 @@ struct State<'a> {
     initial_values: BTreeMap<i32, i32>,
     receiver_modified: bool,
     hardware_loops: Vec<ActiveLoop>,
+    conditionals: Vec<branch::ActiveBranch>,
     events: Vec<Event>,
     limits: StoreLimits,
 }
@@ -284,6 +294,7 @@ struct PhaseTable {
     phases: Vec<i32>,
     written: Option<usize>,
     used: bool,
+    index: u32,
 }
 
 fn table_index(table: i32) -> Result<u32, Error> {
@@ -323,6 +334,7 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
             phases,
             written: None,
             used: false,
+            index: 9,
         },
     );
     Ok(())
@@ -389,6 +401,45 @@ fn table_math(
     Ok(())
 }
 
+impl PhaseTable {
+    fn write(&mut self, name: u32, scope: Option<usize>) -> Vec<u32> {
+        if self.written.is_some() {
+            return Vec::new();
+        }
+        const RT_TABLE: u32 = 0xacd0_0081;
+        let mut words = Vec::new();
+
+        let length = self.phases.len() as u32;
+        let packed = length > 1 && self.phases.iter().all(|&phase| matches!(phase, 0 | 1));
+        let payload = if packed { length.div_ceil(32) } else { length };
+        words.extend([
+            RT_TABLE,
+            0x4000_0000 | name,
+            length,
+            0,
+            1,
+            0,
+            if packed { 1 } else { 32 },
+            payload + 7,
+        ]);
+        if packed {
+            words.extend(self.phases.chunks(32).map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, phase)| (*phase as u32) << offset)
+                    .sum::<u32>()
+            }));
+        } else {
+            words.extend(self.phases.iter().map(|&phase| phase as u32));
+        }
+        self.written = Some(scope.map_or(0, |level| level + 1));
+        self.used = true;
+
+        words
+    }
+}
+
 fn table_element(
     mut caller: Caller<'_, State<'_>>,
     name: i32,
@@ -411,37 +462,9 @@ fn table_element(
         .tables
         .get_mut(&name)
         .ok_or_else(|| Error::new("C PSG phase table must be defined by settable() first"))?;
-    const RT_TABLE: u32 = 0xacd0_0081;
     const TASSIGN: u32 = 0xacd0_007f;
-    let mut words = Vec::new();
-    if table.written.is_none() {
-        let length = table.phases.len() as u32;
-        let packed = length > 1 && table.phases.iter().all(|&phase| matches!(phase, 0 | 1));
-        let payload = if packed { length.div_ceil(32) } else { length };
-        words.extend([
-            RT_TABLE,
-            0x4000_0000 | name,
-            length,
-            0,
-            1,
-            0,
-            if packed { 1 } else { 32 },
-            payload + 7,
-        ]);
-        if packed {
-            words.extend(table.phases.chunks(32).map(|chunk| {
-                chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, phase)| (*phase as u32) << offset)
-                    .sum::<u32>()
-            }));
-        } else {
-            words.extend(table.phases.iter().map(|&phase| phase as u32));
-        }
-        table.written = Some(scope.map_or(0, |level| level + 1));
-        table.used = true;
-    }
+    table.index = index as u32;
+    let mut words = table.write(name, scope);
     words.extend([TASSIGN, name, index as u32, destination as u32]);
     if state.hardware_loops.is_empty() {
         let lo = table.phases.iter().copied().min().unwrap_or_default();
@@ -583,6 +606,11 @@ fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {
 
 fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Result<i32, Error> {
     let state = caller.data_mut();
+    if !state.conditionals.is_empty() {
+        return Err(Error::new(
+            "400-MR does not support a hardware loop inside a real-time conditional",
+        ));
+    }
     if !(PHASE_VARS.contains(&counter) || counter == 94)
         || !(matches!(count, 2 | 9 | 13 | 23 | 26..=29) || state.active_phases.contains(&count))
         || counter == count
@@ -894,8 +922,10 @@ fn initial_phase(
     let value = (value + 0.5005_f64.copysign(value)) as i32 as u32;
     let state = caller.data_mut();
     state.check_loop_write(variable)?;
-    if !state.hardware_loops.is_empty() {
-        return Err(Error::new("C PSG initval() must be outside hardware loops"));
+    if !state.hardware_loops.is_empty() || !state.conditionals.is_empty() {
+        return Err(Error::new(
+            "C PSG initval() must be outside hardware loops and real-time conditionals",
+        ));
     }
     state.initial_values.insert(variable, value as i32);
     state
@@ -939,10 +969,9 @@ fn pulse(
     before: f64,
     after: f64,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) || (channel == 1 && shape == 0) {
-        return Err(Error::new("Invalid 400-MR RF channel or shaped pulse name"));
+    if !matches!(channel, 0 | 1) {
+        return Err(Error::new("Invalid 400-MR RF channel"));
     }
-    let phase = pulse_phase(caller.data(), phase)?;
     for (time, label) in [
         (width, "pulse width"),
         (before, "pre-pulse delay"),
@@ -953,13 +982,68 @@ fn pulse(
     let shape = (shape != 0)
         .then(|| read_string(&caller, shape))
         .transpose()?;
-    caller.data_mut().emit(Event::Pulse {
+    if width == 0.0 {
+        return Ok(());
+    }
+    let state = caller.data_mut();
+    let table = state.phase_table(phase)?;
+    let phase = if table.is_some() {
+        74 - 8
+    } else {
+        pulse_phase(state, phase)?
+    };
+    state.emit(Event::Pulse {
         channel: channel as usize,
         width,
         phase,
+        table,
         shape,
         before,
         after,
+    })
+}
+
+impl State<'_> {
+    fn phase_table(&mut self, phase: i32) -> Result<Option<super::TablePhase>, Error> {
+        if !(TABLE_BASE..TABLE_BASE + TABLES).contains(&phase) {
+            return Ok(None);
+        }
+        let id = table_index(phase)?;
+        let scope = self.hardware_loops.iter().position(|frame| frame.may_skip);
+        let source = self
+            .tables
+            .get_mut(&id)
+            .ok_or_else(|| Error::new("Undefined C PSG phase table"))?;
+        if !matches!(source.index, 2 | 9) && !self.active_phases.contains(&(source.index as i32)) {
+            return Err(Error::new(
+                "C PSG phase table index must be initialized on every path",
+            ));
+        }
+        Ok(Some(super::TablePhase {
+            lookup: [id, source.index],
+            definition: source.write(id, scope),
+        }))
+    }
+}
+
+fn set_phase(mut caller: Caller<'_, State<'_>>, channel: i32, phase: i32) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1) {
+        return Err(Error::new("Invalid C PSG phase channel"));
+    }
+    let state = caller.data_mut();
+    let (register, table) = if let Some(table) = state.phase_table(phase)? {
+        if !table.definition.is_empty() {
+            state.emit(Event::PhaseCode(table.definition))?;
+        }
+        (74, Some(table.lookup))
+    } else {
+        let phase = pulse_phase(state, phase)?;
+        (if phase == 6 { 13 } else { u32::from(phase) + 8 }, None)
+    };
+    state.emit(Event::SetPhase {
+        channel: channel as usize,
+        register,
+        table,
     })
 }
 

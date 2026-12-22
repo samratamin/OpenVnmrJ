@@ -1285,6 +1285,16 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, true, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxt1.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghmbc.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-roesy-cw.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-roesy-troesy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-roesy-dante.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-twopul.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpht1.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-satrec1d.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghmbc.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-roesy-troesy.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-satrec1d.par"),
             (0, ConsoleFamily::Mr, true, "400mr-tancpxt1.par"),
             (0, ConsoleFamily::Mr, true, "400mr-noesy-zq.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
@@ -1297,6 +1307,12 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttabmath.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostbranch.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostphases.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostptable.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostbranch.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostphases.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostptable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostrotor.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostrotor.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex.par"),
@@ -1317,14 +1333,23 @@ mod tests {
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
-            let abort_before_fid =
-                abort && matches!(fixture_name, "400mr-hostrotor.par" | "400mr-tancpxtoss.par");
+            let abort_before_fid = abort
+                && matches!(
+                    fixture_name,
+                    "400mr-hostrotor.par"
+                        | "400mr-tancpxtoss.par"
+                        | "400mr-hostphases.par"
+                        | "400mr-hostptable.par"
+                );
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
                 "400mr-hostadvance.par"
                     | "400mr-hosttable.par"
                     | "400mr-hosttabmath.par"
+                    | "400mr-hostbranch.par"
+                    | "400mr-hostphases.par"
+                    | "400mr-hostptable.par"
                     | "400mr-hostrotor.par"
                     | "400mr-hostduplex.par"
                     | "400mr-hostduplex2d.par"
@@ -1358,6 +1383,11 @@ mod tests {
                     | "400mr-hmqc-wet.par"
                     | "400mr-ghmqc.par"
                     | "400mr-noesy-wet.par"
+                    | "400mr-ghmbc.par"
+                    | "400mr-roesy-cw.par"
+                    | "400mr-roesy-troesy.par"
+                    | "400mr-roesy-dante.par"
+                    | "400mr-hostbranch.par"
                     | "400mr-hosttabmath.par"
                     | "400mr-wise.par"
                     | "400mr-hostwinacq.par"
@@ -1366,7 +1396,8 @@ mod tests {
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
-                    "400mr-gcosy.par" | "400mr-tancpxt1.par" => (1024, 3),
+                    "400mr-gcosy.par" | "400mr-tancpxt1.par" | "400mr-twopul.par"
+                    | "400mr-tancpht1.par" | "400mr-satrec1d.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
@@ -1799,11 +1830,14 @@ mod tests {
                 assert_eq!(dataset.params.number("d2acqret"), Some(0.000889));
                 assert_eq!(dataset.params.number("d2dwret"), Some(0.000444));
             }
-            if fixture_name == "400mr-tancpxt1.par" {
-                assert_eq!(
-                    dataset.params.values("d2").unwrap(),
-                    ["0.01", "0.04", "0.17"]
-                );
+            if matches!(
+                fixture_name,
+                "400mr-tancpxt1.par"
+                    | "400mr-tancpht1.par"
+                    | "400mr-twopul.par"
+                    | "400mr-satrec1d.par"
+            ) {
+                assert_eq!(dataset.params.values("d2"), saved.values("d2"));
             }
             if !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);

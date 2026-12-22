@@ -125,6 +125,16 @@ The compatibility test for the legacy bundle inspection command uses
   abort. The one-FID rotor and CP TOSS4 tests abort while the host is
   waiting for the first FID. Physical rotor pulses are supplied by the
   MAS hardware.
+- `400mr-ghmbc.par` compares six original gHMBC elements with a two-stage
+  J filter, S6 pulse, decode gradients, and C13 acquisition decoupling.
+  The three `400mr-roesy-*.par` cases compare CW, TROESY, and DANTE
+  mixing with a gradient z-filter and 2D phase pairing.
+- `400mr-twopul.par`, `400mr-tancpht1.par`, and `400mr-satrec1d.par`
+  cover three saved recovery delays each. The original satrec1d RF1
+  record includes the RF-gated saturation waveform.
+- `400mr-hostbranch.par`, `400mr-hostphases.par`, and `400mr-hostptable.par`
+  compare original NVPSG records for real-time branches, standalone RF1
+  and RF2 phase setters, and direct table phases on hard and shaped pulses.
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.

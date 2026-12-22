@@ -9,6 +9,8 @@ HOST("table_math") void psg_table_math(int op, codeint table, int value, int mod
 HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
 HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
 HOST("loop_end") void psg_loop_end(codeint counter);
+HOST("branch") void psg_branch(int operation, codeint register_index);
+HOST("set_phase") void psg_set_phase(int channel, codeint phase);
 HOST("rotor_sync") void psg_rotor_sync(codeint count);
 HOST("program_start") void psg_program_start(int channel, const char *name,
                                             double width90, double resolution);
@@ -82,6 +84,12 @@ int rlloop(int repetitions, codeint count, codeint counter)
 void rlendloop(codeint counter) { psg_loop_end(counter); }
 void starthardloop(codeint count) { psg_loop_begin(count, 94); }
 void endhardloop(void) { psg_loop_end(94); }
+void ifzero(codeint register_index) { psg_branch(0, register_index); }
+void ifmod2zero(codeint register_index) { psg_branch(1, register_index); }
+void elsenz(codeint register_index) { psg_branch(2, register_index); }
+void endif(codeint register_index) { psg_branch(3, register_index); }
+void txphase(codeint phase) { psg_set_phase(0, phase); }
+void decphase(codeint phase) { psg_set_phase(1, phase); }
 void rotorsync(codeint count) { psg_rotor_sync(count); }
 void obsprgon(const char *name, double width90, double resolution)
 {
@@ -130,7 +138,7 @@ void rgpulse(double width, codeint phase, double before, double after)
 
 void decrgpulse(double width, codeint phase, double before, double after)
 {
-    psg_pulse_pair(0.0, width, zero, phase, before, after);
+    psg_pulse(1, 0, width, phase, before, after);
 }
 
 void simpulse(double observe_width, double decoupler_width, codeint observe_phase,
