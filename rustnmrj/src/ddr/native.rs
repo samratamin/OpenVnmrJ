@@ -100,6 +100,10 @@ impl Program {
             startup.rectangular_gradient || !elements.iter().any(Element::uses_gradient),
             "400-MR rectangular gradients require enabled PFG output and no shaping or gradient alternation"
         );
+        ensure!(
+            startup.mas_spinner || !elements.iter().any(Element::uses_rotor_sync),
+            "400-MR rotorsync requires spintype='mas' in the configured VNMR globals"
+        );
         let mut waveforms = patterns.into_records();
         let initial_phase = elements
             .iter()
@@ -427,6 +431,9 @@ impl Timeline<'_> {
                     fifo.code.extend([0xacd0_0083, 0, loop_.counter]);
                 }
                 Event::PhaseCode(ref words) => emit_phase_code(fifo, words),
+                Event::RotorSync { register, .. } => {
+                    emit_phase_code(fifo, &[0xacd0_01f4, 1, register]);
+                }
                 Event::ProgramStart { channel, waveform } if self.channel == Some(channel) => {
                     waveform.start(fifo, self.scans);
                     self.running = Some(RunningProgram {

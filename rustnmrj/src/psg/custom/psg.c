@@ -5,9 +5,11 @@
 HOST("number") double psg_number(const char *name, int required);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("table") void psg_table(codeint table, int count, const int *values);
+HOST("table_math") void psg_table_math(int op, codeint table, int value, int modulus, int from_table);
 HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
 HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
 HOST("loop_end") void psg_loop_end(codeint counter);
+HOST("rotor_sync") void psg_rotor_sync(codeint count);
 HOST("program_start") void psg_program_start(int channel, const char *name,
                                             double width90, double resolution);
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
@@ -47,6 +49,14 @@ int getflag(const char *name)
 }
 
 void settable(codeint table, int count, const int *values) { psg_table(table, count, values); }
+void tsadd(codeint table, int value, int modulus) { psg_table_math(30, table, value, modulus, 0); }
+void tssub(codeint table, int value, int modulus) { psg_table_math(31, table, value, modulus, 0); }
+void tsmult(codeint table, int value, int modulus) { psg_table_math(32, table, value, modulus, 0); }
+void tsdiv(codeint table, int value, int modulus) { psg_table_math(33, table, value, modulus, 0); }
+void ttadd(codeint table, codeint value, int modulus) { psg_table_math(30, table, value, modulus, 1); }
+void ttsub(codeint table, codeint value, int modulus) { psg_table_math(31, table, value, modulus, 1); }
+void ttmult(codeint table, codeint value, int modulus) { psg_table_math(32, table, value, modulus, 1); }
+void ttdiv(codeint table, codeint value, int modulus) { psg_table_math(33, table, value, modulus, 1); }
 void getelem(codeint table, codeint index, codeint destination) { psg_table_element(table, index, destination); }
 void setreceiver(codeint table) { getelem(table, ctss, oph); }
 void assign(codeint source, codeint destination) { psg_rt(20, source, 0, destination); }
@@ -72,6 +82,7 @@ int rlloop(int repetitions, codeint count, codeint counter)
 void rlendloop(codeint counter) { psg_loop_end(counter); }
 void starthardloop(codeint count) { psg_loop_begin(count, 94); }
 void endhardloop(void) { psg_loop_end(94); }
+void rotorsync(codeint count) { psg_rotor_sync(count); }
 void obsprgon(const char *name, double width90, double resolution)
 {
     psg_program_start(0, name, width90, resolution);

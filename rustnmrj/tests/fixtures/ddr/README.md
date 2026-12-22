@@ -110,6 +110,22 @@ The compatibility test for the legacy bundle inspection command uses
   echo phase tables and relaxation trigger. `400mr-onepuldpth.par`
   covers the two refocusing pulses and their separately set RF level.
 
+- `400mr-hmqc.par` and `400mr-ghmqc.par` compare States-phase HMQC
+  and gradient-selected transfer with TANGO and status-C C13 decoupling.
+  `400mr-hmqc-bird.par` tests BIRD, non-gradient steady-state preparation,
+  and CPMG. `400mr-hmqc-wet.par` and `400mr-noesy-wet.par` test fractional
+  and integer WET power setup and NOESY's two WET placements.
+- `400mr-onepultoss.par` and `400mr-tancpxtoss.par` cover 7.2 kHz
+  direct and ramped-contact TOSS4 with separately calibrated carbon power
+  and proton SPINAL during the train and acquisition.
+- `400mr-hosttabmath.par` exercises scalar and table arithmetic that
+  changes the saved phase cycle. `400mr-hostrotor.par` broadcasts the
+  firmware rotor trigger with a count derived from the transient index.
+  The DDS simulator checks the controller records, data return and running
+  abort. The one-FID rotor and CP TOSS4 tests abort while the host is
+  waiting for the first FID. Physical rotor pulses are supplied by the
+  MAS hardware.
+
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.
 The running abort cases use the original master1 exception encoding in

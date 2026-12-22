@@ -214,11 +214,13 @@ impl Program {
         linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
+        linker.func_wrap("psg", "rotor_sync", rotor_sync)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
         linker.func_wrap("psg", "spinlock", spinlock)?;
         linker.func_wrap("psg", "transmit_gate", transmit_gate)?;
         linker.func_wrap("psg", "table", table)?;
+        linker.func_wrap("psg", "table_math", table_math)?;
         linker.func_wrap("psg", "table_element", table_element)?;
         linker.func_wrap("psg", "delay", delay)?;
         linker.func_wrap("psg", "fine_power", fine_power)?;
@@ -279,8 +281,9 @@ struct State<'a> {
 }
 
 struct PhaseTable {
-    phases: Vec<u32>,
+    phases: Vec<i32>,
     written: Option<usize>,
+    used: bool,
 }
 
 fn table_index(table: i32) -> Result<u32, Error> {
@@ -308,13 +311,8 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
         .0
         .iter()
         .copied()
-        .map(u32::from_le_bytes)
+        .map(i32::from_le_bytes)
         .collect();
-    if phases.iter().any(|&phase| phase > 3) {
-        return Err(Error::new(
-            "C PSG phase tables can contain quadrants 0 through 3",
-        ));
-    }
     let tables = &mut caller.data_mut().tables;
     if tables.contains_key(&index) {
         return Err(Error::new("C PSG phase table was defined twice"));
@@ -324,8 +322,70 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
         PhaseTable {
             phases,
             written: None,
+            used: false,
         },
     );
+    Ok(())
+}
+
+fn table_math(
+    mut caller: Caller<'_, State<'_>>,
+    operation: i32,
+    name: i32,
+    value: i32,
+    modulus: i32,
+    from_table: i32,
+) -> Result<(), Error> {
+    let name = table_index(name)?;
+    let tables = &mut caller.data_mut().tables;
+    let left = tables
+        .get(&name)
+        .ok_or_else(|| Error::new("Undefined C PSG destination table"))?;
+    if left.used {
+        return Err(Error::new(
+            "C PSG cannot change a table after its first firmware use",
+        ));
+    }
+    let scalar = [value];
+    let right = if from_table == 0 {
+        &scalar[..]
+    } else {
+        &tables
+            .get(&table_index(value)?)
+            .ok_or_else(|| Error::new("Undefined C PSG source table"))?
+            .phases
+    };
+    if left.phases.len() < right.len() {
+        return Err(Error::new(
+            "C PSG table arithmetic requires a destination at least as long as the source",
+        ));
+    }
+    let phases = left
+        .phases
+        .iter()
+        .zip(right.iter().cycle())
+        .map(|(&left, &right)| {
+            let result = match operation {
+                30 => left.checked_add(right),
+                31 => left.checked_sub(right),
+                32 => left.checked_mul(right),
+                33 => left.checked_div(right),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Error::new("Invalid C PSG table arithmetic: division by zero or integer overflow")
+            })?;
+            Ok(if modulus > 0 {
+                result.rem_euclid(modulus)
+            } else {
+                result
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    tables
+        .get_mut(&name)
+        .expect("table was checked above")
+        .phases = phases;
     Ok(())
 }
 
@@ -356,7 +416,7 @@ fn table_element(
     let mut words = Vec::new();
     if table.written.is_none() {
         let length = table.phases.len() as u32;
-        let packed = length > 1 && table.phases.iter().all(|&phase| phase <= 1);
+        let packed = length > 1 && table.phases.iter().all(|&phase| matches!(phase, 0 | 1));
         let payload = if packed { length.div_ceil(32) } else { length };
         words.extend([
             RT_TABLE,
@@ -373,18 +433,19 @@ fn table_element(
                 chunk
                     .iter()
                     .enumerate()
-                    .map(|(offset, phase)| phase << offset)
+                    .map(|(offset, phase)| (*phase as u32) << offset)
                     .sum::<u32>()
             }));
         } else {
-            words.extend_from_slice(&table.phases);
+            words.extend(table.phases.iter().map(|&phase| phase as u32));
         }
         table.written = Some(scope.map_or(0, |level| level + 1));
+        table.used = true;
     }
     words.extend([TASSIGN, name, index as u32, destination as u32]);
     if state.hardware_loops.is_empty() {
-        let lo = table.phases.iter().copied().min().unwrap_or_default() as i32;
-        let hi = table.phases.iter().copied().max().unwrap_or_default() as i32;
+        let lo = table.phases.iter().copied().min().unwrap_or_default();
+        let hi = table.phases.iter().copied().max().unwrap_or_default();
         state.registers.insert(destination, Bounds(lo, hi));
     }
     state.receiver_modified |= destination == 13;
@@ -590,6 +651,23 @@ fn loop_end(mut caller: Caller<'_, State<'_>>, counter: i32) -> Result<(), Error
         }
     }
     state.emit(Event::LoopEnd)
+}
+
+fn rotor_sync(mut caller: Caller<'_, State<'_>>, register: i32) -> Result<(), Error> {
+    let state = caller.data_mut();
+    let Bounds(minimum, maximum) = state.bounds(register);
+    if !(matches!(register, 2 | 9 | 13 | 23 | 26..=29) || state.active_phases.contains(&register))
+        || minimum < 0
+        || !(0..=0x03ff_ffff).contains(&maximum)
+    {
+        return Err(Error::new(
+            "400-MR rotorsync needs a bounded nonnegative rotor count",
+        ));
+    }
+    state.emit(Event::RotorSync {
+        register: register as u32,
+        maximum: maximum as u32,
+    })
 }
 
 fn startacq(mut caller: Caller<'_, State<'_>>, delay: f64) -> Result<(), Error> {

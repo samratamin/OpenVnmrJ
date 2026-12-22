@@ -874,6 +874,8 @@ mod tests {
             "psglib/hostadvance.c",
             "psglib/hostadvance.h",
             "psglib/hosttable.c",
+            "psglib/hosttabmath.c",
+            "psglib/hostrotor.c",
             "psglib/hostduplex.c",
             "psglib/hostduplex2d.c",
             "psglib/hostgradient2d.c",
@@ -901,6 +903,13 @@ mod tests {
             "400mr-noesy-zq.par",
             "400mr-noesy-cpmg.par",
             "400mr-ghsqc.par",
+            "400mr-hmqc.par",
+            "400mr-hmqc-bird.par",
+            "400mr-hmqc-wet.par",
+            "400mr-noesy-wet.par",
+            "400mr-ghmqc.par",
+            "400mr-onepultoss.par",
+            "400mr-tancpxtoss.par",
             "400mr-hsqc.par",
             "400mr-wise.par",
             "400mr-tancpxt1.par",
@@ -934,6 +943,8 @@ mod tests {
                 [
                     "400mr-hostadvance.par",
                     "400mr-hosttable.par",
+                    "400mr-hosttabmath.par",
+                    "400mr-hostrotor.par",
                     "400mr-hostduplex.par",
                     "400mr-hostduplex2d.par",
                     "400mr-hostgradient2d.par",
@@ -951,14 +962,11 @@ mod tests {
             let source = tempfile::tempdir().unwrap();
             let procpar = source.path().join("procpar");
             std::fs::copy(folder.join("procpar"), &procpar).unwrap();
-            let native = Program::from_mr_site(
-                &procpar,
-                site.path(),
-                &site.path().join("global"),
-                &BTreeMap::new(),
-                None,
-            )
-            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let globals =
+                super::super::fixture_globals(case, &site.path().join("global"), source.path());
+            let native =
+                Program::from_mr_site(&procpar, site.path(), &globals, &BTreeMap::new(), None)
+                    .unwrap_or_else(|error| panic!("{case}: {error:#}"));
             let original = Program::open(&folder).unwrap();
             for (node, records) in original.controllers {
                 assert_eq!(records.len(), native.controllers[&node].len());
@@ -984,6 +992,14 @@ mod tests {
     #[test]
     fn native_400mr_rejects_unsafe_rf_settings_before_download() {
         for (case, name, value, reason) in [
+            ("400mr-onepultoss.par", "aXtoss", 4096.0, "solids aXtoss"),
+            (
+                "400mr-tancpxtoss.par",
+                "srate",
+                20_000.0,
+                "pwXtoss overlaps",
+            ),
+            ("400mr-hmqc-wet.par", "wetpwr", 58.1, "WET wetpwr"),
             ("400mr-s2pul.par", "tpwr", 64.0, "tpwr=64"),
             ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
             ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
@@ -1186,6 +1202,45 @@ mod tests {
             .expect("invalid explicit acquisition must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
+    }
+
+    #[test]
+    fn custom_rotor_wait_checks_the_site_and_rf_state() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        const CASE: &str = "400mr-hostrotor.par";
+        let work = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostrotor.c",
+        ] {
+            let dest = work.path().join(file);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), dest).unwrap();
+        }
+        let procpar = fixture(CASE).join("procpar");
+        let original_globals = work.path().join("global");
+        let compile = |globals| {
+            Program::from_mr_site(&procpar, work.path(), globals, &BTreeMap::new(), None)
+                .err()
+                .expect("unsafe rotor wait should fail before download")
+        };
+        let error = compile(&original_globals);
+        assert!(format!("{error:#}").contains("spintype='mas'"), "{error:#}");
+        let globals = super::super::fixture_globals(CASE, &original_globals, work.path());
+        let source = work.path().join("psglib/hostrotor.c");
+        let changed = std::fs::read_to_string(&source)
+            .unwrap()
+            .replace("rotorsync(v1);", "xmtron(); rotorsync(v1); xmtroff();");
+        std::fs::write(&source, changed).unwrap();
+        let error = compile(&globals);
+        assert!(
+            format!("{error:#}").contains("rotorsync requires RF and gradients off"),
+            "{error:#}"
+        );
     }
 
     #[test]

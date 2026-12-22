@@ -1,25 +1,57 @@
-// Gradient-selected and phase-sensitive HSQC from psglib/gHSQC.c and HSQC.c.
+// Gradient-selected and phase-sensitive heteronuclear correlation from psglib.
 use super::{
     Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, PulsePair, Scan,
-    delay_ticks,
+    Wet4, delay_ticks,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+#[path = "hmqc.rs"]
+mod hmqc;
+
+#[derive(Clone, Copy)]
+pub(super) enum Correlation {
+    Hsqc,
+    Ghsqc,
+    Hmqc,
+    Ghmqc,
+}
+
+impl Correlation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hsqc => "HSQC",
+            Self::Ghsqc => "gHSQC",
+            Self::Hmqc => "HMQC",
+            Self::Ghmqc => "gHMQC",
+        }
+    }
+}
+
+const RT1OP: u32 = 0xacd0_0064;
+const RT2OP: u32 = 0xacd0_0065;
+const RT3OP: u32 = 0xacd0_0066;
+const TABLE: u32 = 0xacd0_0081;
+const GET: u32 = 0xacd0_007f;
+
 struct Selection {
     evolution: Gradient,
     decode: [Gradient; 2],
     duration: f64,
+    stabilization: f64,
 }
 
-pub(in crate::ddr::acquisition::timing) struct Hsqc {
+pub(in crate::ddr::acquisition::timing) struct Heteronuclear {
     pub(super) plan: Indirect,
     tau: f64,
+    multiple: bool,
     selection: Option<Selection>,
     taug: f64,
     clean: Option<[Gradient; 2]>,
     preparation: Option<Gradient>,
+    sspul: bool,
+    wet: Option<Wet4>,
     null_gradient: bool,
     bird: f64,
     observe_width: f64,
@@ -31,17 +63,22 @@ pub(in crate::ddr::acquisition::timing) struct Hsqc {
     cpmg: Option<Cpmg>,
 }
 
-impl Hsqc {
-    pub(super) fn read(params: &Parameters, selected: bool) -> Result<Self> {
-        let label = if selected { "gHSQC" } else { "HSQC" };
-        for flag in ["satmode", "wet"] {
-            ensure!(
-                params
-                    .text(flag)
-                    .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
-                "Native 400-MR {label} requires {flag} off"
-            );
-        }
+impl Heteronuclear {
+    pub(super) fn read(params: &Parameters, kind: Correlation) -> Result<Self> {
+        let label = kind.label();
+        let selected = matches!(kind, Correlation::Ghsqc | Correlation::Ghmqc);
+        let multiple = matches!(kind, Correlation::Hmqc | Correlation::Ghmqc);
+        ensure!(
+            params
+                .text("satmode")
+                .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
+            "Native 400-MR {label} requires satmode off"
+        );
+        let wet = params
+            .text("wet")
+            .is_some_and(|value| value.starts_with(['y', 'Y']))
+            .then(|| Wet4::read(params))
+            .transpose()?;
         ensure!(
             params.text("tn") == Some("H1")
                 && params.text("dn") == Some("C13")
@@ -60,10 +97,15 @@ impl Hsqc {
         };
         let gradient = |level, seconds| {
             Gradient::rectangular(level, seconds)?
-                .context("400-MR {label} gradient must last at least 2.4 µs")
+                .with_context(|| format!("400-MR {label} gradient must last at least 2.4 µs"))
         };
-        let tau = 1.0 / (4.0 * bounded("j1xh", 10.0, 500.0)?);
-        let mult = bounded("mult", 0.0, 2.0)?;
+        let coupling = bounded("j1xh", 10.0, 500.0)?;
+        let tau = if multiple { 0.5 } else { 0.25 } / coupling;
+        let mult = if multiple {
+            0.0
+        } else {
+            bounded("mult", 0.0, 2.0)?
+        };
         let mut taug = if mult > 0.5 { 2.0 * tau } else { 0.0 };
         let selection = if selected {
             let gt = bounded("gtE", 4.8e-6, 1.0)?;
@@ -74,37 +116,45 @@ impl Hsqc {
             if mult <= 0.5 {
                 taug = gt + gstab;
             }
+            ensure!(
+                !multiple || tau >= gt / 2.0 + gstab,
+                "400-MR {label} tau must be at least gtE/2 + gstab"
+            );
             Some(Selection {
-                evolution: gradient(level, gt)?,
+                evolution: gradient(level, if multiple { gt / 2.0 } else { gt })?,
                 decode: [
                     gradient(2.0 * level / ratio, gt / 2.0)?,
                     gradient(-2.0 * level / ratio, gt / 2.0)?,
                 ],
                 duration: gt,
+                stabilization: gstab,
             })
         } else {
             None
         };
-        let z_gradients = selected || params.text("PFGflg") == Some("y");
+        let pfg = params.text("PFGflg") == Some("y");
         let sspul = params.text("sspul") == Some("y");
-        ensure!(
-            !sspul || z_gradients,
-            "400-MR {label} sspul requires z-gradients"
-        );
-        let null_gradient = z_gradients && params.text("nullflg") == Some("y");
-        let mut preparation = None;
-        let clean = if z_gradients {
+        let null_gradient = (selected || pfg) && params.text("nullflg") == Some("y");
+        let clean_enabled = !multiple && (selected || pfg);
+        let (preparation, clean) = if sspul && pfg || null_gradient || clean_enabled {
             let hsgt = bounded("hsgt", 2.4e-6, 0.5)?;
             let hsglvl = bounded("hsglvl", -2047.5, 2047.5)?;
-            if sspul || null_gradient {
-                preparation = Some(gradient(hsglvl, hsgt)?);
-            }
-            Some([
-                gradient(hsglvl, 2.0 * hsgt)?,
-                gradient(if mult == 2.0 { 0.6 } else { -0.6 } * hsglvl, 1.2 * hsgt)?,
-            ])
+            let preparation = if sspul && pfg || null_gradient {
+                Some(gradient(hsglvl, hsgt)?)
+            } else {
+                None
+            };
+            let clean = if clean_enabled {
+                Some([
+                    gradient(hsglvl, 2.0 * hsgt)?,
+                    gradient(if mult == 2.0 { 0.6 } else { -0.6 } * hsglvl, 1.2 * hsgt)?,
+                ])
+            } else {
+                None
+            };
+            (preparation, clean)
         } else {
-            None
+            (None, None)
         };
         let bird =
             if !selected && !null_gradient && params.number("null").unwrap_or_default() != 0.0 {
@@ -120,10 +170,13 @@ impl Hsqc {
         Ok(Self {
             plan: Indirect::saved(params, true)?,
             tau,
+            multiple,
             selection,
             taug,
             clean,
             preparation,
+            sspul,
+            wet,
             null_gradient,
             bird,
             observe_width: bounded("pw", 1.0, 50.0)? * 1e-6,
@@ -154,55 +207,54 @@ impl Hsqc {
             power: self.power[0],
         }];
         let delay = |seconds| Event::Delay(delay_ticks(seconds));
-        let pulse = |width: f64, phase, before, after| Event::Pulse {
-            channel: 0,
-            width: delay_ticks(width),
-            before: delay_ticks(before),
-            after: delay_ticks(after),
-            phase,
-            shape: None,
-        };
+        let pulse = |width, phase, before, after| self.pulse(width, phase, before, after);
         let observe = |phase| pulse(self.observe_width, phase, self.rof1, self.rof1);
-        let pair = |observe, decouple, first, second, before, after| -> Result<Event> {
-            let body = PulsePair::read([observe, decouple], [first, second], before, after)?
-                .context("Empty gHSQC pulse pair")?;
-            Ok(Event::PulsePair(body))
-        };
-        let double = |after| {
-            pair(
-                2.0 * self.observe_width,
-                2.0 * self.decoupler_width,
-                PHASE_ZERO,
-                PHASE_ZERO,
-                self.rof1,
-                after,
-            )
-        };
+        let double = |after| self.double(after);
         events.push(delay(50e-6));
-        if params.text("sspul") == Some("y")
-            && let Some(gradient) = self.preparation
-        {
-            events.extend([
-                Event::Gradient(gradient),
-                observe(PHASE_ZERO),
-                Event::Gradient(gradient),
-            ]);
+        if self.sspul {
+            if params.text("PFGflg") == Some("y") {
+                let gradient = self.preparation.context("Missing homospoil gradient")?;
+                events.extend([
+                    Event::Gradient(gradient),
+                    observe(PHASE_ZERO),
+                    Event::Gradient(gradient),
+                ]);
+            } else {
+                events.extend([
+                    Event::CoarsePower {
+                        channel: 0,
+                        power: self.power[0] - 12.0,
+                    },
+                    pulse(500.0 * self.observe_width, PHASE_ZERO, self.rof1, self.rof1),
+                    pulse(500.0 * self.observe_width, 27, self.rof1, self.rof1),
+                    Event::CoarsePower {
+                        channel: 0,
+                        power: self.power[0],
+                    },
+                ]);
+            }
         }
-        events.extend([
-            Event::Delay(scan.d1),
-            Event::CoarsePower {
-                channel: 1,
-                power: self.power[1],
-            },
-        ]);
+        events.push(Event::Delay(scan.d1));
+        if let Some(wet) = &self.wet {
+            wet.append(&mut events, runtime, patterns, self.power[0])?;
+        }
+        events.push(Event::CoarsePower {
+            channel: 1,
+            power: self.power[1],
+        });
+        let null_tau = if self.multiple {
+            self.tau
+        } else {
+            2.0 * self.tau
+        };
         if self.null_gradient
             && let Some(gradient) = self.preparation
         {
             events.extend([
                 pulse(0.5 * self.observe_width, PHASE_ZERO, self.rof1, self.rof1),
-                delay(2.0 * self.tau),
+                delay(null_tau),
                 double(self.rof1)?,
-                delay(2.0 * self.tau),
+                delay(null_tau),
                 pulse(1.5 * self.observe_width, 28, self.rof1, self.rof1),
                 Event::Gradient(gradient),
                 delay(1e-3),
@@ -211,20 +263,62 @@ impl Hsqc {
         if self.bird > 0.0 {
             events.extend([
                 observe(PHASE_ZERO),
-                delay(2.0 * self.tau),
+                delay(null_tau),
                 double(self.rof1)?,
-                delay(2.0 * self.tau),
+                delay(null_tau),
                 observe(28),
                 delay(self.bird),
             ]);
         }
         let d2 = self.plan.delay(index);
-        if let Some(cpmg) = &self.cpmg {
-            events.push(pulse(self.observe_width, 35, self.rof1, 0.0));
-            cpmg.append(&mut events, 35);
+        let excite = if self.multiple && self.selection.is_none() {
+            30
         } else {
-            events.push(observe(35));
+            35
+        };
+        if let Some(cpmg) = &self.cpmg {
+            events.push(pulse(self.observe_width, excite, self.rof1, 0.0));
+            cpmg.append(&mut events, excite);
+        } else {
+            events.push(observe(excite));
         }
+        if self.multiple {
+            self.append_hmqc(&mut events, d2, quadrature)?;
+        } else {
+            self.append_hsqc(&mut events, d2, quadrature)?;
+        }
+        events.extend(
+            patterns
+                .acquisition_decoupling(runtime, params)?
+                .map(Event::AcquisitionProgram),
+        );
+        let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
+        let selected = self.selection.is_some();
+        let (tppi_register, phase_code) = if self.multiple {
+            hmqc::phase_code(tppi, quadrature, selected)
+        } else {
+            (
+                43,
+                phase_code(tppi, !selected && quadrature, !selected && self.mult > 0.5),
+            )
+        };
+        Ok(Element {
+            events,
+            phase_code,
+            initial_phase: std::iter::once((tppi_register, tppi))
+                .chain(self.cpmg.as_ref().map(Cpmg::initial_phase))
+                .collect(),
+            solid: None,
+        })
+    }
+
+    fn append_hsqc(&self, events: &mut Vec<Event>, d2: f64, quadrature: bool) -> Result<()> {
+        let delay = |seconds| Event::Delay(delay_ticks(seconds));
+        let observe = |phase| self.pulse(self.observe_width, phase, self.rof1, self.rof1);
+        let pair = |observe, decouple, first, second, before, after| {
+            self.pair([observe, decouple], [first, second], before, after)
+        };
+        let double = |after| self.double(after);
         events.extend([
             delay(self.tau),
             double(self.rof1)?,
@@ -246,7 +340,7 @@ impl Hsqc {
         events.extend([
             pair(0.0, self.decoupler_width, PHASE_ZERO, 31, self.rof1, 2e-6)?,
             delay(half_d2),
-            pulse(2.0 * self.observe_width, PHASE_ZERO, 2e-6, 2e-6),
+            self.pulse(2.0 * self.observe_width, PHASE_ZERO, 2e-6, 2e-6),
             delay(half_d2),
         ]);
         if let Some(selection) = &self.selection {
@@ -301,32 +395,46 @@ impl Hsqc {
         } else {
             events.push(delay(self.tau));
         }
-        events.extend(
-            patterns
-                .acquisition_decoupling(runtime, params)?
-                .map(Event::AcquisitionProgram),
-        );
-        let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
-        Ok(Element {
-            events,
-            phase_code: phase_code(
-                tppi,
-                self.selection.is_none() && quadrature,
-                self.selection.is_none() && self.mult > 0.5,
-            ),
-            initial_phase: std::iter::once((43, tppi))
-                .chain(self.cpmg.as_ref().map(Cpmg::initial_phase))
-                .collect(),
-            solid: None,
-        })
+        Ok(())
+    }
+
+    fn pulse(&self, width: f64, phase: u32, before: f64, after: f64) -> Event {
+        Event::Pulse {
+            channel: 0,
+            width: delay_ticks(width),
+            before: delay_ticks(before),
+            after: delay_ticks(after),
+            phase,
+            shape: None,
+        }
+    }
+
+    fn pair(&self, widths: [f64; 2], phases: [u32; 2], before: f64, after: f64) -> Result<Event> {
+        let pulse = PulsePair::read(widths, phases, before, after)?
+            .context("Empty heteronuclear pulse pair")?;
+        Ok(Event::PulsePair(pulse))
+    }
+
+    fn double(&self, after: f64) -> Result<Event> {
+        self.pair(
+            [2.0 * self.observe_width, 2.0 * self.decoupler_width],
+            [PHASE_ZERO; 2],
+            self.rof1,
+            after,
+        )
+    }
+}
+
+fn append_phase_tables(code: &mut Vec<u32>, tables: &[(u32, u32, &[u32])]) {
+    for &(index, register, phases) in tables {
+        let len = phases.len() as u32;
+        code.extend([TABLE, 0x4000_0000 | index, len, 0, 1, 0, 32, len + 7]);
+        code.extend(phases);
+        code.extend([GET, index, 46, register]);
     }
 }
 
 fn phase_code(tppi: u32, quadrature: bool, edited: bool) -> Vec<u32> {
-    const RT2OP: u32 = 0xacd0_0065;
-    const RT3OP: u32 = 0xacd0_0066;
-    const TABLE: u32 = 0xacd0_0081;
-    const GET: u32 = 0xacd0_007f;
     let mut code = Vec::new();
     for (src, dst) in [(2, 46), (PHASE_ZERO, 47), (PHASE_ZERO, 48)] {
         code.extend([RT2OP, 20, src, dst]);
@@ -342,19 +450,14 @@ fn phase_code(tppi: u32, quadrature: bool, edited: bool) -> Vec<u32> {
             &[1, 3, 3, 1, 3, 1, 1, 3, 3, 1, 1, 3, 1, 3, 3, 1],
         ),
     ];
-    for &(index, register, phases) in tables {
-        let len = phases.len() as u32;
-        code.extend([TABLE, 0x4000_0000 | index, len, 0, 1, 0, 32, len + 7]);
-        code.extend(phases);
-        code.extend([GET, index, 46, register]);
-    }
+    append_phase_tables(&mut code, tables);
     code.extend([RT2OP, 20, PHASE_ZERO, 35]);
     for register in [47, 48] {
         code.extend([RT3OP, 30, PHASE_OPH, register, PHASE_OPH]);
     }
     code.extend([0xacd0_0067, tppi, 43]);
     if quadrature {
-        code.extend([0xacd0_0064, 2, 31]);
+        code.extend([RT1OP, 2, 31]);
     }
     for register in [31, PHASE_OPH] {
         code.extend([RT3OP, 30, register, 43, register]);

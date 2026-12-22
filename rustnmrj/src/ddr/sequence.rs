@@ -8,12 +8,15 @@ use std::path::Path;
 #[path = "cpmg.rs"]
 mod cpmg;
 use cpmg::Cpmg;
-#[path = "ghsqc.rs"]
-mod ghsqc;
-use ghsqc::Hsqc;
+#[path = "heteronuclear.rs"]
+mod heteronuclear;
+use heteronuclear::{Correlation, Heteronuclear};
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
+#[path = "wet.rs"]
+mod wet;
+use wet::Wet4;
 
 pub(super) enum Sequence {
     S2pul,
@@ -23,7 +26,7 @@ pub(super) enum Sequence {
     TancpxT1(Vec<f64>),
     Custom(Custom),
     Noesy(Noesy),
-    Hsqc(Hsqc),
+    Heteronuclear(Heteronuclear),
 }
 
 pub(super) struct Custom {
@@ -146,6 +149,10 @@ pub(super) enum Event {
         on: bool,
     },
     Loop(HardwareLoop),
+    RotorSync {
+        register: u32,
+        estimated_ticks: u64,
+    },
     PhaseCode(Vec<u32>),
 }
 
@@ -282,6 +289,12 @@ impl Element {
             .any(|event| matches!(event, Event::StartAcquisition(_)))
     }
 
+    pub fn uses_rotor_sync(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::RotorSync { .. }))
+    }
+
     pub fn uses_gradient(&self) -> bool {
         Event::any(&self.events, &|event| {
             matches!(event, Event::Gradient(_) | Event::GradientLevel(_))
@@ -317,6 +330,9 @@ impl Event {
                 .body_ticks
                 .saturating_mul(u64::from(loop_.repetitions[1])),
             Self::StartAcquisition(ticks) | Self::Acquire(ticks) => ticks,
+            Self::RotorSync {
+                estimated_ticks, ..
+            } => estimated_ticks,
             Self::EndAcquisition => 0,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
@@ -340,6 +356,7 @@ impl Event {
         matches!(
             self,
             Self::Loop(_)
+                | Self::RotorSync { .. }
                 | Self::StartAcquisition(_)
                 | Self::Acquire(_)
                 | Self::EndAcquisition
@@ -367,7 +384,7 @@ impl Sequence {
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
                 "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
-                | "tancpxhahnecho",
+                | "tancpxhahnecho" | "onepultoss" | "tancpxtoss",
             ) => Ok(Self::Onepul),
             Some("exsy2d" | "wisetancp2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?))
@@ -396,8 +413,22 @@ impl Sequence {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Self::TancpxT1(delays))
             }
-            Some("gHSQC" | "ghsqc") => Ok(Self::Hsqc(Hsqc::read(params, true)?)),
-            Some("HSQC" | "hsqc") => Ok(Self::Hsqc(Hsqc::read(params, false)?)),
+            Some("gHSQC" | "ghsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Ghsqc,
+            )?)),
+            Some("HSQC" | "hsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Hsqc,
+            )?)),
+            Some("gHMQC" | "ghmqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Ghmqc,
+            )?)),
+            Some("HMQC" | "hmqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Hmqc,
+            )?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
                 program: custom::Program::open_mr(name, runtime)?,
@@ -410,7 +441,7 @@ impl Sequence {
     }
 
     pub fn allows_status_decoupling(&self) -> bool {
-        matches!(self, Self::Custom(_) | Self::Hsqc(_))
+        matches!(self, Self::Custom(_) | Self::Heteronuclear(_))
     }
 
     pub fn is_solid(&self) -> bool {
@@ -428,7 +459,7 @@ impl Sequence {
                 ..
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
-            Self::Hsqc(hsqc) => hsqc.plan.increments,
+            Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan) => plan.increments,
             Self::TancpxT1(delays) => delays.len() as u32,
             _ => 1,
@@ -444,7 +475,7 @@ impl Sequence {
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
-            Self::Hsqc(hsqc) => hsqc.plan.phases,
+            Self::Heteronuclear(correlation) => correlation.plan.phases,
             Self::SolidIndirect(plan) => plan.phases,
             _ => 1,
         }
@@ -610,10 +641,10 @@ impl Sequence {
                     elements.push(source.element(params, scan, runtime, patterns)?);
                 }
             }
-            Self::Hsqc(hsqc) => {
-                for index in 0..hsqc.plan.increments {
-                    for phase in 1..=hsqc.plan.phases {
-                        elements.push(hsqc.element(
+            Self::Heteronuclear(correlation) => {
+                for index in 0..correlation.plan.increments {
+                    for phase in 1..=correlation.plan.phases {
+                        elements.push(correlation.element(
                             params,
                             scan,
                             runtime,
@@ -824,6 +855,31 @@ impl Custom {
                         body_ticks,
                         body,
                     }));
+                }
+                custom::Event::RotorSync { register, maximum } => {
+                    ensure!(
+                        loops.is_empty()
+                            && !programmed.contains(&true)
+                            && !transmit.contains(&true)
+                            && gradient_level == 0,
+                        "400-MR rotorsync requires RF and gradients off outside receiver windows and hardware loops"
+                    );
+                    let rate = params
+                        .number("srate")
+                        .context("400-MR rotorsync needs a saved srate")?;
+                    ensure!(
+                        rate.is_finite() && rate >= 500.0,
+                        "400-MR rotorsync needs srate of at least 500 Hz"
+                    );
+                    let estimated_ticks = if maximum > 0 {
+                        delay_ticks((f64::from(maximum) + 1.0) / rate) + 16
+                    } else {
+                        0
+                    };
+                    events.push(Event::RotorSync {
+                        register,
+                        estimated_ticks,
+                    });
                 }
                 custom::Event::StartAcquisition(delay) => {
                     ensure!(

@@ -1,7 +1,7 @@
 // States-TPPI NOESY. The phase tables and pulse order follow psglib/NOESY.c.
 use super::{
     Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, Preparation, Scan,
-    delay_ticks,
+    Wet4, delay_ticks,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,9 @@ pub(in crate::ddr::acquisition::timing) struct Noesy {
     settle: f64,
     observe_power: f64,
     cpmg: Option<Cpmg>,
+    wet: Option<Wet4>,
+    wet_relaxation: bool,
+    wet_mixing: bool,
 }
 
 struct ZeroQuantum {
@@ -28,14 +31,18 @@ struct ZeroQuantum {
 
 impl Noesy {
     pub(super) fn read(params: &Parameters) -> Result<Self> {
-        for flag in ["satmode", "wet"] {
-            ensure!(
-                params
-                    .text(flag)
-                    .is_none_or(|value| value.bytes().all(|flag| flag == b'n')),
-                "Native 400-MR NOESY requires {flag} to be off"
-            );
-        }
+        ensure!(
+            params
+                .text("satmode")
+                .is_none_or(|value| value.bytes().all(|flag| flag == b'n')),
+            "Native 400-MR NOESY requires satmode off"
+        );
+        let wet_flags = params.text("wet").unwrap_or_default().as_bytes();
+        let wet_relaxation = wet_flags.first() == Some(&b'y');
+        let wet_mixing = wet_flags.get(1) == Some(&b'y');
+        let wet = (wet_relaxation || wet_mixing)
+            .then(|| Wet4::read(params))
+            .transpose()?;
         let bounded = |name, low, high| -> Result<f64> {
             let value = params
                 .number(name)
@@ -84,8 +91,14 @@ impl Noesy {
         } else {
             None
         };
-        let correction =
+        let mut correction =
             mixing_time + settle + zero_quantum.as_ref().map_or(0.0, |zq| settle + zq.width);
+        if pfg
+            && wet_mixing
+            && let Some(wet) = &wet
+        {
+            correction += wet.mixing_correction();
+        }
         Ok(Self {
             plan: Indirect::saved(params, false)?,
             pfg,
@@ -105,6 +118,9 @@ impl Noesy {
             settle,
             observe_power: bounded("tpwr", -16.0, 63.0)?,
             cpmg: Cpmg::read(params)?,
+            wet,
+            wet_relaxation,
+            wet_mixing,
         })
     }
 
@@ -144,6 +160,11 @@ impl Noesy {
             "400-MR NOESY evolution is shorter than the pulse correction"
         );
         events.push(Event::Delay(scan.d1));
+        if self.wet_relaxation
+            && let Some(wet) = &self.wet
+        {
+            wet.append(&mut events, runtime, patterns, self.observe_power)?;
+        }
         events.push(pulse(
             30,
             if self.cpmg.is_some() {
@@ -191,10 +212,13 @@ impl Noesy {
             events.extend(self.mixing_gradient.map(Event::Gradient));
             events.push(Event::Delay(settle));
         }
-        events.extend([
-            Event::Delay(delay_ticks(self.mixing * 0.3)),
-            pulse(32, scan.rof2),
-        ]);
+        events.push(Event::Delay(delay_ticks(self.mixing * 0.3)));
+        if self.wet_mixing
+            && let Some(wet) = &self.wet
+        {
+            wet.append(&mut events, runtime, patterns, self.observe_power)?;
+        }
+        events.push(pulse(32, scan.rof2));
         let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
         Ok(Element {
             events,

@@ -77,6 +77,10 @@ pub(crate) enum Event {
         repetitions: [u32; 2],
     },
     LoopEnd,
+    RotorSync {
+        register: u32,
+        maximum: u32,
+    },
     StartAcquisition(f64),
     Acquire {
         points: f64,
@@ -843,6 +847,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::PhaseCode(_)
             | Event::LoopBegin { .. }
             | Event::LoopEnd
+            | Event::RotorSync { .. }
             | Event::StartAcquisition(_)
             | Event::Acquire { .. }
             | Event::EndAcquisition

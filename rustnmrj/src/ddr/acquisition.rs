@@ -102,6 +102,19 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
     words[start + 3] = 3_u32.to_be_bytes();
 }
 
+#[cfg(test)]
+fn fixture_globals(case: &str, original: &Path, work: &Path) -> PathBuf {
+    if case != "400mr-hostrotor.par" {
+        return original.to_owned();
+    }
+    let globals = fs::read_to_string(original).unwrap();
+    let mas = globals.replace("\n1 \"liquids\"\n", "\n1 \"mas\"\n");
+    assert_ne!(globals, mas);
+    let path = work.join("global-mas");
+    fs::write(&path, mas).unwrap();
+    path
+}
+
 fn decode_records(data: &[u8]) -> Result<Vec<Record>> {
     let mut cursor = data;
     let mut records = Vec::new();
@@ -1261,6 +1274,14 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqc.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hsqc.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hmqc-bird.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hmqc-wet.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghmqc.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghmqc.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy-wet.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepultoss.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxtoss.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxtoss.par"),
             (0, ConsoleFamily::Mr, false, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, true, "400mr-wise.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxt1.par"),
@@ -1275,6 +1296,9 @@ mod tests {
                 [
                     (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosttabmath.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostrotor.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostrotor.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex2d.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
@@ -1293,11 +1317,15 @@ mod tests {
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
+            let abort_before_fid =
+                abort && matches!(fixture_name, "400mr-hostrotor.par" | "400mr-tancpxtoss.par");
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
                 "400mr-hostadvance.par"
                     | "400mr-hosttable.par"
+                    | "400mr-hosttabmath.par"
+                    | "400mr-hostrotor.par"
                     | "400mr-hostduplex.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par"
@@ -1326,6 +1354,11 @@ mod tests {
                     | "400mr-ghsqc.par"
                     | "400mr-ghsqc-tango.par"
                     | "400mr-hsqc.par"
+                    | "400mr-hmqc-bird.par"
+                    | "400mr-hmqc-wet.par"
+                    | "400mr-ghmqc.par"
+                    | "400mr-noesy-wet.par"
+                    | "400mr-hosttabmath.par"
                     | "400mr-wise.par"
                     | "400mr-hostwinacq.par"
                     | "400mr-hostprog2d.par"
@@ -1386,10 +1419,12 @@ mod tests {
             // Production compiles C before opening DDS sockets. Keep that
             // order here too because the in-process peer shares the host's sockets.
             let custom = external_c.then(|| {
+                let globals =
+                    fixture_globals(fixture_name, &fixtures.join("global"), destination.path());
                 Program::from_mr_site(
                     &source.join("procpar"),
                     &fixtures,
-                    &fixtures.join("global"),
+                    &globals,
                     &BTreeMap::new(),
                     None,
                 )
@@ -1472,7 +1507,7 @@ mod tests {
                             assert!(!ready && !running && !sent && !aborted);
                             return;
                         }
-                        if ended && sent {
+                        if ended && (sent || abort_before_fid && aborted) {
                             return;
                         }
                     }
@@ -1584,7 +1619,8 @@ mod tests {
                                 running = true;
                             }
                             4 => {
-                                assert!(running && sent && abort && !aborted);
+                                assert!(running && abort && !aborted);
+                                assert_eq!(sent, !abort_before_fid);
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (0, 0, 0));
                                 assert!(cmd.msgstr.is_empty());
                                 // upLink.c::sendExceptionUp uses elemId=-1. The DDR
@@ -1599,7 +1635,12 @@ mod tests {
                             other => panic!("Unexpected monitor command {other}"),
                         }
                     }
-                    if ready && running && complete.len() == nodes.len() && !sent {
+                    if ready
+                        && running
+                        && complete.len() == nodes.len()
+                        && !sent
+                        && !abort_before_fid
+                    {
                         send_fid(&data, 1, points, transients);
                         if !abort {
                             for element in 2..=elements as u32 {
@@ -1614,9 +1655,17 @@ mod tests {
                     "DDS acquisition simulator timed out: ready={ready}, running={running}, sent={sent}, ended={ended}, client_finished={client_finished}, recipients={recipients:?}, complete={complete:?}"
                 );
             });
+            let should_abort = |message: &str| {
+                abort
+                    && if abort_before_fid {
+                        message.ends_with("requested DDS APARSER")
+                    } else {
+                        message.starts_with("Saved DDR FID 1")
+                    }
+            };
             let log = |message: String| {
                 eprintln!("{family:?}: {message}");
-                if (abort && message.starts_with("Saved DDR FID 1"))
+                if should_abort(&message)
                     || (cancel_before_start && message.starts_with("ddr1 received"))
                 {
                     request_abort.store(true, Ordering::Release);
@@ -1692,7 +1741,7 @@ mod tests {
                     match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
                         Event::Complete(result) => break result,
                         Event::Progress(text) => {
-                            if abort && text.starts_with("Saved DDR FID 1") {
+                            if should_abort(&text) {
                                 assert!(job.abort());
                             }
                             log(text);
@@ -1720,7 +1769,7 @@ mod tests {
                 "complete"
             }));
             peer.join().unwrap();
-            if cancel_before_start {
+            if cancel_before_start || abort_before_fid {
                 assert!(result.archive.is_none());
                 continue;
             }

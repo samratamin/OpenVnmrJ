@@ -14,6 +14,8 @@ mod exsy;
 mod ramp;
 #[path = "solids/relaxation.rs"]
 mod relaxation;
+#[path = "solids/toss.rs"]
+mod toss;
 #[path = "solids/wise.rs"]
 mod wise;
 use ramp::Ramp;
@@ -57,6 +59,9 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aHmix",
     "tXmix",
     "tHmix",
+    "srate",
+    "pwXtoss",
+    "aXtoss",
     "rd",
     "ad",
 ];
@@ -77,6 +82,7 @@ pub(super) struct Onepul {
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
     relaxation: Option<relaxation::Relaxation>,
+    toss: Option<toss::Toss>,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
@@ -201,7 +207,14 @@ impl Onepul {
         let sequence = params.text("seqfil");
         let cross_polarization = matches!(
             sequence,
-            Some("tancpx" | "tancpxecho" | "tancpxhahnecho" | "wisetancp2d" | "tancpxt1")
+            Some(
+                "tancpx"
+                    | "tancpxecho"
+                    | "tancpxhahnecho"
+                    | "wisetancp2d"
+                    | "tancpxt1"
+                    | "tancpxtoss"
+            )
         );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
@@ -280,6 +293,16 @@ impl Onepul {
                 ticks,
                 ramp,
             })
+        } else {
+            None
+        };
+        let toss = if matches!(sequence, Some("onepultoss" | "tancpxtoss")) {
+            let rate = bounded("srate", 500.0, f64::MAX)?;
+            let width = seconds("pwXtoss", 0.05e-6, 100e-6)?;
+            let train = toss::Toss::new(rate, width, power("aXtoss")?)?;
+            // Proton decoupling is on for the entire emitted TOSS pulse train.
+            tx += train.ticks() as f64 / super::CLOCK;
+            Some(train)
         } else {
             None
         };
@@ -363,6 +386,7 @@ impl Onepul {
             exsy,
             wise,
             relaxation,
+            toss,
             contact_trigger,
             depth,
             quadrupole_echo,
@@ -398,6 +422,7 @@ impl Onepul {
                 .as_ref()
                 .map_or(0, |cycle| 2 * cycle.width + cycle.delay)
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
+            + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.receiver_delay
             + self.acquisition_delay) as f64
             / super::CLOCK
@@ -490,6 +515,15 @@ impl Onepul {
             fifo.flush();
             return Ok(fifo.code);
         }
+        if let Some(toss) = &self.toss {
+            toss.initialize(&mut fifo);
+            if self.contact.is_none() {
+                toss.direct(self, &mut fifo, node);
+                self.emit_toss(&mut fifo, node, toss, receive)?;
+                fifo.flush();
+                return Ok(fifo.code);
+            }
+        }
         if let Some(contact) = &self.contact {
             if let Some(wise) = &self.wise {
                 wise.prepare(self, &mut fifo, node, contact);
@@ -555,6 +589,9 @@ impl Onepul {
     ) -> Result<()> {
         let receiver_table = if self.relaxation.is_some() {
             table(fifo, 5, &[0, 2, 2, 0, 1, 3, 3, 1]);
+            5
+        } else if self.toss.is_some() {
+            table(fifo, 5, &[0, 2, 1, 3]);
             5
         } else if self.echo.is_some() {
             let phases: &[u32] = if self.contact_trigger {
@@ -636,6 +673,22 @@ impl Onepul {
                 observe_phase(fifo, observe_table);
                 self.contact_pulse(fifo, contact, self.observe_power, true);
                 fifo.pending.extend([0x0800_6000, 0x0802_9029]);
+            }
+            "rf2" => {
+                observe_phase(fifo, proton_table);
+                fifo.pending.push(0x0802_8028);
+                observe_phase(fifo, proton_table);
+                self.contact_pulse(fifo, contact, contact.proton_power, false);
+                fifo.pending.extend([0x0800_6000, 0x0802_8028]);
+            }
+            "lock1" => {}
+            _ => fifo.delay(contact.ticks),
+        }
+        if let Some(toss) = &self.toss {
+            return self.emit_toss(fifo, node, toss, receive);
+        }
+        match node {
+            "rf1" => {
                 if let Some(echo) = &self.echo {
                     if self.contact_trigger {
                         fifo.flush();
@@ -649,11 +702,6 @@ impl Onepul {
                 self.observe_acquire(fifo);
             }
             "rf2" => {
-                observe_phase(fifo, proton_table);
-                fifo.pending.push(0x0802_8028);
-                observe_phase(fifo, proton_table);
-                self.contact_pulse(fifo, contact, contact.proton_power, false);
-                fifo.pending.extend([0x0800_6000, 0x0802_8028]);
                 if let Some(cycle) = &self.relaxation {
                     cycle.emit(self, fifo, node, observe_table);
                 }
@@ -668,7 +716,6 @@ impl Onepul {
                 }
             }
             _ => {
-                fifo.delay(contact.ticks);
                 if let Some(cycle) = &self.relaxation {
                     cycle.emit(self, fifo, node, observe_table);
                 }
@@ -686,6 +733,38 @@ impl Onepul {
                     fifo.delay(self.acquisition_delay);
                     fifo.delay(self.acquisition);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_toss(
+        &self,
+        fifo: &mut Fifo,
+        node: &str,
+        toss: &toss::Toss,
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
+        toss.play(self, fifo, node);
+        match node {
+            "rf1" => self.observe_acquire(fifo),
+            "rf2" => {
+                self.stop_decoupling(
+                    fifo,
+                    toss.ticks() + self.receiver_delay + self.acquisition_delay + self.acquisition,
+                );
+                fifo.pending.push(0x0802_8028);
+            }
+            "ddr1" => {
+                fifo.delay(self.receiver_delay);
+                fifo.flush();
+                receive(fifo)?;
+            }
+            "lock1" => {}
+            _ => {
+                fifo.delay(self.receiver_delay);
+                fifo.delay(self.acquisition_delay);
+                fifo.delay(self.acquisition);
             }
         }
         Ok(())

@@ -170,12 +170,14 @@ in the new acquisition's parameter copy.
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
   Those 2D programs also support the Chempack CPMG preparation block.
-  H1/C13 `HSQC` and `gHSQC` support paired phases and programmable C13
-  decoupling during acquisition. Both support TANGO preparation.
-  Phase-sensitive `HSQC` also supports BIRD preparation without solvent
-  saturation.
-  Solvent saturation, WET, and shaped or rotor-synchronized gradients need
-  additional support. Use `wft2da` to apply the saved F1 coefficients.
+  H1/C13 `HSQC`, `gHSQC`, `HMQC`, and `gHMQC` support paired phases,
+  TANGO preparation, and programmable C13 decoupling during acquisition.
+  Phase-sensitive `HSQC` and `HMQC` also support BIRD preparation.
+  These four sequences and `NOESY` support four-pulse WET solvent
+  suppression with `c13wet='n'`. NOESY uses the saved relaxation and
+  mixing placement flags. Solvent presaturation, WET-time C13
+  irradiation, and shaped or rotor-synchronized gradients remain pending.
+  Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
   scalar-only programs compile directly in Rust. Other C sources use
@@ -190,7 +192,9 @@ in the new acquisition's parameter copy.
   `decshaped_pulse`, and `simpulse` with H1 observe, and z-gradient
   control with `zgradpulse` and `rgradient('z',...)`.
   Supported real-time instructions include table and receiver phase
-  assignment, integer phase arithmetic, `initval`, and the firmware
+  assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
+  multiplication and division variants, integer phase arithmetic, `initval`,
+  and the firmware
   `loop`, `rlloop`, and `starthardloop` operations with bounded runtime
   counts. Loops running concurrently with programmed RF require at least
   one iteration on every scan. Explicit `startacq`, `acquire`, and
@@ -203,6 +207,9 @@ in the new acquisition's parameter copy.
   each indirect delay and phase value. The module has an instruction
   budget, constrained memory, and no filesystem or network imports.
   Its PSG calls go through Rust validation and firmware record generation.
+  `rotorsync` uses the console rotor-trigger opcode with bounded runtime
+  counts, the saved `srate`, and a MAS spinner configured in VNMR globals.
+  RF and gradients must be off during the wait.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences
@@ -214,9 +221,10 @@ in the new acquisition's parameter copy.
   wideline evolution, States phase pairing, the saved proton mixing delay
   and carbon CP readout with TPPM or SPINAL. `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
-  recovery. The compiler checks RF amplitude limits and enforces the 10%
-  duty-cycle limit, including the EXSY proton mixing interval when that RF
-  gate is on.
+  recovery. `onepultoss` and `tancpxtoss` use the saved MAS rate and
+  TOSS4 phase cycle for sideband suppression. The compiler checks RF
+  amplitude and the 10% duty-cycle limit, including the TOSS4 decoupling
+  window and the EXSY proton mixing interval when that RF gate is on.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline. This path covers the two-channel VARDDS
