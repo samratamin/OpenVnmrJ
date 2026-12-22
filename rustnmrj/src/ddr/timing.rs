@@ -923,6 +923,8 @@ mod tests {
             "400mr-hmqc-bird.par",
             "400mr-hmqc-wet.par",
             "400mr-noesy-wet.par",
+            "400mr-noesy-sat-both.par",
+            "400mr-noesy-sat-mix.par",
             "400mr-ghmqc.par",
             "400mr-ghmbc.par",
             "400mr-twopul.par",

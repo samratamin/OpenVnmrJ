@@ -1,4 +1,5 @@
 // States-TPPI NOESY. The phase tables and pulse order follow psglib/NOESY.c.
+use super::presaturation::{Presaturation, Saturation};
 use super::{
     Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, Preparation, Scan,
     Wet4, delay_ticks,
@@ -18,6 +19,8 @@ pub(in crate::ddr::acquisition::timing) struct Noesy {
     observe_power: f64,
     cpmg: Option<Cpmg>,
     wet: Option<Wet4>,
+    saturate_relaxation: Option<Presaturation>,
+    saturate_mixing: Option<Saturation>,
     wet_relaxation: bool,
     wet_mixing: bool,
 }
@@ -31,12 +34,10 @@ struct ZeroQuantum {
 
 impl Noesy {
     pub(super) fn read(params: &Parameters) -> Result<Self> {
-        ensure!(
-            params
-                .text("satmode")
-                .is_none_or(|value| value.bytes().all(|flag| flag == b'n')),
-            "Native 400-MR NOESY requires satmode off"
-        );
+        let satmode = params.text("satmode").unwrap_or_default().as_bytes();
+        let saturate_mixing = (satmode.get(1) == Some(&b'y'))
+            .then(|| Saturation::read(params))
+            .transpose()?;
         let wet_flags = params.text("wet").unwrap_or_default().as_bytes();
         let wet_relaxation = wet_flags.first() == Some(&b'y');
         let wet_mixing = wet_flags.get(1) == Some(&b'y');
@@ -119,6 +120,8 @@ impl Noesy {
             observe_power: bounded("tpwr", -16.0, 63.0)?,
             cpmg: Cpmg::read(params)?,
             wet,
+            saturate_relaxation: Presaturation::read(params)?,
+            saturate_mixing,
             wet_relaxation,
             wet_mixing,
         })
@@ -160,7 +163,11 @@ impl Noesy {
             d2 == 0.0 || d2 >= correction,
             "400-MR NOESY evolution is shorter than the pulse correction"
         );
-        events.push(Event::Delay(scan.d1));
+        if let Some(saturation) = &self.saturate_relaxation {
+            saturation.append(&mut events, scan, self.observe_power, 35);
+        } else {
+            events.push(Event::Delay(scan.d1));
+        }
         if self.wet_relaxation
             && let Some(wet) = &self.wet
         {
@@ -180,8 +187,8 @@ impl Noesy {
         events.extend([
             Event::Delay(delay_ticks((d2 - correction).max(0.0))),
             pulse(31, scan.rof1),
-            Event::Delay(delay_ticks(self.mixing * 0.7)),
         ]);
+        self.mixing_interval(&mut events, scan, 0.7);
         if self.pfg {
             let settle = delay_ticks(self.settle);
             if let Some(zq) = &self.zero_quantum {
@@ -214,7 +221,7 @@ impl Noesy {
             events.extend(self.mixing_gradient.map(Event::Gradient));
             events.push(Event::Delay(settle));
         }
-        events.push(Event::Delay(delay_ticks(self.mixing * 0.3)));
+        self.mixing_interval(&mut events, scan, 0.3);
         if self.wet_mixing
             && let Some(wet) = &self.wet
         {
@@ -230,6 +237,14 @@ impl Noesy {
             phase_code: phase_code(tppi, phase == 2),
             solid: None,
         })
+    }
+    fn mixing_interval(&self, events: &mut Vec<Event>, scan: Scan, fraction: f64) {
+        let ticks = delay_ticks(self.mixing * fraction);
+        if let Some(saturation) = &self.saturate_mixing {
+            saturation.append(events, scan, ticks, self.observe_power, 36);
+        } else {
+            events.push(Event::Delay(ticks));
+        }
     }
 }
 

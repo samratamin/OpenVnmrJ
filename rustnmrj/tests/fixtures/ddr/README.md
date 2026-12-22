@@ -143,7 +143,8 @@ The compatibility test for the legacy bundle inspection command uses
   MLEV17c, DIPSI-2, and DIPSI-3 loops, shaped flipback, and States-TPPI.
   `400mr-ztocsy.par` compares both RF shapes and their gradient timing.
   `400mr-tocsy-sat.par` and `400mr-roesy-sat.par` add off-carrier and
-  on-carrier presaturation respectively.
+  on-carrier presaturation respectively. The two NOESY saturation cases
+  compare the mixing windows alone and with relaxation presaturation.
 - `400mr-onepult1rho.par` compares zero and nonzero saved spin-lock
   durations and separate mixing and acquisition decoupling.
   `400mr-onepulhrr.par` compares rotary-resonance power, phase reversal,

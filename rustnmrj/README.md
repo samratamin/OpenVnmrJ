@@ -185,7 +185,8 @@ in the new acquisition's parameter copy.
   gradient selection, and status-C acquisition decoupling.
   The correlation sequences, NOESY, ROESY, TOCSY, and zTOCSY support
   four-pulse WET solvent suppression with `c13wet='n'`. NOESY uses the
-  saved relaxation and mixing placement flags. Shaped presaturation,
+  saved relaxation and mixing placement flags for WET and hard
+  presaturation. Shaped presaturation,
   WET-time C13 irradiation, and shaped or rotor-synchronized gradients
   remain pending.
   Use `wft2da` to apply the saved F1 coefficients.

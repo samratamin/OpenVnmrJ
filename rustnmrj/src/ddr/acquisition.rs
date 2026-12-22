@@ -1279,6 +1279,10 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-ghmqc.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghmqc.par"),
             (0, ConsoleFamily::Mr, false, "400mr-noesy-wet.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy-sat-both.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-noesy-sat-both.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-noesy-sat-mix.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-noesy-sat-mix.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepultoss.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxtoss.par"),
             (0, ConsoleFamily::Mr, true, "400mr-tancpxtoss.par"),
@@ -1415,6 +1419,8 @@ mod tests {
                     | "400mr-hmqc-wet.par"
                     | "400mr-ghmqc.par"
                     | "400mr-noesy-wet.par"
+                    | "400mr-noesy-sat-both.par"
+                    | "400mr-noesy-sat-mix.par"
                     | "400mr-ghmbc.par"
                     | "400mr-roesy-cw.par"
                     | "400mr-roesy-troesy.par"
