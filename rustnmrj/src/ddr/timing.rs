@@ -887,6 +887,8 @@ mod tests {
             "psglib/hostbranch.c",
             "psglib/hostphases.c",
             "psglib/hoststep.c",
+            "psglib/hostretune.c",
+            "psglib/hostsimshape.c",
             "psglib/hostptable.c",
             "psglib/hostrotor.c",
             "psglib/hostduplex.c",
@@ -902,6 +904,7 @@ mod tests {
             "shapelib/waltz16.DEC",
             "shapelib/MRMod.DEC",
             "shapelib/MRExcite.RF",
+            "shapelib/hard.RF",
         ] {
             let dest = site.path().join(file);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -925,10 +928,21 @@ mod tests {
             "400mr-twopul.par",
             "400mr-tancpht1.par",
             "400mr-satrec1d.par",
+            "400mr-onepulhrr.par",
+            "400mr-onepult1rho.par",
+            "400mr-hetcor.par",
+            "400mr-hetcor-observe.par",
             "400mr-roesy-cw.par",
             "400mr-roesy-troesy.par",
             "400mr-roesy-flip.par",
             "400mr-roesy-dante.par",
+            "400mr-tocsy-mlev17c.par",
+            "400mr-tocsy-mlev17.par",
+            "400mr-tocsy-dipsi2.par",
+            "400mr-tocsy-dipsi3.par",
+            "400mr-ztocsy.par",
+            "400mr-tocsy-sat.par",
+            "400mr-roesy-sat.par",
             "400mr-onepultoss.par",
             "400mr-tancpxtoss.par",
             "400mr-hsqc.par",
@@ -968,6 +982,8 @@ mod tests {
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
                     "400mr-hoststep.par",
+                    "400mr-hostretune.par",
+                    "400mr-hostsimshape.par",
                     "400mr-hostptable.par",
                     "400mr-hostrotor.par",
                     "400mr-hostduplex.par",
@@ -1029,6 +1045,16 @@ mod tests {
             ("400mr-tancpht1.par", "aH180", 4096.0, "solids aH180"),
             ("400mr-satrec1d.par", "tXsat", 4.0, "positive gap"),
             ("400mr-roesy-cw.par", "slpwrR", 64.0, "ROESY slpwrR"),
+            ("400mr-tocsy-mlev17c.par", "slpwrT", 64.0, "TOCSY slpwrT"),
+            (
+                "400mr-tocsy-sat.par",
+                "satpwr",
+                64.0,
+                "presaturation satpwr",
+            ),
+            ("400mr-hetcor.par", "aHfslg", 4096.0, "HETCOR aHfslg"),
+            ("400mr-onepulhrr.par", "aHrr", 4096.0, "solids aHrr"),
+            ("400mr-onepult1rho.par", "aXlock", 4096.0, "solids aXlock"),
             ("400mr-roesy-flip.par", "fbpwr", 64.0, "ROESY fbpwr"),
             (
                 "400mr-roesy-troesy.par",
@@ -1236,6 +1262,55 @@ mod tests {
             )
             .err()
             .expect("invalid explicit acquisition must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_carrier_changes_require_idle_rf_and_restore_the_saved_offset() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostretune.c",
+        ] {
+            let dest = site.path().join(file);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), dest).unwrap();
+        }
+        let stored = site.path().join("psglib/hostretune.c");
+        let original = std::fs::read_to_string(&stored).unwrap();
+        for (before, after, expected) in [
+            (
+                "obsoffset(1385.0);",
+                "xmtron(); obsoffset(1385.0);",
+                "carrier changes require idle RF",
+            ),
+            (
+                "obsoffset(1385.0);",
+                "obsoffset(300000.0);",
+                "within ±200 kHz",
+            ),
+            (
+                "obsoffset(tof);",
+                "",
+                "Restore saved RF offsets before acquisition",
+            ),
+        ] {
+            std::fs::write(&stored, original.replace(before, after)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostretune.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("unsafe retune must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }

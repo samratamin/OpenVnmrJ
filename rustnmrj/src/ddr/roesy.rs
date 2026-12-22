@@ -1,4 +1,5 @@
 // States-TPPI ROESY and the spin-lock trains in psglib/ROESY.c and nvpsg/chempack.h.
+use super::Presaturation;
 use super::{
     Cpmg, Element, Event, Gradient, HardwareLoop, Indirect, PHASE_OPH, PHASE_ZERO, Patterns,
     RTINIT, Scan, Wet4, delay_ticks,
@@ -20,12 +21,13 @@ pub(in crate::ddr::acquisition::timing) struct Roesy {
     flipback: Option<Flipback>,
     preparation: Option<Option<Gradient>>,
     wet: Option<Wet4>,
+    presaturation: Option<Presaturation>,
     cpmg: Option<Cpmg>,
     correction: f64,
     no_filter_tail: u64,
 }
 
-struct Flipback {
+pub(super) struct Flipback {
     name: String,
     width: f64,
     power: f64,
@@ -49,13 +51,7 @@ enum SpinLock {
 impl Roesy {
     pub fn read(params: &Parameters) -> Result<Self> {
         let flag = |name| params.text(name) == Some("y");
-        ensure!(
-            params
-                .text("satmode")
-                .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
-            "Native 400-MR ROESY requires satmode off"
-        );
-        let bounded = |name, low, high| -> Result<f64> {
+        let bounded = |name: &str, low, high| -> Result<f64> {
             let value = params
                 .number(name)
                 .with_context(|| format!("Missing ROESY {name}"))?;
@@ -84,21 +80,7 @@ impl Roesy {
             })
             .transpose()?;
         let flipback = (zfilter.is_some() && flag("flipback"))
-            .then(|| -> Result<Flipback> {
-                let width = if params.is_pulse("fbpw") {
-                    bounded("fbpw", 1.0, 100_000.0)? * 1e-6
-                } else {
-                    bounded("fbpw", 1e-6, 0.1)?
-                };
-                Ok(Flipback {
-                    name: params
-                        .text("fbshp")
-                        .context("Missing ROESY fbshp")?
-                        .to_owned(),
-                    width,
-                    power: bounded("fbpwr", -16.0, 63.0)?,
-                })
-            })
+            .then(|| Flipback::read(params, &bounded))
             .transpose()?;
         let mix = bounded("mixR", 0.0, 1.0)?;
         let pattern = params.text("slpatR").context("Missing ROESY slpatR")?;
@@ -175,6 +157,7 @@ impl Roesy {
             filter_phase,
             flipback,
             preparation: sspul.then(|| gradient("hsglvl", "hsgt")).transpose()?,
+            presaturation: Presaturation::read(params)?,
             wet: flag("wet").then(|| Wet4::read(params)).transpose()?,
             cpmg: Cpmg::read(params)?,
             correction: bounded("rof1", 0.0, 100.0)? * 1e-6 + width_correction,
@@ -206,7 +189,11 @@ impl Roesy {
             events.push(pulse(PHASE_ZERO, scan.rof1, scan.rof1));
             events.extend(gradient.map(Event::Gradient));
         }
-        events.push(Event::Delay(scan.d1));
+        if let Some(presaturation) = &self.presaturation {
+            presaturation.append(&mut events, scan, self.observe_power, 35);
+        } else {
+            events.push(Event::Delay(scan.d1));
+        }
         if let Some(wet) = &self.wet {
             wet.append(&mut events, runtime, patterns, self.observe_power)?;
         }
@@ -230,33 +217,7 @@ impl Roesy {
             events.extend(gradient.map(Event::Gradient));
             events.push(Event::Delay(settle));
             if let Some(flipback) = &self.flipback {
-                let shape = patterns.playback(0, runtime, &flipback.name, flipback.width)?;
-                let phase_step = crate::psg::custom::phase_increment(1.0);
-                events.extend([
-                    power(0, flipback.power),
-                    Event::SetPhase {
-                        channel: 0,
-                        register: 39,
-                        table: None,
-                        increment: Some(phase_step),
-                    },
-                    Event::Pulse {
-                        channel: 0,
-                        width: shape.ticks,
-                        before: scan.rof1,
-                        after: scan.rof1,
-                        phase: 37,
-                        table: None,
-                        shape: Some(shape),
-                    },
-                    power(0, self.observe_power),
-                    Event::SetPhase {
-                        channel: 0,
-                        register: PHASE_ZERO,
-                        table: None,
-                        increment: Some(phase_step),
-                    },
-                ]);
+                flipback.append(&mut events, scan, runtime, patterns, self.observe_power)?;
             }
             events.push(pulse(37, scan.rof1, scan.rof2));
         } else {
@@ -327,14 +288,7 @@ impl SpinLock {
         if matches!(self, Self::Off) {
             return;
         }
-        let mut phase = vec![0xacd0_0066, 31, 50, 27, 49];
-        for register in 49..52 {
-            phase.extend([0xacd0_0066, 30, register, 27, register + 1]);
-        }
-        if let Some(cycles) = self.cycles() {
-            phase.extend([RTINIT, cycles, 53]);
-        }
-        events.push(Event::PhaseCode(phase));
+        events.push(spinlock_phases(self.cycles()));
 
         let phase = |register| Event::SetPhase {
             channel: 0,
@@ -355,7 +309,10 @@ impl SpinLock {
             Self::Off => {}
             Self::Continuous(width) => events.push(hard_pulse(width, 50, 0, 0)),
             Self::Transverse { cycles, half } => events.extend([
-                Event::ObserveBlank(false),
+                Event::AmplifierBlank {
+                    channel: 0,
+                    blank: false,
+                },
                 Event::TransmitGate {
                     channel: 0,
                     on: true,
@@ -369,7 +326,10 @@ impl SpinLock {
                     channel: 0,
                     on: false,
                 },
-                Event::ObserveBlank(true),
+                Event::AmplifierBlank {
+                    channel: 0,
+                    blank: true,
+                },
             ]),
             Self::Dante {
                 cycles,
@@ -389,7 +349,79 @@ impl SpinLock {
     }
 }
 
-fn hard_pulse(width: u64, phase: u32, before: u64, after: u64) -> Event {
+pub(super) fn spinlock_phases(cycles: Option<u32>) -> Event {
+    let mut phase = vec![0xacd0_0066, 31, 50, 27, 49];
+    for register in 49..52 {
+        phase.extend([0xacd0_0066, 30, register, 27, register + 1]);
+    }
+    if let Some(cycles) = cycles {
+        phase.extend([RTINIT, cycles, 53]);
+    }
+    Event::PhaseCode(phase)
+}
+
+impl Flipback {
+    pub(super) fn read(
+        params: &Parameters,
+        bounded: &impl Fn(&str, f64, f64) -> Result<f64>,
+    ) -> Result<Self> {
+        let width = if params.is_pulse("fbpw") {
+            bounded("fbpw", 1.0, 100_000.0)? * 1e-6
+        } else {
+            bounded("fbpw", 1e-6, 0.1)?
+        };
+        Ok(Self {
+            name: params
+                .text("fbshp")
+                .context("Missing flipback fbshp")?
+                .to_owned(),
+            width,
+            power: bounded("fbpwr", -16.0, 63.0)?,
+        })
+    }
+
+    pub(super) fn append(
+        &self,
+        events: &mut Vec<Event>,
+        scan: Scan,
+        runtime: &Path,
+        patterns: &mut Patterns,
+        restore_power: f64,
+    ) -> Result<()> {
+        let shape = patterns.playback(0, runtime, &self.name, self.width)?;
+        let step = crate::psg::custom::phase_increment(1.0);
+        let fine_phase = |register| Event::SetPhase {
+            channel: 0,
+            register,
+            table: None,
+            increment: Some(step),
+        };
+        events.extend([
+            Event::CoarsePower {
+                channel: 0,
+                power: self.power,
+            },
+            fine_phase(39),
+            Event::Pulse {
+                channel: 0,
+                width: shape.ticks,
+                before: scan.rof1,
+                after: scan.rof1,
+                phase: 37,
+                table: None,
+                shape: Some(shape),
+            },
+            Event::CoarsePower {
+                channel: 0,
+                power: restore_power,
+            },
+            fine_phase(PHASE_ZERO),
+        ]);
+        Ok(())
+    }
+}
+
+pub(super) fn hard_pulse(width: u64, phase: u32, before: u64, after: u64) -> Event {
     Event::Pulse {
         channel: 0,
         width,

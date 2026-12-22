@@ -172,17 +172,22 @@ in the new acquisition's parameter copy.
   Those 2D programs also support the Chempack CPMG preparation block.
   `ROESY` supports States-TPPI, CW, TROESY and DANTE spin locks, and the
   rectangular gradient z-filter with shaped flipback. The compiler
-  requires the ROESY spin-lock window to be at most 10% of its duration
-  plus the saved relaxation delay.
+  limits the spin-lock window to 10% of the combined spin-lock and
+  relaxation intervals. TOCSY and zTOCSY use the saved MLEV17c, MLEV17,
+  DIPSI-2, or DIPSI-3 train. TOCSY supports the gradient z-filter with
+  shaped flipback, and zTOCSY uses both zero-quantum filter waveforms.
+  TOCSY, zTOCSY, and ROESY also support hard relaxation presaturation
+  at the saved saturation frequency and power.
   H1/C13 `HSQC`, `gHSQC`, `HMQC`, and `gHMQC` support paired phases,
   TANGO preparation, and programmable C13 decoupling during acquisition.
   Phase-sensitive `HSQC` and `HMQC` also support BIRD preparation.
   `gHMBC` supports the saved J filter, S6 composite pulse, paired phases,
   gradient selection, and status-C acquisition decoupling.
-  These sequences and `NOESY` and `ROESY` support four-pulse WET solvent
-  suppression with `c13wet='n'`. NOESY uses the saved relaxation and
-  mixing placement flags. Solvent presaturation, WET-time C13
-  irradiation, and shaped or rotor-synchronized gradients remain pending.
+  The correlation sequences, NOESY, ROESY, TOCSY, and zTOCSY support
+  four-pulse WET solvent suppression with `c13wet='n'`. NOESY uses the
+  saved relaxation and mixing placement flags. Shaped presaturation,
+  WET-time C13 irradiation, and shaped or rotor-synchronized gradients
+  remain pending.
   Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
@@ -195,8 +200,13 @@ in the new acquisition's parameter copy.
 - The C runtime supports functions, macros, arrays, structs and string
   parameters as well as VNMR delays, hard and named shaped observe pulses,
   coarse and fine observe and decoupler power, C13 `decrgpulse`,
-  `decshaped_pulse`, and `simpulse` with H1 observe, and z-gradient
-  control with `zgradpulse` and `rgradient('z',...)`.
+  `decshaped_pulse`, and `simpulse` and `simshaped_pulse` with H1
+  observe. The simultaneous shaped call centers RF1 and RF2 waveforms
+  from the site shape library. The C runtime supports
+  `zgradpulse` and `rgradient('z',...)`, carrier changes with
+  `obsoffset` and `decoffset`, and amplifier control with `obsblank`,
+  `obsunblank`, `decblank`, and `decunblank`. Carrier changes require idle
+  RF and the saved carriers must be restored before acquisition.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
@@ -205,9 +215,8 @@ in the new acquisition's parameter copy.
   fine phase increment for `xmtrphase` and `dcplrphase`.
   `ifzero`, `ifmod2zero`, `elsenz`, and
   `endif` run on the firmware. Branches must start and finish with RF and
-  gradients idle. The firmware
-  `loop`, `rlloop`, and `starthardloop` operations with bounded runtime
-  counts. Loops running concurrently with programmed RF require at least
+  gradients idle. Firmware `loop`, `rlloop`, and `starthardloop` use
+  bounded runtime counts. Loops running concurrently with programmed RF require at least
   one iteration on every scan. Explicit `startacq`, `acquire`, and
   `endacq` can collect the saved sample count over contiguous segments
   at the saved sweep width. `obsprgon`, `decprgon`, `spinlock`, and
@@ -235,6 +244,11 @@ in the new acquisition's parameter copy.
   recovery. `twopul` and `tancpht1` use the saved delay array for direct
   carbon and proton CP inversion recovery respectively. `satrec1d` uses
   the saved on-resonance saturation train and recovery delay array.
+  `hetcortancp2d` uses the saved proton FSLG settings, States phases,
+  and H-to-C contact. `onepult1rho` uses the saved `tlock` value or array,
+  with TPPM or SPINAL during the spin lock and acquisition. `onepulHrr`
+  quantizes the rotary-resonance intervals at the saved MAS rate and
+  archives the duration as `tHrrret`.
   `onepultoss` and `tancpxtoss` use the saved MAS rate and
   TOSS4 phase cycle for sideband suppression. The compiler checks RF
   amplitude and the 10% duty-cycle limit, including the TOSS4 decoupling

@@ -80,6 +80,14 @@ pub(crate) enum Event {
         channel: usize,
         power: f64,
     },
+    CarrierOffset {
+        channel: usize,
+        offset: f64,
+    },
+    AmplifierBlank {
+        channel: usize,
+        blank: bool,
+    },
     PhaseCode(Vec<u32>),
     SetPhase {
         channel: usize,
@@ -133,6 +141,7 @@ pub(crate) enum Event {
         value: u32,
     },
     PulsePair {
+        shapes: Option<[String; 2]>,
         widths: [f64; 2],
         phases: [u32; 2],
         before: f64,
@@ -870,6 +879,8 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::Gradient { .. }
             | Event::PhaseCode(_)
             | Event::SetPhase { .. }
+            | Event::CarrierOffset { .. }
+            | Event::AmplifierBlank { .. }
             | Event::ConditionalBegin { .. }
             | Event::ConditionalElse
             | Event::ConditionalEnd

@@ -230,6 +230,8 @@ impl Program {
         linker.func_wrap("psg", "delay", delay)?;
         linker.func_wrap("psg", "fine_power", fine_power)?;
         linker.func_wrap("psg", "coarse_power", coarse_power)?;
+        linker.func_wrap("psg", "carrier_offset", carrier_offset)?;
+        linker.func_wrap("psg", "amplifier_blank", amplifier_blank)?;
         linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
         linker.func_wrap("psg", "rt", real_time)?;
         linker.func_wrap("psg", "rt_init", initial_phase)?;
@@ -824,8 +826,42 @@ fn coarse_power(mut caller: Caller<'_, State<'_>>, channel: i32, power: f64) -> 
     })
 }
 
+fn carrier_offset(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    offset: f64,
+) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1) || !(-200_000.0..=200_000.0).contains(&offset) {
+        return Err(Error::new(
+            "C PSG offset must be within ±200 kHz on RF1 or RF2",
+        ));
+    }
+    caller.data_mut().emit(Event::CarrierOffset {
+        channel: channel as usize,
+        offset,
+    })
+}
+
+fn amplifier_blank(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    blank: i32,
+) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1) {
+        return Err(Error::new(
+            "Invalid 400-MR RF channel for amplifier blanking",
+        ));
+    }
+    caller.data_mut().emit(Event::AmplifierBlank {
+        channel: channel as usize,
+        blank: blank != 0,
+    })
+}
+
 fn pulse_pair(
     mut caller: Caller<'_, State<'_>>,
+    observe_shape: i32,
+    decouple_shape: i32,
     observe: f64,
     decouple: f64,
     first: i32,
@@ -847,7 +883,20 @@ fn pulse_pair(
         validate_time(recovery, 1.0, "receiver recovery")
             .map_err(|error| Error::new(error.to_string()))?;
     }
+    let shapes = if observe_shape == 0 && decouple_shape == 0 {
+        None
+    } else {
+        let read = |pointer| {
+            if pointer == 0 {
+                Ok(String::new())
+            } else {
+                read_string(&caller, pointer)
+            }
+        };
+        Some([read(observe_shape)?, read(decouple_shape)?])
+    };
     caller.data_mut().emit(Event::PulsePair {
+        shapes,
         widths: [observe, decouple],
         phases,
         before,

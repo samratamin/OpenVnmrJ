@@ -167,6 +167,8 @@ impl PsgParameters {
                             | custom::Event::Gradient { .. }
                             | custom::Event::PhaseCode(_)
                             | custom::Event::SetPhase { .. }
+                            | custom::Event::CarrierOffset { .. }
+                            | custom::Event::AmplifierBlank { .. }
                             | custom::Event::ConditionalBegin { .. }
                             | custom::Event::ConditionalElse
                             | custom::Event::ConditionalEnd

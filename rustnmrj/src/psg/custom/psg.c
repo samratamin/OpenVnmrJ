@@ -26,7 +26,10 @@ HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
 HOST("fine_power") void psg_fine_power(int channel, double amplitude);
 HOST("coarse_power") void psg_coarse_power(int channel, double power);
-HOST("pulse_pair") void psg_pulse_pair(double observe, double decouple,
+HOST("carrier_offset") void psg_carrier_offset(int channel, double offset);
+HOST("amplifier_blank") void psg_amplifier_blank(int channel, int blank);
+HOST("pulse_pair") void psg_pulse_pair(const char *obs_shape, const char *dec_shape,
+                                      double observe, double decouple,
                                       codeint first, codeint second, double before, double after);
 HOST("rt") void psg_rt(int op, codeint left, codeint right, codeint destination);
 HOST("rt_init") void psg_rt_init(double value, codeint variable);
@@ -37,7 +40,7 @@ HOST("pulse") void psg_pulse(int channel, const char *shape, double width, codei
 HOST("abort") void psg_abort(const char *message);
 
 double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
-double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq;
+double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
 double satdly, satfrq, satpwr;
 char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
@@ -128,6 +131,12 @@ void obspwrf(double amplitude) { psg_fine_power(0, amplitude); }
 void decpwrf(double amplitude) { psg_fine_power(1, amplitude); }
 void obspower(double power) { psg_coarse_power(0, power); }
 void decpower(double power) { psg_coarse_power(1, power); }
+void obsoffset(double offset) { psg_carrier_offset(0, offset); }
+void decoffset(double offset) { psg_carrier_offset(1, offset); }
+void obsblank(void) { psg_amplifier_blank(0, 1); }
+void obsunblank(void) { psg_amplifier_blank(0, 0); }
+void decblank(void) { psg_amplifier_blank(1, 1); }
+void decunblank(void) { psg_amplifier_blank(1, 0); }
 void zgradpulse(double amplitude, double duration) { psg_gradient(amplitude, duration); }
 void rgradient(char axis, double amplitude) { psg_gradient_level(axis, amplitude); }
 
@@ -149,8 +158,17 @@ void decrgpulse(double width, codeint phase, double before, double after)
 void simpulse(double observe_width, double decoupler_width, codeint observe_phase,
               codeint decoupler_phase, double before, double after)
 {
-    psg_pulse_pair(observe_width, decoupler_width, observe_phase,
+    psg_pulse_pair(0, 0, observe_width, decoupler_width, observe_phase,
                    decoupler_phase, before, after);
+}
+
+void simshaped_pulse(const char *observe, const char *decoupler,
+                     double observe_width, double decoupler_width,
+                     codeint observe_phase, codeint decoupler_phase,
+                     double before, double after)
+{
+    psg_pulse_pair(observe, decoupler, observe_width, decoupler_width,
+                   observe_phase, decoupler_phase, before, after);
 }
 
 void shaped_pulse(const char *name, double width, codeint phase,
@@ -178,7 +196,7 @@ void rustnmrj_sequence(void)
     READ(d1); READ(d2); READ(d3); READ(d4); READ(pw); READ(p1);
     READ(rof1); READ(rof2); READ(alfa); READ(at);
     READ(nt); READ(np); READ(sw); READ(sw1);
-    READ(tpwr); READ(dpwr); READ(sfrq); READ(dfrq);
+    READ(tpwr); READ(dpwr); READ(sfrq); READ(dfrq); READ(tof); READ(dof);
     READ(satdly); READ(satfrq); READ(satpwr);
 #undef READ
     getstr("dm", dm);

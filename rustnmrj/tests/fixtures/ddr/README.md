@@ -139,6 +139,21 @@ The compatibility test for the legacy bundle inspection command uses
   `400mr-hoststep.par` checks a fine phase table on RF1 and a fine phase
   register on RF2 with separately configured step sizes.
 
+- The four `400mr-tocsy-*.par` mixing patterns compare original MLEV17,
+  MLEV17c, DIPSI-2, and DIPSI-3 loops, shaped flipback, and States-TPPI.
+  `400mr-ztocsy.par` compares both RF shapes and their gradient timing.
+  `400mr-tocsy-sat.par` and `400mr-roesy-sat.par` add off-carrier and
+  on-carrier presaturation respectively.
+- `400mr-onepult1rho.par` compares zero and nonzero saved spin-lock
+  durations and separate mixing and acquisition decoupling.
+  `400mr-onepulhrr.par` compares rotary-resonance power, phase reversal,
+  and the MAS-derived interval. The two HETCOR cases compare FSLG
+  waveforms, States phase pairs, and both directions of the CP ramp.
+- `400mr-hostretune.par` compares RF1 and RF2 retuning, amplifier
+  blanking, and RF carrier restoration. `400mr-hostsimshape.par`
+  checks simultaneous hard and shaped pulses, waveform timing on both
+  transmitters, and centering with unequal widths.
+
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.
 The running abort cases use the original master1 exception encoding in

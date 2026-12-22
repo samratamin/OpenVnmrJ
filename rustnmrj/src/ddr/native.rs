@@ -39,6 +39,14 @@ impl Program {
             );
             changes.insert("at".to_owned(), points / (2.0 * sweep));
         }
+        if matches!(params.text("seqfil"), Some("onepulHrr" | "onepulhrr")) {
+            let half = super::solids::rotary_duration(&params)?;
+            let reported = (2.0 * half * 1e12).round() / 1e6;
+            if params.values("tHrrret").is_none() {
+                bytes.extend_from_slice(b"\ntHrrret 1 1 1000000 0 0 2 1 0 1 64\n1 0\n0\n");
+            }
+            changes.insert("tHrrret".to_owned(), reported);
+        }
         if !changes.is_empty() {
             bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
@@ -109,7 +117,9 @@ impl Program {
             .iter()
             .flat_map(|element| element.initial_phase.iter().copied())
             .collect::<Vec<_>>();
-        let low_core = startup.low_core(scan, count / phases, &initial_phase);
+        let sets_indirect = sequence.sets_indirect_counter();
+        let increments = if sets_indirect { count / phases } else { 1 };
+        let low_core = startup.low_core(scan, increments, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
                 || !elements.iter().any(Element::needs_rf2),
@@ -123,7 +133,7 @@ impl Program {
                 records.append(&mut waveforms[index]);
             }
             if let Some(solid) = &elements[0].solid {
-                records.extend(solid.preparation_pattern(node));
+                solid.preparation_patterns(node, &mut records);
                 if node == "rf2" {
                     records.push(solid.pattern());
                 }
@@ -132,7 +142,7 @@ impl Program {
             let mut gradient_used = false;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
-                let indirect = (count > 1 && (number - 1).is_multiple_of(phases))
+                let indirect = (sets_indirect && count > 1 && (number - 1).is_multiple_of(phases))
                     .then_some((number - 1) / phases);
                 gradient_used |= element.uses_gradient();
                 if element.activates_gradient() {
@@ -275,12 +285,17 @@ fn scan_words(
     }
     fifo.code
         .extend([NEXTSCAN, startup.points, scan.nt, 0, scan.block(), number]);
+    let mut final_gate = rf.map(|(_, gate)| gate);
     if let Some(solid) = &element.solid {
         fifo.code
             .extend(solid.native_instructions(node, &startup.receiver, number)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
-        let acquiring_with_rf = scan_events(startup, node, &mut fifo, element, scan.nt, number)?;
+        let (acquiring_with_rf, pulse_gate) =
+            scan_events(startup, node, &mut fifo, element, scan.nt, number)?;
+        if !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition()) {
+            final_gate = pulse_gate;
+        }
         if node != "lock1" {
             match node {
                 _ if element.has_explicit_acquisition() => {}
@@ -313,7 +328,7 @@ fn scan_words(
         fifo.code.push(NEXTCODESET);
     } else {
         if node != "lock1" {
-            if let Some((channel, mut gate)) = rf {
+            if let Some(((channel, _), mut gate)) = rf.zip(final_gate) {
                 if solid {
                     gate &= !0x0002_0000;
                 }
@@ -348,7 +363,7 @@ fn scan_events(
     element: &Element,
     scans: u32,
     number: u32,
-) -> Result<bool> {
+) -> Result<(bool, Option<u32>)> {
     let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
         0x0800_9000
@@ -370,6 +385,7 @@ fn scan_events(
         running: None,
     };
     compiler.emit(fifo, &element.events)?;
+    let post_gate = channel.map(|channel| compiler.rf_gates[channel][1]);
     if let Some(running) = compiler.running {
         ensure!(
             running.through_acquisition,
@@ -382,9 +398,9 @@ fn scan_events(
                 startup.receiver.acquire + startup.receiver.alfa
             };
         running.waveform.stop(fifo, ticks, 0x0803_e03e, 0x0802_e000);
-        return Ok(true);
+        return Ok((true, post_gate));
     }
-    Ok(false)
+    Ok((false, post_gate))
 }
 
 struct RunningProgram {
@@ -545,6 +561,7 @@ impl Timeline<'_> {
     fn emit_timed(&mut self, fifo: &mut Fifo, event: &Event) -> Result<()> {
         match *event {
             Event::StartAcquisition(ticks) if self.channel == Some(0) => {
+                self.rf_gates[0][1] = 0x0802_9000;
                 fifo.pending.extend([0x0802_f000, 0x0801_0000]);
                 fifo.delay(ticks);
             }
@@ -572,9 +589,25 @@ impl Timeline<'_> {
             Event::DecFinePower(bits) if self.channel == Some(1) => {
                 fifo.pending.push(0x1c00_0000 | bits)
             }
-            Event::ObserveBlank(blank) if self.channel == Some(0) => {
+            Event::AmplifierBlank { channel, blank } if self.channel == Some(channel) => {
+                let gate = match (channel, blank) {
+                    (0, true) => 0x0802_f000,
+                    (0, false) => 0x0802_9029,
+                    (1, true) => 0x0802_e000,
+                    (1, false) => 0x0802_8028,
+                    _ => unreachable!(),
+                };
+                fifo.pending.push(gate);
+                let post = if channel == 0 {
+                    0x0800_9000
+                } else {
+                    0x0800_8000
+                };
+                self.rf_gates[channel][1] = post | if blank { 0x0002_0000 } else { 0 };
+            }
+            Event::CarrierOffset { channel, offset } if self.channel == Some(channel) => {
                 fifo.pending
-                    .push(if blank { 0x0802_f000 } else { 0x0802_9029 });
+                    .extend(self.startup.channels[channel].offset_words(offset)?);
             }
             Event::TransmitGate { channel, on } if self.channel == Some(channel) => {
                 fifo.pending.push(0x0800_6000 | if on { 6 } else { 0 });
@@ -626,6 +659,26 @@ impl Timeline<'_> {
                     emit_phase_code(fifo, &table.definition);
                 }
                 fifo.delay(event.ticks());
+            }
+            Event::ShapedPair(ref pair) => {
+                if let Some((channel, shape)) = self
+                    .channel
+                    .and_then(|channel| pair.shapes[channel].as_ref().map(|shape| (channel, shape)))
+                {
+                    fifo.delay(pair.padding[channel]);
+                    emit_rf_pulse(
+                        fifo,
+                        pair.phases[channel],
+                        [pair.recovery[0], shape.ticks, pair.recovery[1]],
+                        Some(shape),
+                        None,
+                        self.rf_gates[channel],
+                    );
+                    fifo.pending.push(0x1800_ffff);
+                    fifo.delay(pair.padding[channel]);
+                } else {
+                    fifo.delay(pair.total);
+                }
             }
             Event::PulsePair(ref pair) => {
                 if let Some(index) = self.channel.filter(|&index| pair.widths[index] > 0) {

@@ -6,10 +6,19 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
+#[path = "solids/decoupling.rs"]
+mod decoupling;
+#[path = "solids/spin.rs"]
+mod spin;
+use decoupling::Decoupler;
+pub(super) use spin::rotary_duration;
 #[path = "solids/depth.rs"]
 mod depth;
 #[path = "solids/exsy.rs"]
 mod exsy;
+#[path = "solids/hetcor.rs"]
+mod hetcor;
+pub(super) use hetcor::Fslg;
 #[path = "solids/inversion.rs"]
 mod inversion;
 #[path = "solids/ramp.rs"]
@@ -23,6 +32,7 @@ mod toss;
 #[path = "solids/wise.rs"]
 mod wise;
 use ramp::Ramp;
+use std::sync::Arc;
 
 const RT_TABLE: u32 = 0xacd0_0081;
 const TASSIGN: u32 = 0xacd0_007f;
@@ -70,6 +80,10 @@ pub(super) const PARAMETERS: &[&str] = &[
     "tXmix",
     "tHmix",
     "srate",
+    "nHrr",
+    "tlock",
+    "aXlock",
+    "aHrr",
     "pwXtoss",
     "aXtoss",
     "rd",
@@ -80,9 +94,8 @@ pub(super) struct Onepul {
     pub d1: u64,
     observe_power: u32,
     observe_width: u64,
-    dec_power: u32,
-    dec_width: u64,
-    phases: [f64; DEC_STATES as usize],
+    decoupling: Decoupler,
+    spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
     acquisition: u64,
@@ -91,6 +104,7 @@ pub(super) struct Onepul {
     contact: Option<Contact>,
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
+    hetcor: Option<hetcor::Hetcor>,
     relaxation: Option<relaxation::Relaxation>,
     inversion: Option<inversion::Inversion>,
     toss: Option<toss::Toss>,
@@ -146,7 +160,7 @@ fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
 
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
-        Self::read_for_scan(params, None, None)
+        Self::read_for_scan(params, None, None, None)
     }
 
     pub fn read_indirect(
@@ -154,18 +168,20 @@ impl Onepul {
         evolution: f64,
         maximum: f64,
         quadrature: bool,
+        fslg: Option<Arc<Fslg>>,
     ) -> Result<Self> {
-        Self::read_for_scan(params, Some((evolution, maximum, quadrature)), None)
+        Self::read_for_scan(params, Some((evolution, maximum, quadrature)), None, fslg)
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay))
+        Self::read_for_scan(params, None, Some(delay), None)
     }
 
     fn read_for_scan(
         params: &Parameters,
         indirect: Option<(f64, f64, bool)>,
         relaxation: Option<f64>,
+        fslg: Option<Arc<Fslg>>,
     ) -> Result<Self> {
         ensure!(
             params.text("tn") == Some("C13")
@@ -195,25 +211,7 @@ impl Onepul {
                 bounded(name, min, max)
             }
         };
-        let (a, pw, ph, signs, multipliers) = match params.text("Hseq") {
-            Some("tppm") => (
-                "aHtppm",
-                "pwHtppm",
-                "phHtppm",
-                [1.0; 8],
-                [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
-            ),
-            Some("spinal") => (
-                "aHspinal",
-                "pwHspinal",
-                "phHspinal",
-                [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0],
-                [1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 1.5, -1.5],
-            ),
-            _ => anyhow::bail!("400-MR solids supports programmed TPPM and SPINAL decoupling"),
-        };
-        let angle = bounded(ph, 0.001, 360.0)?;
-        let phases = std::array::from_fn(|index| signs[index / 8] * multipliers[index % 8] * angle);
+        let decoupling = Decoupler::read(params, "H")?;
         let d1 = bounded("d1", 0.0, 600.0)?;
         let sequence = params.text("seqfil");
         let cross_polarization = matches!(
@@ -223,6 +221,7 @@ impl Onepul {
                     | "tancpxecho"
                     | "tancpxhahnecho"
                     | "wisetancp2d"
+                    | "hetcortancp2d"
                     | "tancpxt1"
                     | "tancpht1"
                     | "tancpxtoss"
@@ -321,8 +320,23 @@ impl Onepul {
         let mut off = d1 + 4e-6;
         let mut exsy = None;
         let mut wise = None;
+        let mut hetcor = None;
         if let Some((evolution, maximum, quadrature)) = indirect {
-            if sequence == Some("wisetancp2d") {
+            if let Some(fslg) = fslg {
+                let tilt = seconds("pwHtilt", 0.05e-6, 100e-6)?;
+                let width = seconds("pwH90", 0.05e-6, 100e-6)?;
+                ensure!(
+                    width - tilt >= 0.05e-6,
+                    "400-MR HETCOR pwH90 must exceed pwHtilt by at least four ticks"
+                );
+                tx += tilt + maximum;
+                hetcor = Some(hetcor::Hetcor {
+                    evolution: delay_ticks(evolution),
+                    tilt: delay_ticks(tilt),
+                    quadrature,
+                    fslg,
+                });
+            } else if sequence == Some("wisetancp2d") {
                 let mixing = seconds("tHmix", 0.0, 600.0)?;
                 tx += 2.0 * seconds("pwH90", 0.05e-6, 100e-6)?;
                 // Check each scan with its own RF-off interval.
@@ -355,9 +369,24 @@ impl Onepul {
                 });
             }
         }
+        let spin = match sequence {
+            Some("onepult1rho") => {
+                let duration = relaxation.context("Missing onepult1rho tlock")?;
+                let spin = spin::Spin::lock(params, duration, power("aXlock")?)?;
+                tx += spin.ticks() as f64 / super::CLOCK;
+                Some(spin)
+            }
+            Some("onepulHrr" | "onepulhrr") => {
+                let spin =
+                    spin::Spin::rotary(rotary_duration(params)?, bounded("aHrr", 0.0, 4095.0)?)?;
+                tx += spin.ticks() as f64 / super::CLOCK;
+                Some(spin)
+            }
+            _ => None,
+        };
         let mut cp_relaxation = None;
         let mut inversion = None;
-        if let Some(delay) = relaxation {
+        if let Some(delay) = relaxation.filter(|_| sequence != Some("onepult1rho")) {
             if sequence != Some("satrec1d") {
                 off += delay;
             }
@@ -422,9 +451,8 @@ impl Onepul {
             d1: delay_ticks(d1),
             observe_power,
             observe_width: delay_ticks(observe_width),
-            dec_power: power(a)?,
-            dec_width: delay_ticks(microseconds(pw, 0.500_001, 100.0)?),
-            phases,
+            decoupling,
+            spin,
             receiver_delay: delay_ticks(receiver_delay),
             acquisition_delay: delay_ticks(acquisition_delay),
             acquisition: delay_ticks(acquisition),
@@ -433,6 +461,7 @@ impl Onepul {
             contact,
             exsy,
             wise,
+            hetcor,
             relaxation: cp_relaxation,
             inversion,
             toss,
@@ -451,6 +480,8 @@ impl Onepul {
         (self.d1
             + trigger_time
             + self.observe_width
+            + self.spin.as_ref().map_or(0, spin::Spin::ticks)
+            + self.hetcor.as_ref().map_or(0, |scan| scan.evolution)
             + self.echo.as_ref().map_or(0, Echo::ticks)
             + self
                 .contact
@@ -482,41 +513,50 @@ impl Onepul {
     }
 
     pub fn pattern(&self) -> Record {
-        // soliddecshapes.h writes these phase values with three decimals.
-        let phase_words = self.phases.map(|angle| {
-            let decimal = (angle * 1000.0).round_ties_even() / 1000.0;
-            let bits = ((decimal.rem_euclid(360.0) * 65536.0 / 360.0 + 0.5) as u32) & 0xffff;
-            0x9000_0000 | bits
-        });
-        super::pattern::record(self.decoupler_pattern_id(), phase_words.to_vec())
+        self.decoupling.record(self.decoupler_pattern_id())
     }
 
-    pub fn preparation_pattern(&self, node: &str) -> Option<Record> {
+    pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
         if node == "rf1"
             && let Some(inversion::Inversion {
                 preparation: inversion::Preparation::Saturation(saturation),
                 ..
             }) = &self.inversion
         {
-            return Some(saturation.record());
+            records.push(saturation.record());
         }
-        let ramp = self.contact.as_ref()?.ramp.as_ref()?;
-        ((ramp.observe && node == "rf1") || (!ramp.observe && node == "rf2")).then(|| ramp.record())
+        if node == "rf2" {
+            if let Some(spin) = &self.spin {
+                records.extend(spin.pattern());
+            }
+            if let Some(hetcor) = &self.hetcor {
+                records.push(hetcor.fslg.record());
+            }
+        }
+        if let Some(ramp) = self
+            .contact
+            .as_ref()
+            .and_then(|contact| contact.ramp.as_ref())
+            && ((ramp.observe && node == "rf1") || (!ramp.observe && node == "rf2"))
+        {
+            records.push(ramp.record(self.contact_pattern_id()));
+        }
+    }
+
+    fn contact_pattern_id(&self) -> u32 {
+        if self.hetcor.is_some() { 2 } else { 1 }
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
-        if self
+        let ramp = self
             .contact
             .as_ref()
-            .is_some_and(|contact| contact.ramp.is_some())
-            || self.inversion.as_ref().is_some_and(|inversion| {
-                matches!(inversion.preparation, inversion::Preparation::Saturation(_))
-            })
-        {
-            2
-        } else {
-            1
-        }
+            .is_some_and(|contact| contact.ramp.is_some());
+        let saturation = self.inversion.as_ref().is_some_and(|inversion| {
+            matches!(inversion.preparation, inversion::Preparation::Saturation(_))
+        });
+        1 + u32::from(ramp || saturation || matches!(self.spin, Some(spin::Spin::Lock { .. })))
+            + u32::from(self.hetcor.is_some())
     }
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
@@ -562,6 +602,26 @@ impl Onepul {
         if node == "rf1" {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(spin) = &self.spin {
+            spin.prepare(self, &mut fifo, node);
+            match node {
+                "rf1" => self.observe_acquire(&mut fifo),
+                "rf2" => self.program_decoupler(&mut fifo),
+                "lock1" => {}
+                _ => {
+                    fifo.delay(self.receiver_delay);
+                    if node == "ddr1" {
+                        fifo.flush();
+                        receive(&mut fifo)?;
+                    } else {
+                        fifo.delay(self.acquisition_delay);
+                        fifo.delay(self.acquisition);
+                    }
+                }
+            }
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(depth) = &self.depth {
             depth.emit(self, &mut fifo, node);
@@ -614,7 +674,10 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(wise) = &self.wise {
+            if let Some(hetcor) = &self.hetcor {
+                hetcor.prepare(self, contact, &mut fifo, node);
+                self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
+            } else if let Some(wise) = &self.wise {
                 wise.prepare(self, &mut fifo, node, contact);
                 self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
             } else {
@@ -865,7 +928,7 @@ impl Onepul {
             && ramp.observe == observe
         {
             fifo.pending.push(0x1c00_0000 | ramp.fine);
-            ramp.play(fifo, self.scans);
+            ramp.play(fifo, self.scans, self.contact_pattern_id());
         } else {
             fifo.pending.push(0x1c00_0000 | power);
             fifo.delay(contact.ticks);
@@ -951,47 +1014,13 @@ impl Onepul {
     }
 
     fn start_decoupling(&self, fifo: &mut Fifo) {
-        fifo.pending
-            .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | self.dec_power]);
-        fifo.flush();
-        let state = self.dec_width as u32;
-        let cycle = DEC_STATES * state;
-        fifo.code.extend([
-            DECPROGON,
-            self.decoupler_pattern_id(),
-            0,
-            cycle,
-            0,
-            state,
-            1,
-            0,
-            0,
-            cycle / self.scans,
-            1,
-            0,
-            0,
-        ]);
+        self.decoupling
+            .start(fifo, self.decoupler_pattern_id(), self.scans);
     }
 
     fn stop_decoupling(&self, fifo: &mut Fifo, ticks: u64) {
-        if ticks == 0 {
-            fifo.code.extend([DECPROGOFF, 0, 3, 0, 0, 1, 0]);
-        } else {
-            fifo.pending
-                .extend([0x0803_e03e, 0x0400_0000 | self.dec_width as u32]);
-            fifo.flush();
-            fifo.code.extend([
-                DECPROGOFF,
-                self.decoupler_pattern_id(),
-                2,
-                (ticks >> 32) as u32,
-                ticks as u32,
-                1,
-                0,
-            ]);
-        }
-        fifo.pending
-            .extend([0x0800_e000, 0x1800_ffff, 0x0800_6000, 0x0802_8028]);
+        self.decoupling
+            .stop(fifo, self.decoupler_pattern_id(), ticks);
     }
 
     fn receive(&self, fifo: &mut Fifo, reference: &[u32]) -> Result<()> {

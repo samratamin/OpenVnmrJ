@@ -21,6 +21,8 @@ const INITDDR: u32 = 0xacd0_00d2;
 const NEXTSCANDDR: u32 = 0xacd0_00d4;
 const SETACQ_DDR: u32 = 0xacd0_00d3;
 const MIN_DELAY: u64 = 4;
+const TUNING_WORDS: usize = 19;
+pub(super) const OFFSET_TICKS: u64 = TUNING_WORDS as u64 * MIN_DELAY;
 const RF_REGISTER_DEFAULTS: [u32; 3] = [0x1800_ffff, 0x1400_0000, 0x1000_0000];
 
 pub(super) struct Startup {
@@ -524,7 +526,10 @@ pub(super) struct Rf {
     temperature_compensation: u32,
     attenuator: u32,
     max_power: f64,
-    tuning: [u32; 19],
+    tuning: [u32; TUNING_WORDS],
+    frequency_base: f64,
+    band: [f64; 2],
+    system_if: f64,
 }
 
 impl Rf {
@@ -608,6 +613,7 @@ impl Rf {
         let tune_power = params
             .number(tune)
             .map_or(u32::MAX, |power| power as i32 as u32);
+        let system_if = site.range("iffreq", 20.0, 20.0)?;
         Ok(Self {
             fine: 0x1c00_0000 | fine,
             gate,
@@ -618,8 +624,20 @@ impl Rf {
             temperature_compensation,
             attenuator: AUX | 0x600 | attenuator(coarse),
             max_power: limit,
-            tuning: tuning(frequency_base + offset / 1e6 + site.range("iffreq", 20.0, 20.0)?)?,
+            tuning: tuning(frequency_base + offset / 1e6 + system_if)?,
+            frequency_base,
+            band: [low, high],
+            system_if,
         })
+    }
+
+    pub(super) fn offset_words(&self, offset: f64) -> Result<[u32; TUNING_WORDS]> {
+        let actual = self.frequency_base + offset / 1e6;
+        ensure!(
+            offset.abs() <= 200_000.0 && (self.band[0]..=self.band[1]).contains(&actual),
+            "400-MR offset {offset} Hz puts {actual} MHz outside the supported RF profile"
+        );
+        tuning(actual + self.system_if)
     }
 
     pub fn coarse_word(&self, power: f64) -> Result<u32> {
@@ -695,7 +713,7 @@ fn attenuator(power: f64) -> u32 {
     !(pad | ((loss as u8 & 63).reverse_bits() >> 1)) as u32
 }
 
-fn tuning(mhz: f64) -> Result<[u32; 19]> {
+fn tuning(mhz: f64) -> Result<[u32; TUNING_WORDS]> {
     // Synthesizer.cpp VARDDS breakpoints, ftw1_base, ftw2_base, format_dds.
     let hz = mhz * 1e6;
     let high = hz as f32 > 325e6_f32;

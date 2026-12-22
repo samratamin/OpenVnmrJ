@@ -1291,6 +1291,23 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-roesy-flip.par"),
             (0, ConsoleFamily::Mr, true, "400mr-roesy-flip.par"),
             (0, ConsoleFamily::Mr, false, "400mr-roesy-dante.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tocsy-mlev17c.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tocsy-mlev17.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tocsy-dipsi2.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tocsy-dipsi3.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ztocsy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tocsy-sat.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-roesy-sat.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetcor.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetcor-observe.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepult1rho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepulhrr.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tocsy-mlev17c.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ztocsy.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tocsy-sat.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hetcor.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepult1rho.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepulhrr.par"),
             (0, ConsoleFamily::Mr, false, "400mr-twopul.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpht1.par"),
             (0, ConsoleFamily::Mr, false, "400mr-satrec1d.par"),
@@ -1312,6 +1329,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostbranch.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostphases.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hoststep.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostretune.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostsimshape.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostretune.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostsimshape.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hoststep.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostptable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostbranch.par"),
@@ -1344,6 +1365,9 @@ mod tests {
                         | "400mr-tancpxtoss.par"
                         | "400mr-hostphases.par"
                         | "400mr-hoststep.par"
+                        | "400mr-hostretune.par"
+                        | "400mr-hostsimshape.par"
+                        | "400mr-onepulhrr.par"
                         | "400mr-hostptable.par"
                 );
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
@@ -1355,6 +1379,8 @@ mod tests {
                     | "400mr-hostbranch.par"
                     | "400mr-hostphases.par"
                     | "400mr-hoststep.par"
+                    | "400mr-hostretune.par"
+                    | "400mr-hostsimshape.par"
                     | "400mr-hostptable.par"
                     | "400mr-hostrotor.par"
                     | "400mr-hostduplex.par"
@@ -1394,6 +1420,15 @@ mod tests {
                     | "400mr-roesy-troesy.par"
                     | "400mr-roesy-flip.par"
                     | "400mr-roesy-dante.par"
+                    | "400mr-tocsy-mlev17c.par"
+                    | "400mr-tocsy-mlev17.par"
+                    | "400mr-tocsy-dipsi2.par"
+                    | "400mr-tocsy-dipsi3.par"
+                    | "400mr-ztocsy.par"
+                    | "400mr-tocsy-sat.par"
+                    | "400mr-roesy-sat.par"
+                    | "400mr-hetcor.par"
+                    | "400mr-hetcor-observe.par"
                     | "400mr-hostbranch.par"
                     | "400mr-hosttabmath.par"
                     | "400mr-wise.par"
@@ -1403,8 +1438,12 @@ mod tests {
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
-                    "400mr-gcosy.par" | "400mr-tancpxt1.par" | "400mr-twopul.par"
-                    | "400mr-tancpht1.par" | "400mr-satrec1d.par" => (1024, 3),
+                    "400mr-gcosy.par"
+                    | "400mr-tancpxt1.par"
+                    | "400mr-twopul.par"
+                    | "400mr-tancpht1.par"
+                    | "400mr-satrec1d.par"
+                    | "400mr-onepult1rho.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
@@ -1851,6 +1890,12 @@ mod tests {
                     | "400mr-satrec1d.par"
             ) {
                 assert_eq!(dataset.params.values("d2"), saved.values("d2"));
+            }
+            if fixture_name == "400mr-onepult1rho.par" {
+                assert_eq!(dataset.params.values("tlock"), saved.values("tlock"));
+            }
+            if fixture_name == "400mr-onepulhrr.par" {
+                assert_eq!(dataset.params.number("tHrrret"), Some(9999.0));
             }
             if !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);

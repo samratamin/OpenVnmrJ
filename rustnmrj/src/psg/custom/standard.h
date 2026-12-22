@@ -21,7 +21,7 @@ enum {
 };
 
 extern double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
-extern double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq;
+extern double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
 extern double satdly, satfrq, satpwr;
 extern char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
@@ -89,6 +89,12 @@ void obspwrf(double amplitude);
 void decpwrf(double amplitude);
 void obspower(double power);
 void decpower(double power);
+void obsoffset(double offset);
+void decoffset(double offset);
+void obsblank(void);
+void obsunblank(void);
+void decblank(void);
+void decunblank(void);
 void zgradpulse(double amplitude, double duration);
 void rgradient(char axis, double amplitude);
 void pulse(double width, codeint phase);
@@ -97,6 +103,10 @@ void decrgpulse(double width, codeint phase, double before, double after);
 void simpulse(double observe_width, double decoupler_width,
               codeint observe_phase, codeint decoupler_phase,
               double before, double after);
+void simshaped_pulse(const char *observe, const char *decoupler,
+                     double observe_width, double decoupler_width,
+                     codeint observe_phase, codeint decoupler_phase,
+                     double before, double after);
 void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after);
 void decshaped_pulse(const char *name, double width, codeint phase,

@@ -3,7 +3,7 @@ use super::solids::{self, Onepul};
 use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};
 use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 #[path = "cpmg.rs"]
 mod cpmg;
@@ -14,9 +14,15 @@ use heteronuclear::{Correlation, Heteronuclear};
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
+#[path = "presaturation.rs"]
+mod presaturation;
+use presaturation::Presaturation;
 #[path = "roesy.rs"]
 mod roesy;
 use roesy::Roesy;
+#[path = "tocsy.rs"]
+mod tocsy;
+use tocsy::Tocsy;
 #[path = "wet.rs"]
 mod wet;
 use wet::Wet4;
@@ -25,11 +31,12 @@ pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
     Onepul,
-    SolidIndirect(Indirect),
-    SolidRecovery(Vec<f64>),
+    SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
+    SolidRecovery { delays: Vec<f64>, uses_d2: bool },
     Custom(Custom),
     Noesy(Noesy),
     Roesy(Roesy),
+    Tocsy(Tocsy),
     Heteronuclear(Heteronuclear),
 }
 
@@ -132,6 +139,7 @@ pub(super) enum Event {
         power: f64,
     },
     PulsePair(PulsePair),
+    ShapedPair(ShapedPair),
     Gradient(Gradient),
     GradientLevel(u32),
     ProgramStart {
@@ -153,7 +161,14 @@ pub(super) enum Event {
         channel: usize,
         on: bool,
     },
-    ObserveBlank(bool),
+    AmplifierBlank {
+        channel: usize,
+        blank: bool,
+    },
+    CarrierOffset {
+        channel: usize,
+        offset: f64,
+    },
     Loop(HardwareLoop),
     RotorSync {
         register: u32,
@@ -196,6 +211,53 @@ pub(super) struct HardwareLoop {
     pub repetitions: [u32; 2],
     pub body_ticks: u64,
     pub body: Vec<Event>,
+}
+
+pub(super) struct ShapedPair {
+    pub shapes: [Option<Playback>; 2],
+    pub phases: [u32; 2],
+    pub padding: [u64; 2],
+    pub recovery: [u64; 2],
+    pub total: u64,
+}
+
+impl ShapedPair {
+    fn read(
+        shapes: [Option<Playback>; 2],
+        phases: [u32; 2],
+        before: f64,
+        after: f64,
+    ) -> Result<Option<Self>> {
+        let widths = shapes
+            .each_ref()
+            .map(|shape| shape.as_ref().map_or(0, |shape| shape.ticks));
+        let longest = widths[0].max(widths[1]);
+        if longest == 0 {
+            return Ok(None);
+        }
+        // Legacy gensim2shaped_pulse tracks even durations. Reject a waveform
+        // whose actual duration would diverge from that controller timeline.
+        ensure!(
+            widths.iter().all(|ticks| ticks.is_multiple_of(2)),
+            "400-MR simultaneous shaped pulse needs even waveform durations in ticks"
+        );
+        let padding = widths.map(|ticks| (longest - ticks) / 2);
+        ensure!(
+            padding
+                .into_iter()
+                .zip(widths)
+                .all(|(pad, width)| width == 0 || pad == 0 || pad >= 4),
+            "400-MR simultaneous shaped pulse centering needs at least four ticks of padding"
+        );
+        let recovery = [delay_ticks(before), delay_ticks(after)];
+        Ok(Some(Self {
+            shapes,
+            phases,
+            padding,
+            recovery,
+            total: recovery[0] + longest + recovery[1],
+        }))
+    }
 }
 
 pub(super) struct PulsePair {
@@ -299,13 +361,19 @@ impl Element {
                         on: true
                     }
             ) || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
+                || matches!(event, Event::ShapedPair(pair) if pair.shapes[1].is_some())
         })
     }
 
     pub fn needs_rf2(&self) -> bool {
         self.uses_decoupler()
             || Event::any(&self.events, &|event| {
-                matches!(event, Event::Spinlock { channel: 1, .. })
+                matches!(
+                    event,
+                    Event::Spinlock { channel: 1, .. }
+                        | Event::CarrierOffset { channel: 1, .. }
+                        | Event::AmplifierBlank { channel: 1, .. }
+                )
             })
     }
 
@@ -389,13 +457,15 @@ impl Event {
             | Self::ProgramStop(_)
             | Self::AcquisitionProgram(_)
             | Self::TransmitGate { .. }
-            | Self::ObserveBlank(_) => 0,
+            | Self::AmplifierBlank { .. } => 0,
+            Self::CarrierOffset { .. } => super::startup::OFFSET_TICKS,
             Self::FinePower(_)
             | Self::DecFinePower(_)
             | Self::PhaseCode(_)
             | Self::GradientLevel(_) => 0,
             Self::CoarsePower { .. } => 4,
             Self::PulsePair(ref pair) => pair.total,
+            Self::ShapedPair(ref pair) => pair.total,
             Self::Gradient(gradient) => gradient.ticks,
         }
     }
@@ -410,7 +480,8 @@ impl Event {
             Self::Loop(_)
                 | Self::Conditional(_)
                 | Self::SetPhase { .. }
-                | Self::ObserveBlank(_)
+                | Self::AmplifierBlank { .. }
+                | Self::CarrierOffset { .. }
                 | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
                 | Self::StartAcquisition(_)
@@ -425,6 +496,7 @@ impl Event {
                 | Self::DecFinePower(_)
                 | Self::CoarsePower { .. }
                 | Self::PulsePair(_)
+                | Self::ShapedPair(_)
                 | Self::GradientLevel(_)
                 | Self::PhaseCode(_)
         )
@@ -440,37 +512,50 @@ impl Sequence {
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
                 "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
-                | "tancpxhahnecho" | "onepultoss" | "tancpxtoss",
+                | "tancpxhahnecho" | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
             ) => Ok(Self::Onepul),
             Some("exsy2d" | "wisetancp2d") => {
-                Ok(Self::SolidIndirect(Indirect::saved(params, true)?))
+                Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
-            Some(name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d")) => {
+            Some("hetcortancp2d") => Ok(Self::SolidIndirect(
+                Indirect::saved(params, true)?,
+                Some(Arc::new(solids::Fslg::read(params)?)),
+            )),
+            Some(name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho")) => {
+                let parameter = if name == "onepult1rho" { "tlock" } else { "d2" };
+                let scale = if name == "onepult1rho" && params.is_pulse(parameter) {
+                    1e-6
+                } else {
+                    1.0
+                };
                 let delays = params
-                    .values("d2")
-                    .with_context(|| format!("Missing {name} d2"))?;
+                    .values(parameter)
+                    .with_context(|| format!("Missing {name} {parameter}"))?;
+                let array = params.text("array").unwrap_or_default();
                 ensure!(
                     params.number("ni").unwrap_or_default() <= 1.0
-                        && matches!(
-                            (params.text("array").unwrap_or_default(), delays.len()),
-                            ("", 1) | ("d2", 2..=8192)
-                        ),
-                    "400-MR {name} accepts a single d2 or array='d2'"
+                        && (matches!((array, delays.len()), ("", 1))
+                            || array == parameter && (2..=8192).contains(&delays.len())),
+                    "400-MR {name} accepts a single {parameter} or array='{parameter}'"
                 );
                 let delays = delays
                     .iter()
                     .map(|delay| {
-                        let seconds: f64 = delay
+                        let value: f64 = delay
                             .parse()
-                            .with_context(|| format!("Invalid {name} recovery delay"))?;
+                            .with_context(|| format!("Invalid {name} {parameter}"))?;
+                        let seconds = value * scale;
                         ensure!(
                             (0.0..=600.0).contains(&seconds),
-                            "{name} d2 outside 0–600 seconds"
+                            "{name} {parameter} outside 0–600 seconds"
                         );
                         Ok(seconds)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(Self::SolidRecovery(delays))
+                Ok(Self::SolidRecovery {
+                    delays,
+                    uses_d2: parameter == "d2",
+                })
             }
             Some("gHSQC" | "ghsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
                 params,
@@ -492,6 +577,8 @@ impl Sequence {
                 params,
                 Correlation::Ghmbc,
             )?)),
+            Some("TOCSY" | "tocsy") => Ok(Self::Tocsy(Tocsy::read(params, false)?)),
+            Some("zTOCSY" | "ztocsy") => Ok(Self::Tocsy(Tocsy::read(params, true)?)),
             Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
             Some(name) => Ok(Self::Custom(Custom {
@@ -511,7 +598,7 @@ impl Sequence {
     pub fn is_solid(&self) -> bool {
         matches!(
             self,
-            Self::Onepul | Self::SolidIndirect(_) | Self::SolidRecovery(_)
+            Self::Onepul | Self::SolidIndirect(..) | Self::SolidRecovery { .. }
         )
     }
 
@@ -524,9 +611,10 @@ impl Sequence {
             }) => plan.increments,
             Self::Noesy(noesy) => noesy.plan.increments,
             Self::Roesy(roesy) => roesy.plan.increments,
+            Self::Tocsy(tocsy) => tocsy.plan.increments,
             Self::Heteronuclear(correlation) => correlation.plan.increments,
-            Self::SolidIndirect(plan) => plan.increments,
-            Self::SolidRecovery(delays) => delays.len() as u32,
+            Self::SolidIndirect(plan, _) => plan.increments,
+            Self::SolidRecovery { delays, .. } => delays.len() as u32,
             _ => 1,
         };
         increments * self.phases()
@@ -541,14 +629,19 @@ impl Sequence {
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
             Self::Roesy(roesy) => roesy.plan.phases,
+            Self::Tocsy(tocsy) => tocsy.plan.phases,
             Self::Heteronuclear(correlation) => correlation.plan.phases,
-            Self::SolidIndirect(plan) => plan.phases,
+            Self::SolidIndirect(plan, _) => plan.phases,
             _ => 1,
         }
     }
 
+    pub fn sets_indirect_counter(&self) -> bool {
+        !matches!(self, Self::SolidRecovery { uses_d2: false, .. })
+    }
+
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
-        let Self::SolidIndirect(plan) = self else {
+        let Self::SolidIndirect(plan, _) = self else {
             return None;
         };
         let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
@@ -566,7 +659,7 @@ impl Sequence {
             "Use --inspect-mr-site for this 400-MR sequence"
         );
         ensure!(
-            !matches!(self, Self::SolidRecovery(_)),
+            !matches!(self, Self::SolidRecovery { .. }),
             "Use --inspect-mr-site for 400-MR inversion recovery"
         );
         Ok(())
@@ -665,7 +758,7 @@ impl Sequence {
                 initial_phase: Vec::new(),
                 solid: Some(Onepul::read(params)?),
             }),
-            Self::SolidRecovery(delays) => {
+            Self::SolidRecovery { delays, .. } => {
                 for &delay in delays {
                     elements.push(Element {
                         events: Vec::new(),
@@ -675,7 +768,7 @@ impl Sequence {
                     });
                 }
             }
-            Self::SolidIndirect(plan) => {
+            Self::SolidIndirect(plan, fslg) => {
                 let maximum = plan.delay(plan.increments - 1);
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
@@ -689,6 +782,7 @@ impl Sequence {
                                 evolution,
                                 maximum,
                                 phase == 2,
+                                fslg.clone(),
                             )?),
                         });
                     }
@@ -720,6 +814,13 @@ impl Sequence {
                             index,
                             phase == 2,
                         )?);
+                    }
+                }
+            }
+            Self::Tocsy(tocsy) => {
+                for index in 0..tocsy.plan.increments {
+                    for phase in 1..=tocsy.plan.phases {
+                        elements.push(tocsy.element(scan, runtime, patterns, index, phase == 2)?);
                     }
                 }
             }
@@ -835,6 +936,8 @@ impl Custom {
         let mut programmed = [false; 2];
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
+        let saved_offsets = ["tof", "dof"].map(|name| params.number(name).unwrap_or_default());
+        let mut offsets = saved_offsets;
         let mut acquisition = ExplicitAcquisition::default();
         let nf = |value| -> Result<u32> {
             ensure!(
@@ -871,6 +974,10 @@ impl Custom {
             }
             match event {
                 custom::Event::Status { acquire } => {
+                    ensure!(
+                        !acquire || offsets == saved_offsets,
+                        "Restore saved RF offsets before acquisition"
+                    );
                     ensure!(
                         loops.is_empty(),
                         "VNMR status must be outside a 400-MR hardware loop"
@@ -1038,6 +1145,10 @@ impl Custom {
                 }
                 custom::Event::StartAcquisition(delay) => {
                     ensure!(
+                        offsets == saved_offsets,
+                        "Restore saved RF offsets before acquisition"
+                    );
+                    ensure!(
                         loops.is_empty() && !programmed[0] && !transmit[0],
                         "400-MR startacq needs an idle observe transmitter outside hardware loops"
                     );
@@ -1107,6 +1218,28 @@ impl Custom {
                     transmit[channel] = false;
                     events.push(Event::ProgramStop(channel));
                 }
+                custom::Event::CarrierOffset { channel, offset } => {
+                    ensure!(
+                        !programmed[channel]
+                            && !transmit[channel]
+                            && loops.is_empty()
+                            && conditionals.is_empty()
+                            && !acquisition.closed,
+                        "400-MR carrier changes require idle RF outside loops, conditionals, and acquisition"
+                    );
+                    offsets[channel] = offset;
+                    events.push(Event::CarrierOffset { channel, offset });
+                }
+                custom::Event::AmplifierBlank { channel, blank } => {
+                    ensure!(
+                        !programmed[channel]
+                            && !transmit[channel]
+                            && loops.is_empty()
+                            && conditionals.is_empty(),
+                        "400-MR amplifier blanking requires idle RF outside loops and conditionals"
+                    );
+                    events.push(Event::AmplifierBlank { channel, blank });
+                }
                 custom::Event::TransmitGate { channel, on } => {
                     // genTxGateOnOff does not change a controller reserved by progDecOn.
                     if !programmed[channel] {
@@ -1142,6 +1275,7 @@ impl Custom {
                     events.push(Event::GradientLevel(gradient_level));
                 }
                 custom::Event::PulsePair {
+                    shapes,
                     widths,
                     phases,
                     before,
@@ -1154,15 +1288,30 @@ impl Custom {
                     {
                         continue;
                     }
-                    if let Some(pair) =
-                        PulsePair::read(widths, phases.map(firmware_phase), before, after)?
-                    {
-                        for (width, gate) in pair.widths.into_iter().zip(&mut transmit) {
-                            if width > 0 {
-                                *gate = false;
+                    let phases = phases.map(firmware_phase);
+                    if let Some(shapes) = shapes {
+                        let mut playback = [None, None];
+                        for (channel, (name, width)) in shapes.into_iter().zip(widths).enumerate() {
+                            if delay_ticks(width) > 0 {
+                                let name = if name.is_empty() { "hard" } else { &name };
+                                playback[channel] =
+                                    Some(patterns.playback(channel, runtime, name, width)?);
+                                transmit[channel] = false;
                             }
                         }
-                        events.push(Event::PulsePair(pair));
+                        events.extend(
+                            ShapedPair::read(playback, phases, before, after)?
+                                .map(Event::ShapedPair),
+                        );
+                    } else {
+                        if let Some(pair) = PulsePair::read(widths, phases, before, after)? {
+                            for (width, gate) in pair.widths.into_iter().zip(&mut transmit) {
+                                if width > 0 {
+                                    *gate = false;
+                                }
+                            }
+                            events.push(Event::PulsePair(pair));
+                        }
                     }
                 }
                 custom::Event::Pulse {
@@ -1239,8 +1388,13 @@ impl Custom {
             Event::any(&events, &|event| matches!(
                 event,
                 Event::Pulse { channel: 0, .. }
-            ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)),
+            ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
+                || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())),
             "400-MR custom sequence needs an observe pulse"
+        );
+        ensure!(
+            offsets == saved_offsets,
+            "Restore saved RF offsets before acquisition"
         );
         Ok(Element {
             events,

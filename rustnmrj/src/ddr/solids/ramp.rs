@@ -74,16 +74,16 @@ impl Ramp {
         })
     }
 
-    pub fn record(&self) -> Record {
-        super::super::pattern::record(1, self.words.clone())
+    pub fn record(&self, id: u32) -> Record {
+        super::super::pattern::record(id, self.words.clone())
     }
 
-    pub fn play(&self, fifo: &mut Fifo, scans: u32) {
+    pub fn play(&self, fifo: &mut Fifo, scans: u32, id: u32) {
         fifo.flush();
         let states = self.duration / STEP_TICKS;
         fifo.code.extend([
             DECPROGON,
-            1,
+            id,
             0,
             self.duration,
             0,
@@ -103,7 +103,8 @@ impl Ramp {
         };
         fifo.pending.extend([gate, 0x0400_0000 | STEP_TICKS]);
         fifo.flush();
-        fifo.code.extend([DECPROGOFF, 1, 2, 0, self.duration, 1, 0]);
+        fifo.code
+            .extend([DECPROGOFF, id, 2, 0, self.duration, 1, 0]);
         fifo.pending.extend([restore, 0x1800_ffff]);
     }
 }
