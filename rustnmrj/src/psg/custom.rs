@@ -59,6 +59,11 @@ enum Expr {
     Compute(String, Box<Expr>, Box<Expr>),
 }
 
+// NVPSG uses a phase increment with 2^31 counts per turn for VPHASEC.
+pub(crate) fn phase_increment(degrees: f64) -> u32 {
+    ((degrees.rem_euclid(360.0) * 32768.0 * 65536.0 / 360.0 + 0.5) as u32) & 0x7fff_ffff
+}
+
 pub(crate) struct TablePhase {
     pub definition: Vec<u32>,
     pub lookup: [u32; 2],
@@ -80,6 +85,7 @@ pub(crate) enum Event {
         channel: usize,
         register: u32,
         table: Option<[u32; 2]>,
+        increment: Option<u32>,
     },
     ConditionalBegin {
         register: u32,

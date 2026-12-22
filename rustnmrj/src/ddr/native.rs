@@ -436,11 +436,16 @@ impl Timeline<'_> {
                     channel,
                     register,
                     table,
+                    increment,
                 } if self.channel == Some(channel) => {
                     if let Some([table, index]) = table {
                         emit_phase_code(fifo, &[0xacd0_007f, table, index, register]);
                     }
-                    fifo.phase(register);
+                    if let Some(step) = increment {
+                        emit_phase_code(fifo, &[0xacd0_012f, step, register]);
+                    } else {
+                        fifo.phase(register);
+                    }
                 }
                 Event::RotorSync { register, .. } => {
                     emit_phase_code(fifo, &[0xacd0_01f4, 1, register]);

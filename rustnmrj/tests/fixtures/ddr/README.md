@@ -129,12 +129,15 @@ The compatibility test for the legacy bundle inspection command uses
   J filter, S6 pulse, decode gradients, and C13 acquisition decoupling.
   The three `400mr-roesy-*.par` cases compare CW, TROESY, and DANTE
   mixing with a gradient z-filter and 2D phase pairing.
+  `400mr-roesy-flip.par` adds the RF1 flipback shape and fine phase reset.
 - `400mr-twopul.par`, `400mr-tancpht1.par`, and `400mr-satrec1d.par`
   cover three saved recovery delays each. The original satrec1d RF1
   record includes the RF-gated saturation waveform.
 - `400mr-hostbranch.par`, `400mr-hostphases.par`, and `400mr-hostptable.par`
   compare original NVPSG records for real-time branches, standalone RF1
   and RF2 phase setters, and direct table phases on hard and shaped pulses.
+  `400mr-hoststep.par` checks a fine phase table on RF1 and a fine phase
+  register on RF2 with separately configured step sizes.
 
 The simulator compares all controller records, including both decoupling
 and shaped observe patterns, and decodes the corresponding uploaded FIDs.

@@ -1288,6 +1288,8 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-ghmbc.par"),
             (0, ConsoleFamily::Mr, false, "400mr-roesy-cw.par"),
             (0, ConsoleFamily::Mr, false, "400mr-roesy-troesy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-roesy-flip.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-roesy-flip.par"),
             (0, ConsoleFamily::Mr, false, "400mr-roesy-dante.par"),
             (0, ConsoleFamily::Mr, false, "400mr-twopul.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpht1.par"),
@@ -1309,6 +1311,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hosttabmath.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostbranch.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostphases.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hoststep.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hoststep.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostptable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostbranch.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostphases.par"),
@@ -1339,6 +1343,7 @@ mod tests {
                     "400mr-hostrotor.par"
                         | "400mr-tancpxtoss.par"
                         | "400mr-hostphases.par"
+                        | "400mr-hoststep.par"
                         | "400mr-hostptable.par"
                 );
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
@@ -1349,6 +1354,7 @@ mod tests {
                     | "400mr-hosttabmath.par"
                     | "400mr-hostbranch.par"
                     | "400mr-hostphases.par"
+                    | "400mr-hoststep.par"
                     | "400mr-hostptable.par"
                     | "400mr-hostrotor.par"
                     | "400mr-hostduplex.par"
@@ -1386,6 +1392,7 @@ mod tests {
                     | "400mr-ghmbc.par"
                     | "400mr-roesy-cw.par"
                     | "400mr-roesy-troesy.par"
+                    | "400mr-roesy-flip.par"
                     | "400mr-roesy-dante.par"
                     | "400mr-hostbranch.par"
                     | "400mr-hosttabmath.par"
@@ -1528,6 +1535,7 @@ mod tests {
                 let mut sent = false;
                 let mut aborted = false;
                 let mut operations = 0i16;
+                let mut status_requested = false;
                 let mut client_finished = false;
                 let mut skipped_query = false;
                 let deadline = Instant::now() + Duration::from_secs(20);
@@ -1622,21 +1630,7 @@ mod tests {
                     if let Some(sample) = commands.take_next_sample().unwrap() {
                         let cmd = sample.into_value();
                         match cmd.cmd {
-                            15 => {
-                                operations += 1;
-                                statuses
-                                    .write(
-                                        wire::ConsoleStatus {
-                                            data_type: 3,
-                                            state: if running { 20 } else { 10 },
-                                            operations,
-                                            console_id: family_id,
-                                            ..wire::ConsoleStatus::default()
-                                        },
-                                        None,
-                                    )
-                                    .unwrap();
-                            }
+                            15 => status_requested = true,
                             3 => {
                                 assert!(!cancel_before_start);
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
@@ -1665,6 +1659,25 @@ mod tests {
                             }
                             other => panic!("Unexpected monitor command {other}"),
                         }
+                    }
+                    // Keep the final status request pending until the receiver's
+                    // done command has arrived on its separate DDS topic.
+                    let waiting_for_receiver = (aborted || sent && !abort) && !ended;
+                    if status_requested && !waiting_for_receiver {
+                        status_requested = false;
+                        operations += 1;
+                        statuses
+                            .write(
+                                wire::ConsoleStatus {
+                                    data_type: 3,
+                                    state: if running { 20 } else { 10 },
+                                    operations,
+                                    console_id: family_id,
+                                    ..wire::ConsoleStatus::default()
+                                },
+                                None,
+                            )
+                            .unwrap();
                     }
                     if ready
                         && running

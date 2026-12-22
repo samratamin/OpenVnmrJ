@@ -171,7 +171,9 @@ in the new acquisition's parameter copy.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
   Those 2D programs also support the Chempack CPMG preparation block.
   `ROESY` supports States-TPPI, CW, TROESY and DANTE spin locks, and the
-  rectangular gradient z-filter. Shaped flipback remains pending.
+  rectangular gradient z-filter with shaped flipback. The compiler
+  requires the ROESY spin-lock window to be at most 10% of its duration
+  plus the saved relaxation delay.
   H1/C13 `HSQC`, `gHSQC`, `HMQC`, and `gHMQC` support paired phases,
   TANGO preparation, and programmable C13 decoupling during acquisition.
   Phase-sensitive `HSQC` and `HMQC` also support BIRD preparation.
@@ -199,7 +201,9 @@ in the new acquisition's parameter copy.
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
   `initval`. `txphase`, `decphase`, and single-channel hard and shaped
-  pulses accept table references. `ifzero`, `ifmod2zero`, `elsenz`, and
+  pulses accept table references. `obsstepsize` and `decstepsize` set the
+  fine phase increment for `xmtrphase` and `dcplrphase`.
+  `ifzero`, `ifmod2zero`, `elsenz`, and
   `endif` run on the firmware. Branches must start and finish with RF and
   gradients idle. The firmware
   `loop`, `rlloop`, and `starthardloop` operations with bounded runtime

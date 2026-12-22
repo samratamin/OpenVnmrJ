@@ -186,6 +186,7 @@ impl Program {
                 d1,
                 d2,
                 rof,
+                phase_steps: [0; 2],
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
@@ -217,6 +218,7 @@ impl Program {
         linker.func_wrap("psg", "loop_end", loop_end)?;
         linker.func_wrap("psg", "branch", branch::branch)?;
         linker.func_wrap("psg", "set_phase", set_phase)?;
+        linker.func_wrap("psg", "phase_step", phase_step)?;
         linker.func_wrap("psg", "rotor_sync", rotor_sync)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
@@ -278,6 +280,7 @@ struct State<'a> {
     d1: f64,
     d2: f64,
     rof: [f64; 2],
+    phase_steps: [u32; 2],
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
@@ -1026,7 +1029,22 @@ impl State<'_> {
     }
 }
 
-fn set_phase(mut caller: Caller<'_, State<'_>>, channel: i32, phase: i32) -> Result<(), Error> {
+fn phase_step(mut caller: Caller<'_, State<'_>>, channel: i32, step: f64) -> Result<(), Error> {
+    if !matches!(channel, 0 | 1) || !(-360.0..=360.0).contains(&step) {
+        return Err(Error::new(
+            "C PSG RF phase step must be within ±360 degrees",
+        ));
+    }
+    caller.data_mut().phase_steps[channel as usize] = super::phase_increment(step);
+    Ok(())
+}
+
+fn set_phase(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    phase: i32,
+    fine: i32,
+) -> Result<(), Error> {
     if !matches!(channel, 0 | 1) {
         return Err(Error::new("Invalid C PSG phase channel"));
     }
@@ -1035,7 +1053,7 @@ fn set_phase(mut caller: Caller<'_, State<'_>>, channel: i32, phase: i32) -> Res
         if !table.definition.is_empty() {
             state.emit(Event::PhaseCode(table.definition))?;
         }
-        (74, Some(table.lookup))
+        (if fine == 0 { 74 } else { 75 }, Some(table.lookup))
     } else {
         let phase = pulse_phase(state, phase)?;
         (if phase == 6 { 13 } else { u32::from(phase) + 8 }, None)
@@ -1044,6 +1062,7 @@ fn set_phase(mut caller: Caller<'_, State<'_>>, channel: i32, phase: i32) -> Res
         channel: channel as usize,
         register,
         table,
+        increment: (fine != 0).then_some(state.phase_steps[channel as usize]),
     })
 }
 

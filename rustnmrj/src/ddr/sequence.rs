@@ -164,6 +164,7 @@ pub(super) enum Event {
         channel: usize,
         register: u32,
         table: Option<[u32; 2]>,
+        increment: Option<u32>,
     },
     Conditional(Conditional),
 }
@@ -901,6 +902,7 @@ impl Custom {
                     channel,
                     register,
                     table,
+                    increment,
                 } => {
                     ensure!(
                         !programmed[channel],
@@ -911,6 +913,7 @@ impl Custom {
                         channel,
                         register,
                         table,
+                        increment,
                     });
                 }
                 custom::Event::ConditionalBegin { register, even } => {

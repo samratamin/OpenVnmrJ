@@ -10,7 +10,8 @@ HOST("table_element") void psg_table_element(codeint table, codeint index, codei
 HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
 HOST("loop_end") void psg_loop_end(codeint counter);
 HOST("branch") void psg_branch(int operation, codeint register_index);
-HOST("set_phase") void psg_set_phase(int channel, codeint phase);
+HOST("set_phase") void psg_set_phase(int channel, codeint phase, int fine);
+HOST("phase_step") void psg_phase_step(int channel, double step);
 HOST("rotor_sync") void psg_rotor_sync(codeint count);
 HOST("program_start") void psg_program_start(int channel, const char *name,
                                             double width90, double resolution);
@@ -88,8 +89,12 @@ void ifzero(codeint register_index) { psg_branch(0, register_index); }
 void ifmod2zero(codeint register_index) { psg_branch(1, register_index); }
 void elsenz(codeint register_index) { psg_branch(2, register_index); }
 void endif(codeint register_index) { psg_branch(3, register_index); }
-void txphase(codeint phase) { psg_set_phase(0, phase); }
-void decphase(codeint phase) { psg_set_phase(1, phase); }
+void txphase(codeint phase) { psg_set_phase(0, phase, 0); }
+void decphase(codeint phase) { psg_set_phase(1, phase, 0); }
+void obsstepsize(double step) { psg_phase_step(0, step); }
+void decstepsize(double step) { psg_phase_step(1, step); }
+void xmtrphase(codeint phase) { psg_set_phase(0, phase, 1); }
+void dcplrphase(codeint phase) { psg_set_phase(1, phase, 1); }
 void rotorsync(codeint count) { psg_rotor_sync(count); }
 void obsprgon(const char *name, double width90, double resolution)
 {

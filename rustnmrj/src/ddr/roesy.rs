@@ -17,11 +17,18 @@ pub(in crate::ddr::acquisition::timing) struct Roesy {
     zfilt: bool,
     zfilter: Option<(Option<Gradient>, u64)>,
     filter_phase: u32,
+    flipback: Option<Flipback>,
     preparation: Option<Option<Gradient>>,
     wet: Option<Wet4>,
     cpmg: Option<Cpmg>,
     correction: f64,
     no_filter_tail: u64,
+}
+
+struct Flipback {
+    name: String,
+    width: f64,
+    power: f64,
 }
 
 enum SpinLock {
@@ -68,16 +75,29 @@ impl Roesy {
             !sspul || pfg,
             "400-MR ROESY steady-state preparation requires enabled PFG"
         );
-        ensure!(
-            !zfilt || !pfg || !flag("flipback"),
-            "400-MR ROESY shaped flipback is not supported"
-        );
         let zfilter = (zfilt && pfg)
             .then(|| -> Result<_> {
                 Ok((
                     gradient("gzlvlz", "gtz")?,
                     delay_ticks(bounded("gtz", 0.0, 1.0)? / 3.0),
                 ))
+            })
+            .transpose()?;
+        let flipback = (zfilter.is_some() && flag("flipback"))
+            .then(|| -> Result<Flipback> {
+                let width = if params.is_pulse("fbpw") {
+                    bounded("fbpw", 1.0, 100_000.0)? * 1e-6
+                } else {
+                    bounded("fbpw", 1e-6, 0.1)?
+                };
+                Ok(Flipback {
+                    name: params
+                        .text("fbshp")
+                        .context("Missing ROESY fbshp")?
+                        .to_owned(),
+                    width,
+                    power: bounded("fbpwr", -16.0, 63.0)?,
+                })
             })
             .transpose()?;
         let mix = bounded("mixR", 0.0, 1.0)?;
@@ -153,6 +173,7 @@ impl Roesy {
             zfilt,
             zfilter,
             filter_phase,
+            flipback,
             preparation: sspul.then(|| gradient("hsglvl", "hsgt")).transpose()?,
             wet: flag("wet").then(|| Wet4::read(params)).transpose()?,
             cpmg: Cpmg::read(params)?,
@@ -207,7 +228,37 @@ impl Roesy {
         if let Some((gradient, settle)) = self.zfilter {
             events.extend([power(0, self.observe_power), pulse(38, 80, scan.rof1)]);
             events.extend(gradient.map(Event::Gradient));
-            events.extend([Event::Delay(settle), pulse(37, scan.rof1, scan.rof2)]);
+            events.push(Event::Delay(settle));
+            if let Some(flipback) = &self.flipback {
+                let shape = patterns.playback(0, runtime, &flipback.name, flipback.width)?;
+                let phase_step = crate::psg::custom::phase_increment(1.0);
+                events.extend([
+                    power(0, flipback.power),
+                    Event::SetPhase {
+                        channel: 0,
+                        register: 39,
+                        table: None,
+                        increment: Some(phase_step),
+                    },
+                    Event::Pulse {
+                        channel: 0,
+                        width: shape.ticks,
+                        before: scan.rof1,
+                        after: scan.rof1,
+                        phase: 37,
+                        table: None,
+                        shape: Some(shape),
+                    },
+                    power(0, self.observe_power),
+                    Event::SetPhase {
+                        channel: 0,
+                        register: PHASE_ZERO,
+                        table: None,
+                        increment: Some(phase_step),
+                    },
+                ]);
+            }
+            events.push(pulse(37, scan.rof1, scan.rof2));
         } else {
             events.push(Event::Delay(self.no_filter_tail));
         }
@@ -289,6 +340,7 @@ impl SpinLock {
             channel: 0,
             register,
             table: None,
+            increment: None,
         };
         let repeat = |cycles, body_ticks, body| {
             Event::Loop(HardwareLoop {
