@@ -376,6 +376,8 @@ in the new acquisition's parameter copy.
   `hh2dhdec` uses the original proton-detected States-TPPI phase cycling,
   optional FSLG, PMLG, SAM, TPPM, or SPINAL homonuclear evolution, and the
   saved Z-filter and acquisition decoupling settings.
+  `mashmqc2d` preserves the MAS HMQC phase cycles and FSLG evolution,
+  including the carbon refocusing pulse and cross-polarization ramp.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.
