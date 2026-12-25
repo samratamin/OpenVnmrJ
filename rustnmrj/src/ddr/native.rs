@@ -95,6 +95,16 @@ impl Program {
                             | "gHSQCAD"
                             | "mqmas3qdfsspltse2d"
                             | "stmas2d"
+                            | "gDQCOSY"
+                            | "NOESY"
+                            | "ROESY"
+                            | "TOCSY"
+                            | "zTOCSY"
+                            | "gHSQC"
+                            | "gHMBC"
+                            | "HMQC"
+                            | "HOMO2DJ"
+                            | "HETERO2DJ"
                     )
                 ),
             "Native iCAT acquisition for console ID {} does not yet support this sequence. A matching compiled bundle is required.",

@@ -2319,6 +2319,31 @@ mod tests {
                 6,
             ),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-stmas2d.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-gdqcosy.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-noesy.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-roesy-cw.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-tocsy-mlev17c.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ztocsy.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ghsqc.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ghmbc.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hmqc-bird.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-homo2dj.par", 3),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hetero2dj.par", 3),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-gdqcosy.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-noesy.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-roesy-cw.par", 6),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-tocsy-mlev17c.par",
+                6,
+            ),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ztocsy.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ghsqc.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ghmbc.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hmqc-bird.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-homo2dj.par", 3),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hetero2dj.par", 3),
         ];
         let native_profiles = profiles.iter().flat_map(|&(id, _, fixture, _)| {
             [
@@ -2569,12 +2594,12 @@ mod tests {
                 )
                 .unwrap();
                 fs::create_dir_all(runtime.join("shapelib")).unwrap();
-                for name in ["sech180.RF", "sech90.RF", "waltz16.DEC"] {
-                    fs::copy(
-                        fixtures.join("shapelib").join(name),
-                        runtime.join("shapelib").join(name),
-                    )
-                    .unwrap();
+                for file in fs::read_dir(fixtures.join("shapelib")).unwrap() {
+                    let file = file.unwrap();
+                    if file.file_type().unwrap().is_file() {
+                        fs::copy(file.path(), runtime.join("shapelib").join(file.file_name()))
+                            .unwrap();
+                    }
                 }
                 runtime
             } else {

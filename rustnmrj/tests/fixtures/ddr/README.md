@@ -412,3 +412,9 @@ stock NVPSG with console IDs 2 and 3. The six-FID experiments exercise
 paired phases, z-gradients, the saved sech pulses, DFS, and TPPM or WALTZ
 decoupling. The RTPS tests compare every downloaded controller instruction
 and waveform and check acquisition and abort acknowledgements.
+
+The liquid 2D iCAT captures use original NVPSG on console IDs 2 and 3.
+The three- and six-FID experiments cover gradient DQ-COSY, NOESY, ROESY,
+TOCSY and zTOCSY, gHSQC, gHMBC, BIRD HMQC, and the two J-resolved sequences.
+The RTPS tests compare each controller and pattern record and run fresh
+acquisition and firmware-acknowledged abort for every saved experiment.
