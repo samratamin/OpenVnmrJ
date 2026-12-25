@@ -313,6 +313,7 @@ impl App {
                 return Ok(Some(Vec::new()));
             }
             "rotate" if !args.is_empty() => native::rotation(Some(one()?.real()?))?,
+            "dc2d" => native::drift(one()?.text()?)?,
             "ft" | "wft" => native::fourier(name, args)?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" | "rtp" | "RTP" => {

@@ -30,6 +30,12 @@ pub(crate) struct Options {
     pub indirect_dc: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dimension {
+    F1,
+    F2,
+}
+
 pub(crate) struct Spectrum {
     pub f2: FrequencyAxis,
     pub f1: FrequencyAxis,
@@ -539,6 +545,10 @@ fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize)
 }
 
 impl Spectrum {
+    pub fn is_phase_sensitive(&self) -> bool {
+        !self.magnitude
+    }
+
     pub fn rotate(&mut self, degrees: f64) {
         let n1 = self.f1.count;
         let n2 = self.f2.count;
@@ -590,6 +600,68 @@ impl Spectrum {
         }
     }
 
+    pub fn remove_spectral_drift(&mut self, along: Dimension, params: &Parameters) {
+        let n1 = self.f1.count;
+        let n2 = self.f2.count;
+        self.phase = [
+            phase_correction(params, "rp", "lp", n2),
+            phase_correction(params, "rp1", "lp1", n1),
+        ];
+        let mode = params.text("dmg");
+        let phase2 = mode.is_none_or(|mode| mode == "ph");
+        let phase1 = params.text("dmg1").map_or(phase2, |mode| mode == "ph1");
+        let (length, traces) = match along {
+            Dimension::F1 => (n1, n2),
+            Dimension::F2 => (n2, n1),
+        };
+        let coordinates = |trace, point| match along {
+            Dimension::F1 => (trace, point),
+            Dimension::F2 => (point, trace),
+        };
+        let phase = &self.phase;
+        let rotation = |x: usize, y: usize| {
+            [
+                if phase2 {
+                    phase[0][x]
+                } else {
+                    Complex32::new(1.0, 0.0)
+                },
+                if phase1 {
+                    phase[1][y]
+                } else {
+                    Complex32::new(1.0, 0.0)
+                },
+            ]
+        };
+        let edge = (1 + 2 * (length / 40)).min(351);
+        let mut phased = vec![[Complex32::default(); 2]; length];
+        for trace in 0..traces {
+            for (point, value) in phased.iter_mut().enumerate() {
+                let (x, y) = coordinates(trace, point);
+                *value = rotate_quadrature(self.points[x * n1 + y], rotation(x, y));
+            }
+            let mean = |values: &[[Complex32; 2]]| {
+                values.iter().map(|[real, _]| real.re).sum::<f32>() / edge as f32
+            };
+            let left = mean(&phased[..edge]);
+            let right = mean(&phased[length - edge..]);
+            // VNMR fits the line through the averages of the two edge bands,
+            // then applies the same level and tilt to all quadrature channels.
+            let slope = (left - right) / (length - edge) as f32;
+            let mut correction = -left - slope * (edge / 2) as f32;
+            for (point, mut value) in phased.iter().copied().enumerate() {
+                let (x, y) = coordinates(trace, point);
+                for channel in &mut value {
+                    channel.re += correction;
+                    channel.im += correction;
+                }
+                self.points[x * n1 + y] =
+                    rotate_quadrature(value, rotation(x, y).map(|phase| phase.conj()));
+                correction += slope;
+            }
+        }
+    }
+
     pub fn absorbed(&self, x: usize, y: usize) -> f32 {
         let [even, odd] = self.points[x * self.f1.count + y];
         if self.magnitude {
@@ -599,6 +671,12 @@ impl Spectrum {
         let f1 = self.phase[1][y];
         (Complex32::new((even * f2).re, (odd * f2).re) * f1).re
     }
+}
+
+fn rotate_quadrature([even, odd]: [Complex32; 2], [f2, f1]: [Complex32; 2]) -> [Complex32; 2] {
+    let even = even * f2;
+    let odd = odd * f2;
+    [even * f1.re - odd * f1.im, even * f1.im + odd * f1.re]
 }
 
 #[cfg(test)]
@@ -866,6 +944,55 @@ mod tests {
                 params.set(name, value.to_string());
             }
             let spectrum = transform(&dataset, &params, &options).unwrap();
+            let [a, b] = spectrum.points[718 * spectrum.f1.count + 689];
+            for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-8,
+                    "{reference}: {actual} vs {expected}"
+                );
+            }
+            verify_full_grid(&spectrum, reference, 5e-6);
+        }
+    }
+
+    #[test]
+    fn spectral_drift_along_both_dimensions_matches_openvnmrj() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/craft/fidlib/Azithromycin/Azithromycin_gHSQCAD_01.fid");
+        let dataset = Dataset::open(&archive).unwrap();
+        let mut params = dataset.params.clone();
+        for (name, value) in [
+            ("proc1", "ft"),
+            ("rp", "-43.3"),
+            ("lp", "28.4"),
+            ("rp1", "22.1"),
+            ("lp1", "-24.5"),
+        ] {
+            params.set(name, value.into());
+        }
+        for (axis, reference, expected) in [
+            (
+                Dimension::F1,
+                "spectral-drift-f1.dat",
+                [-0.0079592550, -0.0039584758, 0.00017590367, 0.000087200489],
+            ),
+            (
+                Dimension::F2,
+                "spectral-drift-f2.dat",
+                [-0.0079640470, -0.0039593354, 0.00017001934, 0.000086145185],
+            ),
+        ] {
+            let mut spectrum = transform(
+                &dataset,
+                &params,
+                &Options {
+                    weighted: true,
+                    archive_coefficients: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            spectrum.remove_spectral_drift(axis, &params);
             let [a, b] = spectrum.points[718 * spectrum.f1.count + 689];
             for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(expected) {
                 assert!(

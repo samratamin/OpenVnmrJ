@@ -97,7 +97,10 @@ first-point factors, zero-filling, and contours. F1 and F2 use their saved
 `lsfid`, `phfid`, and `lsfrq` settings. Use `wft2da('t2dc','t1dc')` to enable
 time-domain DC correction in both dimensions. As in the legacy 2D transform, F1 uses the first value of
 arrayed LP parameters. Other indirect quadrature schemes, multidimensional
-file writing, spectral baseline correction, and higher dimensions remain pending. Full
+file writing, spline baseline correction, and higher dimensions remain pending.
+Run `dc2d('f1')` or `dc2d('f2')` on a phase-sensitive spectrum to remove the linear
+baseline along that dimension. This uses the current F1 and F2 phase settings.
+Full
 quadrature comparisons with OpenVnmrJ cover Fourier-only runs, both saved
 forward-LP recipes, and backward and autoregressive HSQC runs.
 

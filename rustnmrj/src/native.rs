@@ -5,12 +5,12 @@
 use crate::{
     archive::{Existing, Save},
     magic::Value,
-    two_d::{MasReference, Options},
+    two_d::{Dimension, MasReference, Options},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dc2d('f1'), dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -29,6 +29,7 @@ pub enum Command {
     MasReference(MasReference),
     Rotate(f64),
     FoldJ,
+    Drift(Dimension),
     Query(String),
     Set { parameter: String, value: f64 },
 }
@@ -127,6 +128,15 @@ pub fn parse(line: &str) -> Result<Command> {
             );
         }
     }
+}
+
+pub(crate) fn drift(argument: &str) -> Result<Command> {
+    let axis = match argument {
+        "f1" => Dimension::F1,
+        "f2" => Dimension::F2,
+        _ => bail!("Use dc2d('f1') or dc2d('f2')"),
+    };
+    Ok(Command::Drift(axis))
 }
 
 pub(crate) fn rotation(angle: Option<f64>) -> Result<Command> {

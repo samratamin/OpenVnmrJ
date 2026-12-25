@@ -1209,6 +1209,23 @@ impl App {
             Command::TwoD(options) => self.process_2d(options),
             Command::Rotate(angle) => self.update_2d(move |spectrum| spectrum.rotate(angle)),
             Command::FoldJ => self.update_2d(two_d::Spectrum::fold_j),
+            Command::Drift(axis) => {
+                ensure!(
+                    self.two_d_spectrum
+                        .as_ref()
+                        .is_some_and(two_d::Spectrum::is_phase_sensitive),
+                    "Run ft2d on a phase-sensitive experiment before using dc2d"
+                );
+                let mut params = self
+                    .current_parameters()
+                    .context("Open a 2D experiment first")?
+                    .clone();
+                self.apply_recipe(&mut params);
+                params.set("rp", self.phase.to_string());
+                params.set("lp", self.first_order_phase.to_string());
+                self.update_2d(move |spectrum| spectrum.remove_spectral_drift(axis, &params))
+            }
+
             Command::Contour => {
                 ensure!(
                     self.contours.is_some(),
