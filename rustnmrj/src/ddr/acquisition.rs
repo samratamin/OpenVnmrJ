@@ -1856,12 +1856,24 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwindowbr24.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwindowswwhh4.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwindowxx.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwindowxmx.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule-wide.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostidrefmodule.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostidrefmodule-cw.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostidrefmodule-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttoss.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwindowbr24.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwindowswwhh4.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwindowxx.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwindowxmx.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule-wide.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostidrefmodule.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostidrefmodule-cw.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostidrefmodule-off.par"),
@@ -1972,6 +1984,12 @@ mod tests {
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
                             | "400mr-hostcpmg.par"
+                            | "400mr-hostmrevmodule.par"
+                            | "400mr-hostwindowbr24.par"
+                            | "400mr-hostwindowswwhh4.par"
+                            | "400mr-hostwindowxx.par"
+                            | "400mr-hostwindowxmx.par"
+                            | "400mr-hostmrevmodule-wide.par"
                             | "400mr-hostidrefmodule.par"
                             | "400mr-hostidrefmodule-cw.par"
                             | "400mr-hostidrefmodule-off.par"
@@ -2050,6 +2068,12 @@ mod tests {
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
                     | "400mr-hostcpmg.par"
+                    | "400mr-hostmrevmodule.par"
+                    | "400mr-hostwindowbr24.par"
+                    | "400mr-hostwindowswwhh4.par"
+                    | "400mr-hostwindowxx.par"
+                    | "400mr-hostwindowxmx.par"
+                    | "400mr-hostmrevmodule-wide.par"
                     | "400mr-hostidrefmodule.par"
                     | "400mr-hostidrefmodule-cw.par"
                     | "400mr-hostidrefmodule-off.par"

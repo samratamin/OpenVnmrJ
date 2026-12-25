@@ -1015,14 +1015,14 @@ fn define_pbox_shape(
 }
 
 fn adc_window(mut caller: Caller<'_, State<'_>>, samples: f64, tail: f64) -> Result<(), Error> {
-    if !(10.0..=8_388_608.0).contains(&samples) || samples % 2.0 != 0.0 {
+    if !(2.0..=8_388_608.0).contains(&samples) || samples % 2.0 != 0.0 {
         return Err(Error::new(
-            "400-MR CPMG window needs an even sample count of at least ten",
+            "400-MR ADC window needs a positive even sample count",
         ));
     }
     if !(0.0..=2e-7).contains(&tail) {
         return Err(Error::new(
-            "400-MR CPMG receiver tail cannot exceed one ADC period",
+            "400-MR receiver tail cannot exceed one ADC period",
         ));
     }
     caller.data_mut().emit(Event::AdcWindow {

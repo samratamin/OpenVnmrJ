@@ -53,6 +53,7 @@ impl Startup {
         site_globals: &Path,
         status_decoupling: bool,
         quadrupolar: bool,
+        custom_adc: bool,
     ) -> Result<Self> {
         let conpar = runtime.join("conpar");
         let system = Parameters::open(&conpar)
@@ -252,7 +253,7 @@ impl Startup {
             spinner,
         ];
         let lock = site.lock(runtime, params)?;
-        let receiver = Receiver::read(params, &site, points)?;
+        let receiver = Receiver::read(params, &site, points, custom_adc)?;
         Ok(Self {
             points,
             receiver,
@@ -838,7 +839,11 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    fn read(params: &Parameters, site: &Site<'_>, points: u32) -> Result<Self> {
+    fn read(params: &Parameters, site: &Site<'_>, points: u32, custom_adc: bool) -> Result<Self> {
+        let explicit_recovery = params
+            .text("seqfil")
+            .is_some_and(super::solid_windows::uses_raw_receiver)
+            || custom_adc && params.is_active("rof3");
         ensure!(
             [
                 "ddrsr",
@@ -863,10 +868,7 @@ impl Receiver {
                 && params.text("interp").is_none_or(|value| value == "n")
                 && params.text("expargs").is_none_or(str::is_empty)
                 && site.text("clr_at_blksize").is_none_or(|value| value == "n")
-                && (!params.is_active("rof3")
-                    || params
-                        .text("seqfil")
-                        .is_some_and(super::solid_windows::uses_raw_receiver)),
+                && (!params.is_active("rof3") || explicit_recovery),
             "Unsupported custom 400-MR DDR filtering or receiver timing setup"
         );
         let traces = super::super::TraceLayout::read(params, points, 4)?;
@@ -940,10 +942,7 @@ impl Receiver {
             traces,
             acquire: delay_ticks(at),
             alfa: delay_ticks(alfa),
-            recovery: if params
-                .text("seqfil")
-                .is_some_and(super::solid_windows::uses_raw_receiver)
-            {
+            recovery: if explicit_recovery {
                 let scale = if params.is_pulse("rof3") { 1e-6 } else { 1.0 };
                 delay_ticks(bounded(params, "rof3", 0.05e-6 / scale, 5e-6 / scale)? * scale)
             } else {

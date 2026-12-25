@@ -21,7 +21,7 @@ typedef struct {
     char seqName[16];
     char ch[8];
     double a, pw, r1, r2, r3, tau, t1, t2, dtaua, npa, npa1, cycles;
-    double rtau, apdelay;
+    double rtau, apdelay, dtau;
     codeint vcycles, vcount, vphase, vstep, istep, tstep, ta, tb;
 } WMPA;
 
@@ -32,6 +32,17 @@ void _toss5(WMPA train, codeint phase);
 
 WMPA getidref(const char *name);
 void _idref(WMPA pulse, DSEQ decoupling, codeint phase);
+
+WMPA getmrev8(const char *name);
+void _mrev8(WMPA train, codeint phase);
+WMPA getbr24(const char *name);
+void _br24(WMPA train, codeint phase);
+WMPA getxx(const char *name);
+void _xx(WMPA train, codeint phase);
+WMPA getxmx(const char *name);
+void _xmx(WMPA train, codeint phase);
+WMPA getswwhh4(const char *name);
+void _swwhh4(WMPA train, codeint phase);
 
 WMPA getcpmg(const char *name);
 void _cpmg(WMPA train, codeint phase);

@@ -977,6 +977,11 @@ mod tests {
             "psglib/hostineptdec.c",
             "psglib/hosthmqc.c",
             "psglib/hostcpmg.c",
+            "psglib/hostmrevmodule.c",
+            "psglib/hostwindowbr24.c",
+            "psglib/hostwindowswwhh4.c",
+            "psglib/hostwindowxx.c",
+            "psglib/hostwindowxmx.c",
             "psglib/hostidrefmodule.c",
             "psglib/hosttoss.c",
             "psglib/homodec.c",
@@ -1167,6 +1172,12 @@ mod tests {
                     "400mr-hosthmqc.par",
                     "400mr-hosthmqc-states.par",
                     "400mr-hostcpmg.par",
+                    "400mr-hostmrevmodule.par",
+                    "400mr-hostwindowbr24.par",
+                    "400mr-hostwindowswwhh4.par",
+                    "400mr-hostwindowxx.par",
+                    "400mr-hostwindowxmx.par",
+                    "400mr-hostmrevmodule-wide.par",
                     "400mr-hostidrefmodule.par",
                     "400mr-hostidrefmodule-cw.par",
                     "400mr-hostidrefmodule-off.par",
@@ -1310,6 +1321,29 @@ mod tests {
             .expect("unsafe cross-polarization should fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
+    }
+
+    #[test]
+    fn rejects_custom_400mr_rof3_without_adc_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let procpar = directory.path().join("procpar");
+        let mut saved = std::fs::read(fixture("400mr-hostecho.par/procpar")).unwrap();
+        saved.extend_from_slice(b"\nrof3 6 1 8192 0 0.0125 2 1 0 1 64\n1 0.2\n0\n");
+        std::fs::write(&procpar, saved).unwrap();
+        let error = Program::from_mr_site(
+            &procpar,
+            &fixture(""),
+            &fixture("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("a custom experiment needs ADC windows to select receiver recovery");
+        assert!(
+            format!("{error:#}")
+                .contains("Custom 400-MR rof3 requires a validated ADC acquisition window"),
+            "{error:#}"
+        );
     }
 
     #[test]

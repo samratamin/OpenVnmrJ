@@ -1765,3 +1765,187 @@ void _idref(WMPA pulse, DSEQ decoupling, codeint phase)
     psg_transmit_gate(channel, 0);
     delay(after);
 }
+
+
+static WMPA window_train(const char *name, const char *expected, int periods,
+                          int count, int *quadrants)
+{
+    if (strcmp(name, expected))
+        psg_abort("400-MR windowed pulse train name must match its observe-channel generator");
+    WMPA train = {0};
+    strcpy(train.seqName, name);
+    char key[24], channel[MAXSTR];
+    shape_parameter(key, "ch", name);
+    getstr(key, channel);
+    if (strcmp(channel, "obs"))
+        psg_abort("400-MR windowed pulse trains need the calibrated observe channel");
+    strcpy(train.ch, channel);
+    train.a = shape_number(name, "a");
+    train.pw = shape_number(name, "pw");
+    train.r1 = shape_number(name, "r1");
+    train.r2 = shape_number(name, "r2");
+    train.r3 = shape_number(name, "r3");
+    train.tau = shape_number(name, "tau");
+    train.npa = shape_number(name, "npa");
+    train.dtau = train.tau - train.pw - train.r1 - train.r2;
+    train.dtaua = train.dtau - train.r3 - train.npa * 1.0e-7;
+    if (count > 2)
+        train.dtaua += train.tau;
+    double cycle_time = (double)periods * train.tau;
+    if (count == 4)
+        cycle_time += 2.0 * train.pw;
+    double cycles = np / (cycle_time * 2.0 * sw);
+    if (!(train.pw >= 0.05e-6 && train.pw <= 100e-6 &&
+          train.dtau >= 0.0 && train.dtaua > 0.0 &&
+          cycles >= 1.0 && cycles < 32769.0))
+        psg_abort("400-MR windowed pulse trains need 1–32768 cycles with room for RF and receiver recovery");
+    train.cycles = (int)cycles;
+    train.vcycles = setvvarname();
+    train.vcount = setvvarname();
+    initval(train.cycles, train.vcycles);
+    train.vphase = setvvarname();
+    train.vstep = setvvarname();
+    train.istep = setvvarname();
+    initval(0.0, train.istep);
+    train.tstep = settablename(count, quadrants);
+    return train;
+}
+
+WMPA getmrev8(const char *name)
+{
+    int quadrants[] = {0, 3, 1, 2, 2, 3, 1, 0};
+    return window_train(name, "mrev8X", 12, 8, quadrants);
+}
+
+WMPA getbr24(const char *name)
+{
+    int quadrants[] = {
+        0, 1, 3, 2, 2, 1, 3, 0, 1, 0, 2, 3,
+        3, 0, 1, 0, 2, 3, 3, 0, 2, 1, 2, 1
+    };
+    return window_train(name, "br24X", 36, 24, quadrants);
+}
+
+WMPA getxx(const char *name)
+{
+    int quadrants[] = {0, 0};
+    return window_train(name, "xxX", 2, 2, quadrants);
+}
+
+WMPA getxmx(const char *name)
+{
+    int quadrants[] = {0, 2};
+    return window_train(name, "xmxX", 2, 2, quadrants);
+}
+
+static void window_adc(WMPA train)
+{
+    rcvron();
+    delay(train.dtaua);
+    psg_adc_window(train.npa, 0.0);
+    rcvroff();
+}
+
+static void window_phase(WMPA train)
+{
+    getelem(train.tstep, train.istep, train.vstep);
+    incr(train.istep);
+    add(train.vphase, train.vstep, train.vstep);
+}
+
+static void window_pulse(WMPA train, double post)
+{
+    txphase(train.vstep);
+    delay(train.r1);
+    xmtron();
+    delay(train.pw);
+    xmtroff();
+    if (post > 0.0)
+        delay(post);
+}
+
+static void alternating_windows(WMPA train, codeint phase, int pulses, int mrev)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR windowed pulse trains need the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    obspwrf(train.a);
+    if (!mrev)
+        obsunblank();
+    loop(train.vcycles, train.vcount);
+    if (mrev)
+        obsblank();
+    window_adc(train);
+    sub(train.istep, train.istep, train.istep);
+    for (int i = 0; i < pulses; ++i) {
+        if (i > 0)
+            delay(i % 2 == 0 ? train.tau + train.dtau : train.dtau);
+        window_phase(train);
+        obsunblank();
+        window_pulse(train, train.r2);
+    }
+    if (!mrev)
+        obsblank();
+    endloop(train.vcount);
+    if (!mrev)
+        obsunblank();
+}
+
+static void paired_windows(WMPA train, codeint phase)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR windowed pulse trains need the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    obspwrf(train.a);
+    loop(train.vcycles, train.vcount);
+    for (int i = 0; i < 2; ++i) {
+        obsblank();
+        delay(train.r2);
+        window_adc(train);
+        obsunblank();
+        if (i == 0)
+            sub(train.istep, train.istep, train.istep);
+        window_phase(train);
+        window_pulse(train, 0.0);
+    }
+    endloop(train.vcount);
+}
+
+void _mrev8(WMPA train, codeint phase) { alternating_windows(train, phase, 8, 1); }
+void _br24(WMPA train, codeint phase) { alternating_windows(train, phase, 24, 0); }
+void _xx(WMPA train, codeint phase) { paired_windows(train, phase); }
+void _xmx(WMPA train, codeint phase) { paired_windows(train, phase); }
+
+WMPA getswwhh4(const char *name)
+{
+    int quadrants[] = {0, 1, 3, 2};
+    return window_train(name, "swwhh4X", 4, 4, quadrants);
+}
+
+void _swwhh4(WMPA train, codeint phase)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR windowed pulse trains need the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    obspwrf(train.a);
+    loop(train.vcycles, train.vcount);
+    obsblank();
+    window_adc(train);
+    obsunblank();
+    sub(train.istep, train.istep, train.istep);
+    for (int i = 0; i < 2; ++i) {
+        if (i != 0)
+            delay(train.tau + train.dtau);
+        window_phase(train);
+        txphase(train.vstep);
+        delay(train.r1);
+        xmtron();
+        delay(train.pw);
+        window_phase(train);
+        txphase(train.vstep);
+        delay(train.pw);
+        xmtroff();
+        delay(train.r2);
+    }
+    endloop(train.vcount);
+}

@@ -213,6 +213,7 @@ pub(super) enum Event {
     },
     StartAcquisition(u64),
     Acquire(u64),
+    AdcAcquire(u64),
     EndAcquisition,
     TransmitGate {
         channel: usize,
@@ -470,6 +471,10 @@ impl Element {
             .any(|event| matches!(event, Event::RotorSync { .. }))
     }
 
+    pub fn uses_adc_windows(&self) -> bool {
+        Event::any(&self.events, &|event| matches!(event, Event::AdcAcquire(_)))
+    }
+
     pub fn uses_gradient(&self) -> bool {
         self.solid.as_ref().is_some_and(Onepul::uses_gradient)
             || Event::any(&self.events, &|event| {
@@ -529,7 +534,7 @@ impl Event {
                     .map_or(0, |events| Self::total_ticks(events)),
             ),
             Self::SetPhase { .. } => 0,
-            Self::StartAcquisition(ticks) | Self::Acquire(ticks) => ticks,
+            Self::StartAcquisition(ticks) | Self::Acquire(ticks) | Self::AdcAcquire(ticks) => ticks,
             Self::RotorSync {
                 estimated_ticks, ..
             } => estimated_ticks,
@@ -585,6 +590,7 @@ impl Event {
                 | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
                 | Self::Acquire(_)
+                | Self::AdcAcquire(_)
                 | Self::EndAcquisition
                 | Self::ProgramStart { .. }
                 | Self::ProgramStop(_)
@@ -754,6 +760,10 @@ impl Sequence {
             })),
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
+    }
+
+    pub fn allows_custom_adc(&self) -> bool {
+        matches!(self, Self::Custom(_))
     }
 
     pub fn allows_status_decoupling(&self) -> bool {
@@ -1127,6 +1137,7 @@ struct ExplicitAcquisition {
     receiver_off: bool,
     between_windows: bool,
     adc_clock: bool,
+    begins_in_adc_loop: bool,
     points: u32,
     ticks: u64,
 }
@@ -1152,7 +1163,7 @@ impl ExplicitAcquisition {
         );
         ensure!(
             !self.adc_clock,
-            "400-MR acquisition cannot mix CPMG and sweep-width windows"
+            "400-MR acquisition cannot mix ADC and sweep-width windows"
         );
         self.between_windows = false;
         let sw = params.number("sw").context("Missing 400-MR sweep width")?;
@@ -1174,25 +1185,25 @@ impl ExplicitAcquisition {
     fn adc_segment(&mut self, params: &Parameters, clocks: u32) -> Result<Event> {
         ensure!(
             !self.receiver_off,
-            "Use rcvron before collecting another 400-MR CPMG window"
+            "Use rcvron before collecting another 400-MR ADC window"
         );
         ensure!(
             self.points == 0,
-            "400-MR acquisition cannot mix CPMG and sweep-width windows"
+            "400-MR acquisition cannot mix ADC and sweep-width windows"
         );
         self.between_windows = false;
         self.adc_clock = true;
         let ticks = u64::from(clocks) * 16;
         self.ticks += ticks;
         self.check_adc_duration(params)?;
-        Ok(Event::Acquire(ticks))
+        Ok(Event::AdcAcquire(ticks))
     }
 
     fn check_adc_duration(&self, params: &Parameters) -> Result<()> {
         let available = delay_ticks(params.number("at").context("Missing 400-MR at")?);
         ensure!(
             self.ticks <= available,
-            "400-MR CPMG receiver windows exceed the configured acquisition time"
+            "400-MR ADC receiver windows exceed the configured acquisition time"
         );
         Ok(())
     }
@@ -1203,6 +1214,13 @@ impl ExplicitAcquisition {
                 && self.between_windows == before.between_windows,
             "400-MR acquisition loop must restore its receiver gate state"
         );
+        if before.ticks == 0 {
+            ensure!(
+                self.adc_clock && before.receiver_off && self.ticks > 0,
+                "A 400-MR acquisition loop without a prior sample must collect a gated ADC window"
+            );
+            self.begins_in_adc_loop = true;
+        }
         let points =
             u64::from(self.points - before.points) * u64::from(count) + u64::from(before.points);
         ensure!(
@@ -1220,13 +1238,13 @@ impl ExplicitAcquisition {
     fn finish(&mut self, params: &Parameters) -> Result<Event> {
         ensure!(self.active, "400-MR endacq needs an open acquisition");
         ensure!(
-            !self.between_windows,
+            !self.between_windows || (self.begins_in_adc_loop && self.receiver_off),
             "400-MR explicit acquisition segments must be contiguous to endacq after the last window"
         );
         if self.adc_clock {
             ensure!(
                 self.ticks != 0,
-                "400-MR CPMG acquisition needs a receiver window"
+                "400-MR ADC acquisition needs a receiver window"
             );
             self.check_adc_duration(params)?;
         } else {
@@ -1529,10 +1547,11 @@ impl Custom {
                     );
                     let acquiring = if acquisition.active {
                         ensure!(
-                            acquisition.ticks > 0
+                            (acquisition.ticks > 0
+                                || (acquisition.receiver_off && loops.is_empty()))
                                 && repetitions[0] == repetitions[1]
                                 && repetitions[0] > 0,
-                            "400-MR receiver loops need one prior sample window and a fixed positive count"
+                            "400-MR receiver loops need a fixed positive count and a prior window or closed receiver gate"
                         );
                         Some(acquisition)
                     } else {
@@ -1672,7 +1691,7 @@ impl Custom {
                                 || loops
                                     .last()
                                     .is_some_and(|frame| frame.acquisition.is_some())),
-                        "400-MR CPMG requires startacq, idle RF1 and a validated receiver loop"
+                        "400-MR ADC windows require startacq, idle RF1 and a validated receiver loop"
                     );
                     events.push(acquisition.adc_segment(params, clocks)?);
                     events.push(Event::Delay(delay_ticks(tail)));

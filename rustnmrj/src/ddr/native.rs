@@ -78,6 +78,7 @@ impl Program {
             globals,
             sequence.allows_status_decoupling(),
             quadrupolar,
+            sequence.allows_custom_adc(),
         )?;
         let nucleus = params
             .text("tn")
@@ -136,6 +137,12 @@ impl Program {
         let scan = Scan::from_parameters(&params)?;
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        if sequence.allows_custom_adc() && params.is_active("rof3") {
+            ensure!(
+                elements.iter().all(Element::uses_adc_windows),
+                "Custom 400-MR rof3 requires a validated ADC acquisition window in every element"
+            );
+        }
         ensure!(
             startup.rectangular_gradient || !elements.iter().any(Element::uses_gradient),
             "400-MR rectangular gradients require enabled PFG output and no shaping or gradient alternation"
@@ -622,7 +629,7 @@ impl Timeline<'_> {
             Event::StartAcquisition(ticks) if self.node == "ddr1" => {
                 self.startup.receiver.begin(fifo, self.number, ticks);
             }
-            Event::Acquire(ticks) if self.node == "ddr1" => {
+            Event::Acquire(ticks) | Event::AdcAcquire(ticks) if self.node == "ddr1" => {
                 self.startup
                     .receiver
                     .explicit_segment(fifo, ticks, !self.sampled);
