@@ -969,6 +969,7 @@ mod tests {
             "psglib/hostinterleave.c",
             "psglib/hostdseq.c",
             "psglib/hostrepeatacq.c",
+            "psglib/hostnestedacq.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1100,6 +1101,7 @@ mod tests {
                     "400mr-hostdseq.par",
                     "400mr-hostrepeatacq.par",
                     "400mr-hostrepeatacq-off.par",
+                    "400mr-hostnestedacq.par",
                     "400mr-hostdseq-spinal.par",
                     "400mr-hostdseq-cw.par",
                     "400mr-hostdseq-off.par",
@@ -1281,6 +1283,51 @@ mod tests {
             )
             .err()
             .expect("invalid acquisition loop must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_nested_receiver_loops_reject_variable_counts_and_unbalanced_windows() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostnestedacq.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostnestedacq.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (find, replace, expected) in [
+            (
+                "initval(inner, v3);",
+                "mod2(ct, v3); incr(v3);",
+                "fixed positive count",
+            ),
+            (
+                "endloop(v4);",
+                "rcvroff(); endloop(v4);",
+                "restore its receiver gate state",
+            ),
+            ("np / (1 + outer * inner)", "np / 8", "more than saved np"),
+        ] {
+            std::fs::write(&source, original.replace(find, replace)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostnestedacq.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid nested receiver loop must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }

@@ -270,6 +270,9 @@ in the new acquisition's parameter copy.
   and enforce the sequence's RF duty limit before controller download.
   A custom sequence can use `rcvroff` and `rcvron` around an RF1 pulse
   between finite `acquire` windows in one explicit acquisition.
+  Custom C PSG can nest fixed-count receiver loops after the first
+  sample window. Each loop restores its receiver and RF gate state
+  and stays within the saved sample count.
   After the first sampling window, a fixed positive firmware loop can repeat
   receiver windows and refocusing pulses. The compiler checks the total
   saved sample count and the receiver gate at each loop boundary. The saved

@@ -1369,11 +1369,10 @@ impl Custom {
                     );
                     let acquiring = if acquisition.active {
                         ensure!(
-                            loops.is_empty()
-                                && acquisition.points > 0
+                            acquisition.points > 0
                                 && repetitions[0] == repetitions[1]
                                 && repetitions[0] > 0,
-                            "400-MR receiver loops need one prior sample window and a fixed positive count without nesting"
+                            "400-MR receiver loops need one prior sample window and a fixed positive count"
                         );
                         Some(acquisition)
                     } else {

@@ -1581,6 +1581,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostcontact-proton.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostvdelay.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostvdelay.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostnestedacq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostnestedacq.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdecshape.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthwloop.par"),
@@ -1625,6 +1627,7 @@ mod tests {
                         fixture_name,
                         "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
+                            | "400mr-hostnestedacq.par"
                             | "400mr-tancpxtoss.par"
                             | "400mr-hostphases.par"
                             | "400mr-hoststep.par"
