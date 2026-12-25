@@ -269,6 +269,7 @@ impl Program {
         linker.func_wrap("psg", "startacq", startacq)?;
         linker.func_wrap("psg", "acquire", acquire)?;
         linker.func_wrap("psg", "adc_window", adc_window)?;
+        linker.func_wrap("psg", "dumbo_fine_phases", dumbo_fine_phases)?;
         linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
@@ -1012,6 +1013,23 @@ fn define_pbox_shape(
             phase,
         },
     })
+}
+
+fn dumbo_fine_phases(mut caller: Caller<'_, State<'_>>, destination: i32) -> Result<(), Error> {
+    let mut bytes = [0; 256];
+    for (value, target) in crate::ddr::dumbo_fine_phases()
+        .into_iter()
+        .zip(bytes.chunks_exact_mut(4))
+    {
+        target.copy_from_slice(&value.to_le_bytes());
+    }
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    memory
+        .write(&mut caller, destination as u32 as usize, &bytes)
+        .map_err(|error| Error::new(error.to_string()))
 }
 
 fn adc_window(mut caller: Caller<'_, State<'_>>, samples: f64, tail: f64) -> Result<(), Error> {

@@ -58,6 +58,11 @@ const DDR_DATA_BYTES: u32 = 0x0400_0000;
 const DATA_DOUBLE: u32 = 2;
 const DATA_PACK: u32 = 4;
 
+pub(crate) fn dumbo_fine_phases() -> [i32; 64] {
+    let increment = 360.0 / 65536.0;
+    solids::DUMBO_PHASES.map(|degrees| (degrees / increment + 0.5 + 1e-14) as i32)
+}
+
 pub(crate) fn coherent_train_details(
     params: &Parameters,
     name: &str,
@@ -980,6 +985,8 @@ mod tests {
             "psglib/hosthmqc.c",
             "psglib/hostcpmg.c",
             "psglib/hostmrevmodule.c",
+            "psglib/hostcustomwdumbo.c",
+            "psglib/hostcustomwdumbot.c",
             "psglib/hostwindowpmlg.c",
             "psglib/hostsmallangle.c",
             "psglib/hostwindowbr24.c",
@@ -1180,6 +1187,8 @@ mod tests {
                     "400mr-hosthmqc-states.par",
                     "400mr-hostcpmg.par",
                     "400mr-hostmrevmodule.par",
+                    "400mr-hostcustomwdumbo.par",
+                    "400mr-hostcustomwdumbot.par",
                     "400mr-hostwindowpmlg.par",
                     "400mr-hostwindowpmlg-positive.par",
                     "400mr-hostsmallangle.par",

@@ -32,8 +32,8 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 mod timing;
 
 pub(crate) use timing::{
-    PboxRsnob, PhasePulse, coherent_train_details, editable_parameter, homonuclear_duration,
-    quadrupolar_sequence, quadrupolar_whole_echo,
+    PboxRsnob, PhasePulse, coherent_train_details, dumbo_fine_phases, editable_parameter,
+    homonuclear_duration, quadrupolar_sequence, quadrupolar_whole_echo,
 };
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
@@ -1872,6 +1872,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostcustomwdumbo.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostcustomwdumbot.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostwindowpmlg.par"),
                     (
                         0,
@@ -1898,6 +1900,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostcustomwdumbo.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostcustomwdumbot.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostwindowpmlg.par"),
                     (
                         0,
@@ -2030,6 +2034,8 @@ mod tests {
                             | "400mr-hostfslg.par"
                             | "400mr-hostcpmg.par"
                             | "400mr-hostmrevmodule.par"
+                            | "400mr-hostcustomwdumbo.par"
+                            | "400mr-hostcustomwdumbot.par"
                             | "400mr-hostwindowpmlg.par"
                             | "400mr-hostwindowpmlg-positive.par"
                             | "400mr-hostsmallangle.par"
@@ -2120,6 +2126,8 @@ mod tests {
                     | "400mr-hostfslg.par"
                     | "400mr-hostcpmg.par"
                     | "400mr-hostmrevmodule.par"
+                    | "400mr-hostcustomwdumbo.par"
+                    | "400mr-hostcustomwdumbot.par"
                     | "400mr-hostwindowpmlg.par"
                     | "400mr-hostwindowpmlg-positive.par"
                     | "400mr-hostsmallangle.par"

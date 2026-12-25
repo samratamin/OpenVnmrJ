@@ -65,6 +65,7 @@ HOST("receiver_gate") void psg_receiver_gate(int on);
 HOST("spare_line") void psg_spare_line(int line, int on);
 HOST("startacq") void psg_startacq(double delay);
 HOST("acquire") void psg_acquire(double points, double dwell);
+HOST("dumbo_fine_phases") void psg_dumbo_fine_phases(int *phases);
 HOST("adc_window") void psg_adc_window(double points, double tail);
 HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
@@ -1787,7 +1788,7 @@ void _idref(WMPA pulse, DSEQ decoupling, codeint phase)
 }
 
 
-static WMPA window_parameters(const char *name, const char *expected)
+static WMPA window_parameters(const char *name, const char *expected, const char *width)
 {
     if (strcmp(name, expected))
         psg_abort("400-MR windowed pulse train name must match its observe-channel generator");
@@ -1800,7 +1801,7 @@ static WMPA window_parameters(const char *name, const char *expected)
         psg_abort("400-MR windowed pulse trains need the calibrated observe channel");
     strcpy(train.ch, channel);
     train.a = shape_number(name, "a");
-    train.pw = shape_number(name, "pw");
+    train.pw = shape_number(name, width);
     train.r1 = shape_number(name, "r1");
     train.r2 = shape_number(name, "r2");
     train.r3 = shape_number(name, "r3");
@@ -1812,7 +1813,7 @@ static WMPA window_parameters(const char *name, const char *expected)
 static WMPA window_timing(const char *name, const char *expected, int periods,
                            int extra_pulses, int long_window)
 {
-    WMPA train = window_parameters(name, expected);
+    WMPA train = window_parameters(name, expected, "pw");
     train.dtau = train.tau - train.pw - train.r1 - train.r2;
     train.dtaua = train.dtau - train.r3 - train.npa * 1.0e-7;
     if (long_window)
@@ -2027,11 +2028,12 @@ void _hssmall(WMPA train, codeint phase)
 
 WMPA getwpmlg(const char *name)
 {
-    WMPA train = window_parameters(name, "wpmlgX");
+    WMPA train = window_parameters(name, "wpmlgX", "pw");
     double q = shape_number(name, "q");
     if (q == 0.0 || q < -128.0 || q > 128.0 || q != (int)q)
         psg_abort("400-MR windowed PMLG needs a nonzero integral phase step count");
     int half = q < 0.0 ? -(int)q : (int)q;
+    train.q = half;
     double sign = q < 0.0 ? -1.0 : 1.0;
     train.dtaua = train.tau - 2.0 * train.pw - train.r1 - train.r2 - train.r3 - train.npa * 1.0e-7;
     double cycles = np / (train.tau * 2.0 * sw);
@@ -2058,21 +2060,84 @@ WMPA getwpmlg(const char *name)
     return train;
 }
 
-void _wpmlg(WMPA train, codeint phase)
+
+static WMPA window_dumbo(const char *name, int tilted)
+{
+    WMPA train = window_parameters(name, tilted ? "wdumbotX" : "wdumboX",
+                                    tilted ? "pw1" : "pw");
+    if (tilted) {
+        train.t1 = shape_number(name, "pw2");
+        if (!(train.t1 >= 0.05e-6 && train.t1 <= 100e-6))
+            psg_abort("400-MR windowed DUMBO tilt pulse width is out of range");
+    }
+    train.dtaua = train.tau - train.pw - train.r1 - train.r2 - train.r3 - train.npa * 1.0e-7;
+    double cycles = np / (train.tau * 2.0 * sw);
+    train.pw = roundoff(train.pw / 64.0, 12.5e-9);
+    if (!(train.pw >= 0.05e-6 && train.pw <= 100e-6 &&
+          train.dtaua >= 0.05e-6 && cycles >= 1.0 && cycles < 32769.0))
+        psg_abort("400-MR windowed DUMBO needs 1–32768 cycles with positive RF and receiver intervals");
+    int phases[64];
+    psg_dumbo_fine_phases(phases);
+    train.vcycles1 = setvvarname();
+    train.vcount1 = setvvarname();
+    initval(64.0, train.vcycles1);
+    train.q = 64;
+    train.cycles = (int)cycles;
+    train = window_registers(train, 64, phases);
+    double phase = shape_number(name, "ph");
+    if (!(phase >= -360.0 && phase <= 360.0))
+        psg_abort("400-MR windowed DUMBO phase offset must be within one turn");
+    const double phase_step = 360.0 / 65536.0;
+    int offset = (int)roundoff(roundphase(phase, phase_step) / phase_step, 1.0);
+    tsadd(train.tstep, offset, 65536);
+    train.va = setvvarname();
+    if (tilted) {
+        train.vb = setvvarname();
+        train.vc = setvvarname();
+    }
+    initval(2048.0, train.va);
+    return train;
+}
+
+WMPA getwdumbo(const char *name) { return window_dumbo(name, 0); }
+WMPA getwdumbot(const char *name) { return window_dumbo(name, 1); }
+
+static void windowed_fine_phase(WMPA train, codeint phase, int tilted)
 {
     if (strcmp(train.ch, "obs"))
-        psg_abort("400-MR windowed PMLG needs the calibrated observe channel");
+        psg_abort("400-MR windowed fine-phase trains need the calibrated observe channel");
     getelem(phase, ct, train.vphase);
+    if (tilted) {
+        add(train.vphase, one, train.vb);
+        add(train.vphase, three, train.vc);
+    }
     mult(train.vphase, train.va, train.vphase);
+    if (tilted) {
+        mult(train.vb, train.va, train.vb);
+        mult(train.vc, train.va, train.vc);
+    }
     obspwrf(train.a);
     obsunblank();
-    sub(train.istep, train.istep, train.istep);
+    if (!tilted)
+        sub(train.istep, train.istep, train.istep);
     loop(train.vcycles, train.vcount);
+    if (tilted) {
+        xmtrphase(train.vb);
+        xmtron();
+        delay(train.t1);
+        xmtroff();
+    }
     obsblank();
     window_adc(train);
     obsunblank();
     delay(train.r1);
+    if (tilted) {
+        sub(train.istep, train.istep, train.istep);
+        xmtrphase(train.vc);
+    }
     xmtron();
+    if (tilted)
+        delay(train.t1);
     loop(train.vcycles1, train.vcount1);
     window_phase(train);
     xmtrphase(train.vstep);
@@ -2083,3 +2148,7 @@ void _wpmlg(WMPA train, codeint phase)
     endloop(train.vcount);
     obsunblank();
 }
+
+void _wpmlg(WMPA train, codeint phase) { windowed_fine_phase(train, phase, 0); }
+void _wdumbo(WMPA train, codeint phase) { windowed_fine_phase(train, phase, 0); }
+void _wdumbot(WMPA train, codeint phase) { windowed_fine_phase(train, phase, 1); }
