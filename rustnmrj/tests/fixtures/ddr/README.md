@@ -400,3 +400,9 @@ The RF1 phase table is read twice per scan with DIVN set to two. RF2
 uses a packed binary phase table. RustNMRJ compares the definitions,
 lookups, timing, and power operations as part of the six-controller
 acquisition and abort test.
+
+The `vnmrs-exsy-tppm.par` and `vnmrs-mqmas3qdfsspltse2d.par`
+captures exercise the original two-channel VARDDS startup on console
+ID 0 with paired indirect phase cycles, decoupling and shaped RF.
+The simulator compares all download payloads and checks the FID
+count and abort acknowledgement.

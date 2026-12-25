@@ -185,7 +185,7 @@ impl App {
 
     fn assign_parameter(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
         ensure!(index == 1, "Indexed parameter assignment is pending");
-        if self.profile.console == crate::instrument::ConsoleFamily::Mr && name == "Hseq" {
+        if self.profile.console.is_dds() && name == "Hseq" {
             let params = self
                 .current_parameters()
                 .context("Open a 400-MR solids experiment first")?;

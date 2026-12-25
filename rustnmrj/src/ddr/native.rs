@@ -83,7 +83,7 @@ impl Program {
         }
         let sequence = Sequence::open(&params, runtime)?;
         ensure!(
-            console_id == ConsoleId::Mr
+            !console_id.uses_icat()
                 || matches!(
                     params.text("seqfil"),
                     Some("s2pul" | "COSY" | "onepul" | "tancpx")

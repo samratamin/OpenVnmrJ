@@ -2296,6 +2296,8 @@ mod tests {
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-cosy.par", 5),
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-onepul.par", 1),
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-tancpx.par", 1),
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-exsy-tppm.par", 6),
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-mqmas3qdfsspltse2d.par", 6),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-s2pul.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-cosy.par", 5),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-onepul.par", 1),

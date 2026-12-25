@@ -602,8 +602,7 @@ impl App {
             let folder = instrument::native_acquisition_directory()?;
             let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
                 let changed = self.recipe.keys().find(|name| {
-                    editable(name.as_str())
-                        || console == ConsoleFamily::Mr && name.as_str() == "Hseq"
+                    editable(name.as_str()) || console.is_dds() && name.as_str() == "Hseq"
                 });
                 ensure!(
                     changed.is_none(),
