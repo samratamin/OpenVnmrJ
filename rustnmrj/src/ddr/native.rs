@@ -67,11 +67,11 @@ impl Program {
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
-        let custom_low_band = sequence.allows_custom_low_band_observe()
+        let low_band_rf_events = sequence.allows_low_band_rf_events()
             && params.text("tn").is_some_and(|nucleus| {
                 nucleus == "C13" || super::startup::quadrupolar_frequency(nucleus).is_some()
             });
-        let quadrupolar = sequence.is_quadrupolar(&params) || custom_low_band;
+        let quadrupolar = sequence.is_quadrupolar(&params) || low_band_rf_events;
         let startup = Startup::read(
             &params,
             runtime,
@@ -83,7 +83,7 @@ impl Program {
             .text("tn")
             .context("Missing 400-MR observe nucleus")?;
         ensure!(
-            ((sequence.is_solid() || custom_low_band)
+            ((sequence.is_solid() || low_band_rf_events)
                 && (nucleus == "C13"
                     || quadrupolar && super::startup::quadrupolar_frequency(nucleus).is_some())
                 && startup.is_shared_rf())
@@ -154,7 +154,7 @@ impl Program {
         let low_core = startup.low_core(scan, increments, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
-                || (custom_low_band && startup.is_shared_rf())
+                || (low_band_rf_events && startup.is_shared_rf())
                 || !elements.iter().any(Element::needs_rf2),
             "Native 400-MR RF2 requires the validated H1/C13 or low-band observe/H1 channel mapping"
         );

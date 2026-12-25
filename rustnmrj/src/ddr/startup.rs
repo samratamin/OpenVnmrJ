@@ -1046,7 +1046,7 @@ pub(super) fn integral(params: &Parameters, name: &str, min: u32, max: u32) -> R
     Ok(number as u32)
 }
 
-fn bounded(params: &Parameters, name: &str, min: f64, max: f64) -> Result<f64> {
+pub(super) fn bounded(params: &Parameters, name: &str, min: f64, max: f64) -> Result<f64> {
     let value = params
         .number(name)
         .with_context(|| format!("Missing 400-MR parameter {name}"))?;

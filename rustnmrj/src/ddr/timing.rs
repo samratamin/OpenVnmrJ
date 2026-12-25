@@ -2526,6 +2526,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_pboxonepul_overdrive_before_download() {
+        let site = fixture("");
+        let procpar = fixture("400mr-pboxonepul.par").join("procpar");
+        for (name, value, expected) in [
+            ("d1", 0.001, "original 10% duty-cycle limit"),
+            ("aAsft1", 4096.0, "aAsft1"),
+            ("dbAsft2", 64.0, "dbAsft2"),
+        ] {
+            let edits = BTreeMap::from([(name.to_owned(), value)]);
+            let error = Program::from_mr_site(&procpar, &site, &site.join("global"), &edits, None)
+                .err()
+                .expect("unsafe Pbox power or duty must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_solids_power_and_duty_violations_before_dds() {
         let calibration = fixture("400mr-carbon-cal.par");
         let procpar = fixture("400mr-onepul-tppm.par").join("procpar");

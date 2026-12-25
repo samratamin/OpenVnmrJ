@@ -51,6 +51,7 @@ pub(super) enum Sequence {
     Gdqc(Gdqc),
     JResolved(JResolved),
     Onepul,
+    PboxOnepul(solids::PboxOnepul),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery {
         delays: Vec<f64>,
@@ -289,7 +290,7 @@ pub(super) struct ShapedPair {
 }
 
 impl ShapedPair {
-    fn read(
+    pub(super) fn read(
         shapes: [Option<Playback>; 2],
         phases: [u32; 2],
         before: f64,
@@ -605,6 +606,7 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
+            Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read(params)?)),
             Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
@@ -768,14 +770,17 @@ impl Sequence {
                 .is_some_and(solids::supports_quadrupolar_observe)
     }
 
-    pub fn allows_custom_low_band_observe(&self) -> bool {
-        matches!(&self, Self::Custom(_))
+    pub fn allows_low_band_rf_events(&self) -> bool {
+        matches!(self, Self::Custom(_) | Self::PboxOnepul(_))
     }
 
     pub fn is_solid(&self) -> bool {
         matches!(
             self,
-            Self::Onepul | Self::SolidIndirect(..) | Self::SolidRecovery { .. }
+            Self::Onepul
+                | Self::PboxOnepul(_)
+                | Self::SolidIndirect(..)
+                | Self::SolidRecovery { .. }
         )
     }
 
@@ -895,6 +900,7 @@ impl Sequence {
     ) -> Result<Vec<Element>> {
         let mut elements = Vec::with_capacity(self.count() as usize);
         match self {
+            Self::PboxOnepul(test) => elements.push(test.element(params, scan, patterns)?),
             Self::S2pul => {
                 let mut events = vec![Event::Delay(scan.d1)];
                 if scan.p1 > 0 {

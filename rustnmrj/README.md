@@ -485,10 +485,14 @@ in the new acquisition's parameter copy.
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline for the two-channel VARDDS and single
 DDR receiver 400-MR configuration. This profile has original NVPSG
-reference fixtures for 141 of the 162 stock Solidspack sequence names.
-The other 21 use RF3, RF4, or a receiver configuration beyond this
-profile. Measured amplifier corrections and additional controller or
-accessory configurations need further validation.
+reference fixtures for 142 of the 162 stock Solidspack sequence names.
+`pboxonepul` follows the original two-transmitter path and generates its
+r-SNOB waveforms from saved settings. Its original third-channel branch
+needs an RF3 profile.
+The remaining 20 sequences require RF3. Three also support acquisition
+on two receivers (`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`).
+Measured amplifier corrections and additional controller or accessory
+configurations need further validation.
 
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional

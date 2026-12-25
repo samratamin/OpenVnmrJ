@@ -24,6 +24,7 @@ pub(super) struct Decoupling {
     pub async_scheme: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Playback {
     pub id: u32,
     pub state_ticks: u32,
@@ -101,26 +102,7 @@ impl Patterns {
         words: Vec<u32>,
     ) -> Result<Decoupling> {
         let words_per_state = words.len() as u32 / states;
-        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
-        let patterns = &mut self.0[channel];
-        let id = if let Some(entry) = patterns.iter().find(|entry| {
-            entry.name == name && entry.pattern.states == states && entry.pattern.words == words
-        }) {
-            entry.id
-        } else {
-            ensure!(
-                patterns.len() < 128,
-                "Too many 400-MR RF waveforms on channel {}",
-                channel + 1
-            );
-            patterns.push(NamedPattern {
-                name,
-                id: next_id,
-                optimized_decoupling: Some(true),
-                pattern: RfPattern { words, states },
-            });
-            next_id
-        };
+        let id = self.insert_generated(channel, name, Some(true), states, words)?;
         Ok(Decoupling {
             id,
             state_ticks,
@@ -128,6 +110,58 @@ impl Patterns {
             words_per_state,
             async_scheme: 0,
         })
+    }
+
+    pub fn generated_playback(
+        &mut self,
+        channel: usize,
+        name: &str,
+        text: &str,
+        seconds: f64,
+    ) -> Result<Playback> {
+        let (state_ticks, ticks, words) = generated_rf(name, text, seconds)?;
+        let states = (ticks / u64::from(state_ticks)) as u32;
+        let id = self.insert_generated(channel, name.into(), None, states, words)?;
+        Ok(Playback {
+            id,
+            state_ticks,
+            ticks,
+        })
+    }
+
+    fn insert_generated(
+        &mut self,
+        channel: usize,
+        name: String,
+        optimized_decoupling: Option<bool>,
+        states: u32,
+        words: Vec<u32>,
+    ) -> Result<u32> {
+        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
+        let patterns = &mut self.0[channel];
+        Ok(
+            if let Some(entry) = patterns.iter().find(|entry| {
+                entry.name == name
+                    && entry.optimized_decoupling == optimized_decoupling
+                    && entry.pattern.states == states
+                    && entry.pattern.words == words
+            }) {
+                entry.id
+            } else {
+                ensure!(
+                    patterns.len() < 128,
+                    "Too many 400-MR RF waveforms on channel {}",
+                    channel + 1
+                );
+                patterns.push(NamedPattern {
+                    name,
+                    id: next_id,
+                    optimized_decoupling,
+                    pattern: RfPattern { words, states },
+                });
+                next_id
+            },
+        )
     }
 
     pub fn acquisition_decoupling(

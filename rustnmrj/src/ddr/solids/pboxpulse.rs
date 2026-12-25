@@ -14,6 +14,9 @@ use std::fmt::Write;
 #[path = "pboxpulse/r2inv.rs"]
 mod r2inv;
 pub(super) use r2inv::RotationalResonance;
+#[path = "pboxpulse/pboxonepul.rs"]
+mod pboxonepul;
+pub(in super::super) use pboxonepul::PboxOnepul;
 
 const STEPSIZE: f64 = 0.2e-6;
 const ATTENUATOR_TICKS: u64 = 4;
@@ -52,7 +55,17 @@ impl Rsnob {
         min: f64,
         max: f64,
     ) -> Result<f64> {
-        let name = format!("{field}X{suffix}");
+        Self::group_parameter(params, &format!("X{suffix}"), field, min, max)
+    }
+
+    fn group_parameter(
+        params: &Parameters,
+        group: &str,
+        field: &str,
+        min: f64,
+        max: f64,
+    ) -> Result<f64> {
+        let name = format!("{field}{group}");
         let value = params
             .number(&name)
             .with_context(|| format!("Missing 400-MR shaped pulse {name}"))?;
@@ -72,22 +85,34 @@ impl Rsnob {
     }
 
     fn modulation(params: &Parameters, suffix: &str) -> Result<[f64; 2]> {
+        Self::group_modulation(params, &format!("X{suffix}"))
+    }
+
+    fn group_modulation(params: &Parameters, group: &str) -> Result<[f64; 2]> {
         ensure!(
-            params.text(&format!("wvX{suffix}")) == Some("rsnob"),
+            params.text(&format!("wv{group}")) == Some("rsnob"),
             "400-MR shaped pulse currently generates the r-SNOB waveform"
         );
-        let status = Self::parameter(params, suffix, "st", 0.0, 1.0)?;
+        let status = Self::group_parameter(params, group, "st", 0.0, 1.0)?;
         ensure!(
             rounded_hundredth(status) == 0.5,
             "400-MR r-SNOB requires the saved refocusing status of 0.5"
         );
-        Self::offset_phase(params, suffix)
+        let bounded = |field, min, max| Self::group_parameter(params, group, field, min, max);
+        Ok([
+            rounded_hundredth(bounded("of", -50_000.0, 50_000.0)?),
+            rounded_hundredth(bounded("ph", -360.0, 360.0)?),
+        ])
     }
 
     fn read(params: &Parameters, suffix: &str) -> Result<Self> {
-        let bounded = |field, min, max| Self::parameter(params, suffix, field, min, max);
-        let [offset, phase] = Self::modulation(params, suffix)?;
-        let scale = if params.is_pulse(&format!("pwX{suffix}")) {
+        Self::read_group(params, &format!("X{suffix}"))
+    }
+
+    fn read_group(params: &Parameters, group: &str) -> Result<Self> {
+        let bounded = |field, min, max| Self::group_parameter(params, group, field, min, max);
+        let [offset, phase] = Self::group_modulation(params, group)?;
+        let scale = if params.is_pulse(&format!("pw{group}")) {
             1e-6
         } else {
             1.0
