@@ -427,6 +427,18 @@ pub(super) fn prepare_contact(
 ) {
     publish(fifo, receiver, receive);
     fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
+    excite_contact(scan, fifo, node, contact, observe, observe_cycle, excite);
+}
+
+pub(super) fn excite_contact(
+    scan: &Onepul,
+    fifo: &mut Fifo,
+    node: &str,
+    contact: &Contact,
+    observe: u32,
+    observe_cycle: [u32; 4],
+    excite: [u32; 4],
+) {
     publish(fifo, observe, observe_cycle);
     if node == "rf1" {
         observe_phase(fifo, observe);

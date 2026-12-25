@@ -11,9 +11,6 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
-const DEFAULT_STATES: f64 = 200.0;
-const PBOX_STEP_RESOLUTION: f64 = 0.05e-6;
-const PBOX_MIN_STEP: f64 = 0.2e-6;
 const DETECTION: [u32; 4] = [0, 2, 1, 3];
 const INVERSION: [u32; 4] = [1, 3, 2, 0];
 
@@ -49,13 +46,8 @@ impl RotationalResonance {
         let coarse = bounded("dbsXr2inv", -16.0, 63.0)?;
         let fine = bounded("asXr2inv", 0.01, 4095.0)?;
         let nominal = (width * 1e7).round_ties_even() / 1e7;
-        // Pbox's default grid also limits the offset phase increment to 30 degrees.
-        // The five Fourier coefficients contribute 27 minimum states.
-        let minimum = (nominal * 360.0 * offset.abs() / 30.0).round() + 27.0;
-        let step = ((nominal / DEFAULT_STATES.max(minimum)) / PBOX_STEP_RESOLUTION).round()
-            * PBOX_STEP_RESOLUTION;
-        let step = step.max(PBOX_MIN_STEP);
-        let states = (nominal / step).round() as usize;
+        // The five r-SNOB Fourier coefficients contribute 27 minimum states.
+        let (states, step) = super::default_wave_grid(nominal, offset, 200.0, 27.0);
         let pulse = CalibratedShape::generated(
             &rsnob_wave(states, step, offset, 0.0),
             width,

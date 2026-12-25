@@ -363,6 +363,8 @@ in the new acquisition's parameter copy.
   and keeps complete blocks when acquisition is aborted.
   `qcpmgsh1d` generates saved r-SNOB, WURST-180, and WURST2i
   refocusing waveforms with the original CPMG timing and receiver windows.
+  `seac71d` preserves the scan-alternated Gaussian inversion, the SEAC7
+  recoupling train, and the saved cross-polarization and decoupling settings.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

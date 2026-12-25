@@ -128,6 +128,8 @@ mod relaxation;
 mod rfdr;
 #[path = "solids/saturation.rs"]
 mod saturation;
+#[path = "solids/seac7.rs"]
+mod seac7;
 #[path = "solids/toss.rs"]
 mod toss;
 #[path = "solids/toss5.rs"]
@@ -445,6 +447,7 @@ pub(super) struct Onepul {
     shaped_two: Option<pboxpulse::ShapedTwoPul>,
     shaped_refocused: Option<pboxpulse::Refocused>,
     shaped_jmas: Option<pboxpulse::Jmas>,
+    seac7: Option<seac7::Seac7>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -740,6 +743,9 @@ impl Onepul {
                 )
             })
             .transpose()?;
+        let seac7 = (sequence == Some("seac71d"))
+            .then(|| seac7::Seac7::read(params))
+            .transpose()?;
         let shaped_refocused = matches!(sequence, Some("onepulref" | "tancpxref"))
             .then(|| pboxpulse::Refocused::read(params))
             .transpose()?;
@@ -785,6 +791,7 @@ impl Onepul {
             || shaped_onepul.is_some()
             || shaped_two.is_some()
             || shaped_refocused.is_some()
+            || seac7.is_some()
             || rotational_resonance.is_some()
             || masapt.is_some()
         {
@@ -798,7 +805,7 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = matches!(sequence, Some("tancpxref" | "r2inv1d"))
+        let cross_polarization = matches!(sequence, Some("tancpxref" | "r2inv1d" | "seac71d"))
             || moist.is_some()
             || masapt.is_some()
             || transfer_name.is_some()
@@ -875,6 +882,9 @@ impl Onepul {
         }
         if let Some(experiment) = &rotational_resonance {
             tx += experiment.duty_ticks() as f64 / super::CLOCK;
+        }
+        if let Some(experiment) = &seac7 {
+            tx += experiment.duty_time();
         }
         if let Some(experiment) = &shaped_refocused {
             tx += experiment.duty_ticks() as f64 / super::CLOCK;
@@ -1436,6 +1446,7 @@ impl Onepul {
             shaped_two,
             shaped_refocused,
             shaped_jmas,
+            seac7,
             rotational_resonance,
             moist,
             rfdr,
@@ -1501,6 +1512,7 @@ impl Onepul {
             + trigger_time
             + self.observe_width
             + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
+            + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
             + self.shaped_jmas.as_ref().map_or(0, pboxpulse::Jmas::ticks)
             + self
                 .rotational_resonance
@@ -1722,6 +1734,11 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_jmas {
             records.extend(experiment.pattern(self, node));
         }
+        if node == "rf1"
+            && let Some(experiment) = &self.seac7
+        {
+            records.extend(experiment.patterns(self));
+        }
         if let Some(experiment) = &self.rotational_resonance {
             records.extend(experiment.pattern(self, node));
         }
@@ -1817,6 +1834,9 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_jmas {
             return experiment.acquisition_id(self);
         }
+        if self.seac7.is_some() {
+            return seac7::Seac7::acquisition_id(self);
+        }
         if let Some(experiment) = &self.rotational_resonance {
             return experiment.acquisition_id(self);
         }
@@ -1871,6 +1891,7 @@ impl Onepul {
                 && self.shaped_two.is_none()
                 && self.shaped_refocused.is_none()
                 && self.shaped_jmas.is_none()
+                && self.seac7.is_none()
                 && self.rotational_resonance.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
@@ -2069,6 +2090,8 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(experiment) = &self.moist {
                 experiment.standalone(self, contact, &mut fifo, node, startup, receive)?;
+            } else if let Some(experiment) = &self.seac7 {
+                experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(experiment) = &self.rotational_resonance {
                 experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(experiment) = &self.shaped_jmas {

@@ -390,6 +390,39 @@ fn wurst(width: f64, offset: f64, phase: f64, status: f64, mode: Wurst) -> Resul
     Ok(render_samples(samples))
 }
 
+pub(super) fn gaussian_inversion(width: f64, offset: f64) -> Result<(u32, u64, Vec<u32>)> {
+    let nominal = rounded_width(width);
+    let offset = (10.0 * offset).round_ties_even() / 10.0;
+    let (states, step) = default_wave_grid(nominal, offset, 100.0, 100.0);
+    let last = (states - 1) as f64;
+    let positions = (0..states).map(|index| 1.0 - 2.0 * index as f64 / last);
+    // gaus180 uses 1% truncation and its default inversion phase pivot.
+    let amplitude = |position: f64| (0.01_f64.ln() * position * position).exp();
+    let peak = positions.clone().map(amplitude).fold(0.0, f64::max);
+    let shift = 360.0 * offset * step;
+    let text = render_samples(positions.enumerate().map(|(index, value)| {
+        let phase = (index as f64 + 0.5 - states as f64) * shift;
+        (
+            (1000.0 * phase).round_ties_even().rem_euclid(360_000.0) as u32,
+            (1_024_000.0 * amplitude(value) / peak).round_ties_even() as u32,
+        )
+    }));
+    super::super::pattern::generated_rf("gaus180", &text, width)
+}
+
+fn default_wave_grid(
+    width: f64,
+    offset: f64,
+    default_states: f64,
+    minimum_states: f64,
+) -> (usize, f64) {
+    const RESOLUTION: f64 = 0.05e-6;
+    let minimum = (width * 360.0 * offset.abs() / 30.0).round() + minimum_states;
+    let step = (width / default_states.max(minimum) / RESOLUTION).round() * RESOLUTION;
+    let step = step.max(STEPSIZE);
+    ((width / step).round() as usize, step)
+}
+
 fn rounded_hundredth(value: f64) -> f64 {
     (100.0 * value).round_ties_even() / 100.0
 }
