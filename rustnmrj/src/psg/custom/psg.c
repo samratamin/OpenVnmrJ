@@ -10,6 +10,7 @@
 #include "solidmpseqs.h"
 #include "solidpulses.h"
 #include "solidhhdec.h"
+#include "solidobjects.h"
 #include "string.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
@@ -1069,4 +1070,217 @@ MPDEC getmpdec(const char *name, int supercycle, double accumulated_phase,
     program.mps.t = psg_homonuclear_duration(index);
     program.mps.telem = program.mps.t / count;
     return program;
+}
+
+typedef struct {
+    MPDEC program;
+    codeint phase;
+    double short_width;
+} IneptDecoupling;
+
+static void inept_parameter(char *value, const char *prefix, const char *sequence, int channel)
+{
+    strcpy(value, prefix);
+    int start = (int)strlen(prefix);
+    if (channel != 0)
+        value[start++] = sequence[4 + channel];
+    value[start++] = sequence[5] + ('a' - 'A');
+    value[start++] = sequence[6] + ('a' - 'A');
+    if (channel == 0) {
+        value[start - 2] = sequence[5];
+        value[start - 1] = sequence[6];
+    }
+    strcpy(value + start, "inept");
+}
+
+static double inept_number(const char *prefix, const char *name, int channel)
+{
+    char parameter[20];
+    inept_parameter(parameter, prefix, name, channel);
+    return getval(parameter);
+}
+
+GP getinept(const char *name)
+{
+    if (strcmp(name, "ineptXH") && strcmp(name, "ineptHX"))
+        psg_abort("400-MR getinept supports the two-channel ineptXH and ineptHX modules");
+    GP gp = {0};
+    strcpy(gp.seqName, name);
+    char parameter[20], value[MAXSTR];
+    inept_parameter(parameter, "ch1", name, 0);
+    getstr(parameter, value);
+    if (strcmp(value, "obs") && strcmp(value, "dec"))
+        psg_abort("400-MR INEPT source channel must be obs or dec");
+    strcpy(gp.ch1, value);
+    inept_parameter(parameter, "ch2", name, 0);
+    getstr(parameter, value);
+    if (strcmp(value, "obs") && strcmp(value, "dec"))
+        psg_abort("400-MR INEPT destination channel must be obs or dec");
+    strcpy(gp.ch2, value);
+    gp.a1 = inept_number("a", name, 1);
+    gp.a2 = inept_number("a", name, 2);
+    gp.pw1 = inept_number("pw1", name, 1);
+    gp.pw2 = inept_number("pw1", name, 2);
+    gp.pw3 = inept_number("pw2", name, 1);
+    gp.pw4 = inept_number("pw2", name, 2);
+    double half_first = (gp.pw1 > gp.pw2 ? gp.pw1 : gp.pw2) / 2.0;
+    double half_second = (gp.pw3 > gp.pw4 ? gp.pw3 : gp.pw4) / 2.0;
+    gp.t1 = inept_number("t1", name, 0) - half_first;
+    gp.t2 = gp.t1 - half_first - half_second;
+    gp.t3 = inept_number("t2", name, 0) - half_first - half_second;
+    gp.t4 = gp.t3 - half_first;
+    return gp;
+}
+
+static int inept_channel(const char *name)
+{
+    if (!strcmp(name, "obs"))
+        return 0;
+    if (!strcmp(name, "dec"))
+        return 1;
+    psg_abort("400-MR INEPT channel must be obs or dec");
+    return 0;
+}
+
+static void inept_phase(int channel, codeint phase)
+{
+    if (channel == 0)
+        txphase(phase);
+    else
+        decphase(phase);
+}
+
+static void inept_power(int channel, double power)
+{
+    if (channel == 0)
+        obspwrf(power);
+    else
+        decpwrf(power);
+}
+
+static void inept_unblank(int channel)
+{
+    if (channel == 0)
+        obsunblank();
+    else
+        decunblank();
+}
+
+static void inept_gate(int channel, int on)
+{
+    psg_transmit_gate(channel, on);
+}
+
+static void inept_prepare(GP gp, int source, int target)
+{
+    inept_power(source, gp.a1);
+    inept_power(target, gp.a2);
+    inept_unblank(source);
+    inept_unblank(target);
+}
+
+static void inept_magic(const MPSEQ *train, double width, codeint phase)
+{
+    int channel = mpseq_channel(train);
+    inept_power(channel, train->a);
+    if (channel == 0)
+        rgpulse(width, phase, 0.0, 0.0);
+    else
+        decrgpulse(width, phase, 0.0, 0.0);
+    inept_unblank(channel);
+}
+
+static void inept_wait(GP gp, int source, int target, double time, const IneptDecoupling *window)
+{
+    if (window && !strcmp(window->program.dm, "y")) {
+        if (window->short_width > 0.0)
+            inept_magic(&window->program.mps, window->short_width, three);
+        time -= window->program.t;
+        _mpseqon(window->program.mps, window->phase);
+        delay(window->program.t);
+        _mpseqoff(window->program.mps);
+        if (window->short_width > 0.0)
+            inept_magic(&window->program.mps, window->short_width, one);
+        inept_prepare(gp, source, target);
+    }
+    delay(time);
+}
+
+static void inept_pair(int source, int target, double first, double second,
+                       codeint first_phase, codeint second_phase)
+{
+    if (!(first >= 0.05e-6 && first <= 100e-6 && second >= 0.05e-6 && second <= 100e-6))
+        psg_abort("400-MR INEPT pulse widths must be 0.05–100 microseconds");
+    int primary = first > second ? source : target;
+    int secondary = 1 - primary;
+    double overlap = first > second ? second : first;
+    double padding = ((first > second ? first : second) - overlap) / 2.0;
+    inept_unblank(primary);
+    inept_unblank(secondary);
+    inept_phase(primary, first_phase);
+    inept_phase(secondary, second_phase);
+    inept_gate(primary, 1);
+    delay(padding);
+    inept_gate(secondary, 1);
+    delay(overlap);
+    inept_gate(secondary, 0);
+    delay(padding);
+    inept_gate(primary, 0);
+}
+
+static void inept_transfer(GP gp, const codeint phases[6], int refocused,
+                          const IneptDecoupling *first, const IneptDecoupling *second)
+{
+    int source = inept_channel(gp.ch1);
+    int target = inept_channel(gp.ch2);
+    if (source == target)
+        psg_abort("400-MR INEPT requires independent RF channels");
+
+    inept_phase(source, phases[0]);
+    inept_phase(target, phases[1]);
+    inept_prepare(gp, source, target);
+    inept_wait(gp, source, target, gp.t1, first);
+    inept_pair(source, target, gp.pw1, gp.pw2, phases[0], phases[1]);
+    inept_phase(source, phases[2]);
+    inept_phase(target, phases[3]);
+    inept_wait(gp, source, target, gp.t2, first);
+    inept_pair(source, target, gp.pw3, gp.pw4, phases[2], phases[3]);
+    if (refocused) {
+        inept_phase(source, phases[4]);
+        inept_phase(target, phases[5]);
+        inept_wait(gp, source, target, gp.t3, second);
+        inept_pair(source, target, gp.pw1, gp.pw2, phases[4], phases[5]);
+        inept_wait(gp, source, target, gp.t4, second);
+    }
+}
+
+void _inept(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4)
+{
+    const codeint phases[] = {ph1, ph2, ph3, ph4, zero, zero};
+    inept_transfer(gp, phases, 0, 0, 0);
+}
+
+void _ineptref(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+               codeint ph5, codeint ph6)
+{
+    const codeint phases[] = {ph1, ph2, ph3, ph4, ph5, ph6};
+    inept_transfer(gp, phases, 1, 0, 0);
+}
+
+void _ineptdec2(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+                MPDEC first, codeint dec_phase, double short_width)
+{
+    const codeint phases[] = {ph1, ph2, ph3, ph4, zero, zero};
+    const IneptDecoupling decoupling = {first, dec_phase, short_width};
+    inept_transfer(gp, phases, 0, &decoupling, 0);
+}
+
+void _ineptrefdec2(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+                   codeint ph5, codeint ph6, MPDEC first, codeint first_phase,
+                   MPDEC second, codeint second_phase, double first_short, double second_short)
+{
+    const codeint phases[] = {ph1, ph2, ph3, ph4, ph5, ph6};
+    const IneptDecoupling first_window = {first, first_phase, first_short};
+    const IneptDecoupling second_window = {second, second_phase, second_short};
+    inept_transfer(gp, phases, 1, &first_window, &second_window);
 }

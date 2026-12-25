@@ -13,6 +13,7 @@
 #include "solidmpseqs.h"
 #include "solidpulses.h"
 #include "solidhhdec.h"
+#include "solidobjects.h"
 #include "string.h"
 
 /* The two-channel 400-MR has no amplifiers on RF3 or RF4. */

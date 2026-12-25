@@ -229,6 +229,8 @@ in the new acquisition's parameter copy.
   uses default generation arguments and default gating presets.
   Custom `getmpdec` supports `hdec1H`, `hdec2H`, and `hdec3H` with
   saved FSLG, PMLG, SAM, TPPM, or SPINAL settings.
+  `getinept` and the INEPT playback functions preserve the centered
+  two-channel transfers, optional refocusing, and homonuclear decoupling.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

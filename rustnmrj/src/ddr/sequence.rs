@@ -2093,6 +2093,10 @@ impl Custom {
                 || Event::any(&events, &|event| matches!(
                     event,
                     Event::Pulse { channel: 0, .. }
+                        | Event::TransmitGate {
+                            channel: 0,
+                            on: true
+                        }
                 ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
                     || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())),
             "400-MR custom sequence needs an observe pulse"

@@ -1800,6 +1800,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffset.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostinept-refocused.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostinept-refocused.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq-static.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq-static.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostoffset-static.par"),
@@ -1900,6 +1904,8 @@ mod tests {
                             | "400mr-hostretune.par"
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
+                            | "400mr-hostinept.par"
+                            | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
                             | "400mr-hostmpseq-static.par"
                             | "400mr-hostoffset.par"
@@ -1960,6 +1966,8 @@ mod tests {
                     | "400mr-hostretune.par"
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
+                    | "400mr-hostinept.par"
+                    | "400mr-hostinept-refocused.par"
                     | "400mr-hostmpseq.par"
                     | "400mr-hostmpseq-static.par"
                     | "400mr-hostoffset.par"

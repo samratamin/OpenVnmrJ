@@ -29,6 +29,7 @@ const SOLID_PULSES_HEADER: &str = include_str!("solidpulses.h");
 const HOMONUCLEAR_HEADER: &str = include_str!("solidhhdec.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
 const ELEMENTS_HEADER: &str = include_str!("solidelements.h");
+const OBJECTS_HEADER: &str = include_str!("solidobjects.h");
 const RUNTIME: &str = include_str!("psg.c");
 const TEXT_BYTES: usize = 256;
 const MAX_MODULE: u64 = 1024 * 1024;
@@ -109,6 +110,7 @@ impl Compiler {
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("solidelements.h"), ELEMENTS_HEADER)?;
         fs::write(work.join("solidcontact.h"), CONTACT_HEADER)?;
+        fs::write(work.join("solidobjects.h"), OBJECTS_HEADER)?;
         fs::write(work.join("string.h"), STRING_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;

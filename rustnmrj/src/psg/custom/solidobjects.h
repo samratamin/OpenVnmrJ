@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
+#ifndef RUSTNMRJ_SOLIDOBJECTS_H
+#define RUSTNMRJ_SOLIDOBJECTS_H
+
+#include "solidhhdec.h"
+
+typedef struct {
+    char seqName[16];
+    char ch1[8];
+    char ch2[8];
+    double a1, a2;
+    double pw1, pw2, pw3, pw4;
+    double t1, t2, t3, t4;
+} GP;
+
+GP getinept(const char *name);
+void _inept(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4);
+void _ineptref(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+               codeint ph5, codeint ph6);
+void _ineptdec2(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+                MPDEC first, codeint dec_phase, double short_width);
+void _ineptrefdec2(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+                   codeint ph5, codeint ph6, MPDEC first, codeint first_phase,
+                   MPDEC second, codeint second_phase, double first_short, double second_short);
+
+#endif

@@ -13,6 +13,7 @@ typedef struct {
     char dm[4];
     char seq[14];
     MPSEQ mps;
+    double t;
 } MPDEC;
 
 MPDEC getmpdec(const char *name, int supercycle, double accumulated_phase,
