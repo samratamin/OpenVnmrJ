@@ -62,12 +62,14 @@ pub(super) fn is_quadrupolar(name: &str) -> bool {
     qmas::supports(name)
 }
 pub(super) fn supports_quadrupolar_observe(name: &str) -> bool {
-    is_quadrupolar(name) || name == "qcpmg1d"
+    is_quadrupolar(name) || name == "qcpmg1d" || is_presto(name)
 }
 
 pub(super) fn whole_echo(name: &str) -> bool {
     qmas::supports_whole_echo(name)
 }
+#[path = "solids/presto.rs"]
+mod presto;
 #[path = "solids/ramp.rs"]
 pub(super) mod ramp;
 #[path = "solids/recoupling.rs"]
@@ -87,6 +89,10 @@ use recoupling::{Programs as RecouplingPrograms, programs as recoupling_programs
 mod super2d;
 #[path = "solids/transfers.rs"]
 mod transfers;
+
+pub(super) fn is_presto(name: &str) -> bool {
+    presto::NAMES.contains(&name)
+}
 
 pub(super) fn is_rfdr(name: &str) -> bool {
     rfdr::NAMES.contains(&name)
@@ -262,6 +268,25 @@ pub(super) const PARAMETERS: &[&str] = &[
     "ofXptrfdr",
     "qXptrfdr",
     "tXtotal",
+    "aHr18",
+    "pwHr18",
+    "qHr18",
+    "ofHr18",
+    "aXhxpto1",
+    "pwXhxpto1",
+    "t1HXpto1",
+    "t2HXpto1",
+    "aXhxpto2",
+    "pw1Xhxpto2",
+    "pw2Xhxpto2",
+    "t1HXpto2",
+    "t2HXpto2",
+    "t3HXpto2",
+    "aXhxpto3",
+    "pw1Xhxpto3",
+    "pw2Xhxpto3",
+    "t1HXpto3",
+    "t2HXpto3",
     "ipap",
     "aHmixspinal",
     "pwHmixspinal",
@@ -346,6 +371,7 @@ pub(super) struct Onepul {
     recoupling: Option<recoupling::Recoupling>,
     super2d: Option<super2d::Super>,
     rfdr: Option<rfdr::Rfdr>,
+    presto: Option<presto::Presto>,
 }
 
 enum AcquisitionDecoupling {
@@ -553,10 +579,11 @@ impl Onepul {
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
+        let presto_name = sequence.filter(|name| is_presto(name));
         let cpmg_sequence = matches!(sequence, Some("qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d"));
         ensure!(
             ((params.text("tn") == Some("C13")
-                || (quadrupolar_sequence || sequence == Some("qcpmg1d"))
+                || sequence.is_some_and(supports_quadrupolar_observe)
                     && params
                         .text("tn")
                         .and_then(super::startup::quadrupolar_frequency)
@@ -605,6 +632,7 @@ impl Onepul {
             || uses_recoupling
             || super_settings.is_some()
             || rfdr_name.is_some()
+            || presto_name.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -649,7 +677,9 @@ impl Onepul {
             );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
-        let (observe_power, observe_width) = if cross_polarization {
+        let (observe_power, observe_width) = if presto_name.is_some() {
+            (0, 0.0)
+        } else if cross_polarization {
             (power("aXhx")?, 0.0)
         } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
             (0, 0.0)
@@ -658,6 +688,9 @@ impl Onepul {
         };
         let rfdr = rfdr_name
             .map(|name| rfdr::Rfdr::read(params, name == "tancp1dptrfdr"))
+            .transpose()?;
+        let presto = presto_name
+            .map(|name| presto::Presto::read(params, name, &decoupling))
             .transpose()?;
         let receiver_delay = microseconds("rd", 0.05, 1000.0)?;
         let acquisition_delay = microseconds("ad", 2.05, 1000.0)?;
@@ -668,6 +701,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(presto) = &presto {
+            tx += presto.ticks() as f64 / super::CLOCK;
+        }
         if let Some(rfdr) = &rfdr {
             tx += rfdr.ticks() as f64 / super::CLOCK;
         }
@@ -1140,6 +1176,7 @@ impl Onepul {
             recoupling,
             super2d,
             rfdr,
+            presto,
         })
     }
 
@@ -1155,6 +1192,7 @@ impl Onepul {
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self.presto.is_some()
             || self.lg_evolution.is_some()
             || self
                 .quadrupolar
@@ -1186,6 +1224,7 @@ impl Onepul {
                 .map_or(0, recoupling::Recoupling::ticks)
             + self.super2d.as_ref().map_or(0, super2d::Super::ticks)
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
+            + self.presto.as_ref().map_or(0, presto::Presto::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1342,6 +1381,11 @@ impl Onepul {
             records.extend(recoupling.records(self));
         }
         if node == "rf2"
+            && let Some(presto) = &self.presto
+        {
+            presto.records(records);
+        }
+        if node == "rf2"
             && let Some(transfer) = &self.transfer
         {
             records.extend(
@@ -1369,6 +1413,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(presto) = &self.presto {
+            return presto.acquisition_id();
+        }
         if self.lg_evolution.is_some() {
             return 3;
         }
@@ -1412,7 +1459,8 @@ impl Onepul {
                 && self.transfer.is_none()
                 && self.recoupling.is_none()
                 && self.super2d.is_none()
-                && self.rfdr.is_none(),
+                && self.rfdr.is_none()
+                && self.presto.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1571,6 +1619,11 @@ impl Onepul {
                     }
                 }
             }
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(presto) = &self.presto {
+            presto.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

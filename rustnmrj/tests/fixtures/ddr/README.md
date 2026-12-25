@@ -284,3 +284,6 @@ capacity reply and requires the host to retry the query before download.
   offset. Each case acquires six States FIDs.
 - The two RFDR fixtures compare the finite-pulse and constant-time
   PiThirds gates, including phase continuity across opposite offsets.
+- The four aluminum-27 PRESTO fixtures compare R18 pulse programs,
+  width and offset changes, and the original two-step and four-step
+  transfer timing. PRESTO2 is covered with CW and with decoupling off.

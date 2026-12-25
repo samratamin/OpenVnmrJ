@@ -297,6 +297,10 @@ in the new acquisition's parameter copy.
   table and TOSS4 train during readout.
   `tancp1dfprfdr` and `tancp1dptrfdr` use the saved finite-pulse RFDR
   and constant-time PiThirds mixing settings after cross-polarization.
+  `presto1cp`, `presto2cp`, and `presto3cp` use the saved R18
+  blocks and observe-pulse timing. PRESTO2 supports CW or disabled
+  acquisition decoupling. The original compiler rejects a second start
+  of programmed decoupling in PRESTO2.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

@@ -588,7 +588,11 @@ impl Sequence {
                 | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest" | "trapdor1d"
                 | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest",
             ) => Ok(Self::Onepul),
-            Some(name) if solids::is_gradient_experiment(name) || solids::is_rfdr(name) => {
+            Some(name)
+                if solids::is_gradient_experiment(name)
+                    || solids::is_rfdr(name)
+                    || solids::is_presto(name) =>
+            {
                 Ok(Self::Onepul)
             }
             Some(name) if solids::is_carbon_transfer(name) => {

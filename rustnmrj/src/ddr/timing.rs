@@ -2020,6 +2020,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_presto_overdrive_negative_delays_and_double_start() {
+        let globals = fixture("global");
+        let procpar = fixture("400mr-presto2cp.par").join("procpar");
+        for (name, value, diagnostic) in [
+            ("aHr18", 4096.0, "PRESTO aHr18"),
+            ("t2HXpto2", 0.0, "exceed the saved transfer interval"),
+            ("phHtppm", 15.0, "starts decoupling twice"),
+        ] {
+            // Read the changed saved setting before the same controller build
+            // used by plain go.
+            let edited = tempfile::tempdir().unwrap();
+            let input = std::fs::read(&procpar).unwrap();
+            let bytes = apply_numeric_overrides(input, &BTreeMap::from([(name.to_owned(), value)]))
+                .unwrap();
+            let saved = edited.path().join("procpar");
+            std::fs::write(&saved, bytes).unwrap();
+            let error =
+                Program::from_mr_site(&saved, &fixture(""), &globals, &BTreeMap::new(), None)
+                    .err()
+                    .expect("unsafe PRESTO setting must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_super_and_rfdr_unsafe_timing_and_power() {
         let globals = fixture("global");
         for (case, name, value, diagnostic) in [
