@@ -97,9 +97,6 @@ impl Startup {
                 ]
                 .into_iter()
                 .all(|name| params.number(name).unwrap_or_default() == 0.0)
-                && ["nf", "nfmod"]
-                    .into_iter()
-                    .all(|name| params.number(name).is_none_or(|value| value == 1.0))
                 && (!params.is_active("spin") || params.number("spin") == Some(0.0))
                 && site.number("loc").unwrap_or_default() == 0.0,
             "400-MR startup supports fresh, float, single-receiver data with no shim, sample, spin or interleave changes"
@@ -372,7 +369,7 @@ impl Startup {
         // structure initialized with the original acquisition sentinels.
         let mut words = vec![0; 104];
         for (index, value) in [
-            (0, self.points),
+            (0, self.points * self.receiver.traces.per_block),
             (1, scan.nt),
             (10, 12),
             (11, 93),
@@ -802,6 +799,7 @@ fn tuning(mhz: f64) -> Result<[u32; TUNING_WORDS]> {
 }
 
 pub(super) struct Receiver {
+    pub traces: super::super::TraceLayout,
     pub acquire: u64,
     pub alfa: u64,
     recovery: u64,
@@ -849,6 +847,11 @@ impl Receiver {
                         .text("seqfil")
                         .is_some_and(super::solid_windows::uses_raw_receiver)),
             "Unsupported custom 400-MR DDR filtering or receiver timing setup"
+        );
+        let traces = super::super::TraceLayout::read(params, points, 4)?;
+        ensure!(
+            traces.per_block == 1 || params.text("seqfil") == Some("repdfs"),
+            "Native multi-trace DDR sampling requires a sequence with an explicit trace loop"
         );
         let sweep = bounded(params, "sw", 1_000.0, 50_000.0)?;
         let at = bounded(params, "at", 1e-6, 0.82)?;
@@ -913,6 +916,7 @@ impl Receiver {
         );
         let phase_step = 1.0 + rcvr("rcvrp1", -360.0, 360.0, 0.0)?;
         Ok(Self {
+            traces,
             acquire: delay_ticks(at),
             alfa: delay_ticks(alfa),
             recovery: if params
@@ -940,15 +944,19 @@ impl Receiver {
 
     fn initialize(&self, scan: Scan, points: u32, elements: u32, fifo: &mut Fifo) {
         let pairs = points / 2;
-        let buffers = scan.receiver_buffers(super::DDR_DATA_BYTES / 8 / pairs, elements);
+        let bytes = 8 * pairs * self.traces.per_upload;
+        let buffers = scan.receiver_buffers(
+            super::DDR_DATA_BYTES / bytes,
+            elements * self.traces.uploads(),
+        );
         fifo.code.extend([
             INITDDR,
             42,
             elements,
             buffers,
-            8 * pairs,
-            1,
-            1,
+            bytes,
+            self.traces.per_block,
+            self.traces.per_upload,
             0x0880_0380,
             self.data_first,
             self.data_block,

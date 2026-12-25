@@ -62,9 +62,64 @@ struct Program {
     points: u32,
     width: u32,
     elements: u32,
+    traces: TraceLayout,
     receiver_mode: u16,
     timeout: Duration,
     controllers: BTreeMap<String, Vec<Record>>,
+}
+
+#[derive(Clone, Copy)]
+struct TraceLayout {
+    per_block: u32,
+    per_upload: u32,
+}
+
+impl TraceLayout {
+    fn read(params: &Parameters, points: u32, width: u32) -> Result<Self> {
+        let count = |name: &str| -> Result<u32> {
+            if !params.is_active(name) {
+                return Ok(0);
+            }
+            let value = params
+                .number(name)
+                .with_context(|| format!("Invalid DDR {name}"))?;
+            ensure!(
+                (0.0..=32767.0).contains(&value) && value.fract() == 0.0,
+                "DDR {name} must be a whole number in 0–32767"
+            );
+            Ok(value as u32)
+        };
+        let per_block = count("nf")?.max(1);
+        let per_upload = match count("nfmod")? {
+            value if value > 0 && value <= per_block => value,
+            _ => per_block,
+        };
+        ensure!(
+            per_block.is_multiple_of(per_upload),
+            "DDR nf must be divisible by nfmod"
+        );
+        let trace_bytes = u64::from(points) * u64::from(width);
+        ensure!(
+            trace_bytes * u64::from(per_upload) <= 64 * 1024 * 1024
+                && trace_bytes * u64::from(per_block) + 28 <= i32::MAX as u64,
+            "DDR trace layout exceeds receiver or FID file limits"
+        );
+        Ok(Self {
+            per_block,
+            per_upload,
+        })
+    }
+
+    fn uploads(self) -> u32 {
+        self.per_block / self.per_upload
+    }
+}
+
+#[derive(Default)]
+struct FidProgress {
+    blocks: u32,
+    group: u32,
+    transients: u32,
 }
 
 fn word(data: &[u8], offset: usize) -> u32 {
@@ -185,6 +240,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-onepulhs-shift.par", 1),
     ("400mr-onepulref.par", 1),
     ("400mr-r2inv1d.par", 1),
+    ("400mr-repdfs.par", 1),
+    ("400mr-repdfs-cw.par", 1),
+    ("400mr-repdfs-grouped.par", 1),
     ("400mr-r2inv1d-cw.par", 1),
     ("400mr-r2inv1d-wide.par", 1),
     ("400mr-r2inv1d-array.par", 3),
@@ -360,10 +418,10 @@ impl Program {
                     .text("rcvrs")
                     .is_none_or(|value| value.starts_with('y')
                         && value.bytes().filter(|&b| b == b'y').count() == 1)
-                && params.number("nf").unwrap_or(1.0) == 1.0
                 && params.number("celem").unwrap_or(0.0) == 0.0,
             "Native DDS acquisition requires a fresh, noninterleaved experiment using the first DDR receiver"
         );
+        let traces = TraceLayout::read(&params, points, width)?;
         let mut by_node = BTreeMap::<String, Vec<(u8, Vec<Record>)>>::new();
         let mut used = 0;
         let mut common = None;
@@ -426,7 +484,7 @@ impl Program {
             .filter(|data| data.len() >= 13 * 4)
             .context("Truncated DDR low-core acquisition parameters")?;
         ensure!(
-            word(fields, 0) == points
+            word(fields, 0) == points * traces.per_block
                 && word(fields, 4) == scans
                 && word(fields, 8) == 0
                 && word(fields, 48) == width,
@@ -462,6 +520,25 @@ impl Program {
             );
             controllers.insert(node, records);
         }
+        if traces.per_block > 1 {
+            let init = controllers["ddr1"]
+                .iter()
+                .find(|record| record.kind == 2 && record.number == 0)
+                .context("DDR trace layout requires receiver initialization")?;
+            let words: Vec<_> = init.bytes[COMBO_BYTES..]
+                .chunks_exact(4)
+                .map(|bytes| word(bytes, 0))
+                .collect();
+            let init = words
+                .windows(7)
+                .find(|words| words[..2] == [0xacd0_00d2, 42])
+                .context("Missing DDR multi-trace initialization")?;
+            ensure!(
+                init[4] == points * width * traces.per_upload
+                    && init[5..7] == [traces.per_block, traces.per_upload],
+                "DDR trace layout disagrees with the receiver initialization"
+            );
+        }
         // S_DDR, S_DATA, S_OLD_COMPLEX and, for dp='y', IEEE-754 S_FLOAT.
         let receiver_mode = 0x00c1 | if width == 4 { 8 } else { 0 };
         Ok(Self {
@@ -469,14 +546,23 @@ impl Program {
             points,
             width,
             elements,
+            traces,
             receiver_mode,
             timeout: acquisition_timeout(&params, scans),
             controllers,
         })
     }
 
-    fn data_bytes(&self) -> u32 {
+    fn trace_bytes(&self) -> u32 {
         self.points * self.width
+    }
+
+    fn upload_bytes(&self) -> u32 {
+        self.trace_bytes() * self.traces.per_upload
+    }
+
+    fn block_bytes(&self) -> u32 {
+        self.trace_bytes() * self.traces.per_block + 28
     }
 }
 
@@ -937,7 +1023,7 @@ impl Acquisition<'_> {
         fs::write(staging.path().join("procpar"), &self.program.procpar)?;
         let mut output = File::create(staging.path().join("fid"))?;
         self.header(&mut output)?;
-        let mut completed = 0;
+        let mut progress = FidProgress::default();
         let mut result = (|| -> Result<bool> {
             for (node, peer) in &controllers {
                 if self.cancel.load(Ordering::Acquire) {
@@ -1016,7 +1102,7 @@ impl Acquisition<'_> {
                 master,
                 data_writer,
                 &mut output,
-                &mut completed,
+                &mut progress,
                 &mut abort_sent,
             )
         })();
@@ -1063,8 +1149,11 @@ impl Acquisition<'_> {
             (self.log)(format!("DDR receiver completion: {error:#}"));
         }
         let result = result.and_then(|complete| completion.map(|()| complete));
+        let completed = progress.blocks;
         if completed > 0 {
             use std::io::{Seek, SeekFrom};
+            let bytes = 32 + u64::from(self.program.block_bytes()) * u64::from(completed);
+            output.set_len(bytes)?;
             output.seek(SeekFrom::Start(0))?;
             output.write_all(&completed.to_be_bytes())?;
             output.sync_all()?;
@@ -1110,14 +1199,13 @@ impl Acquisition<'_> {
     }
 
     fn header(&self, output: &mut File) -> Result<()> {
-        let bytes = self.program.data_bytes();
         for word in [
             self.program.elements,
-            1,
+            self.program.traces.per_block,
             self.program.points,
             self.program.width,
-            bytes,
-            bytes + 28,
+            self.program.trace_bytes(),
+            self.program.block_bytes(),
         ] {
             output.write_all(&word.to_be_bytes())?;
         }
@@ -1133,7 +1221,7 @@ impl Acquisition<'_> {
         master: GUID,
         data_writer: GUID,
         output: &mut File,
-        completed: &mut u32,
+        progress: &mut FidProgress,
         abort_sent: &mut bool,
     ) -> Result<bool> {
         let mut deadline = Instant::now() + self.program.timeout;
@@ -1206,9 +1294,9 @@ impl Acquisition<'_> {
                             );
                             self.commit(
                                 &status,
-                                &vec![0; self.program.data_bytes() as usize],
+                                &vec![0; self.program.upload_bytes() as usize],
                                 output,
-                                completed,
+                                progress,
                             )?;
                         }
                         11 | 12 => {
@@ -1218,7 +1306,7 @@ impl Acquisition<'_> {
                             );
                             ensure!(
                                 status.points == self.program.points
-                                    && status.bytes == self.program.data_bytes(),
+                                    && status.bytes == self.program.upload_bytes(),
                                 "DDR FID dimensions disagree with procpar"
                             );
                             fid = Some((status, Vec::new(), None));
@@ -1250,14 +1338,14 @@ impl Acquisition<'_> {
                             status.element
                         );
                         if status.done == 11 {
-                            self.commit(status, bytes, output, completed)?;
+                            self.commit(status, bytes, output, progress)?;
                         }
                         fid = None;
                     }
                 }
                 other => bail!("Unexpected DDS upload message type {other}"),
             }
-            if *completed == self.program.elements {
+            if progress.blocks == self.program.elements {
                 return Ok(true);
             }
         }
@@ -1273,29 +1361,48 @@ impl Acquisition<'_> {
         status: &FidHeader,
         data: &[u8],
         output: &mut File,
-        completed: &mut u32,
+        progress: &mut FidProgress,
     ) -> Result<()> {
+        let uploads = self.program.traces.uploads();
+        let block = progress.blocks + 1;
+        let expected = progress.blocks * uploads + progress.group + 1;
         ensure!(
-            status.element == *completed + 1
-                && status.transients > 0
-                && status.transients <= i32::MAX as u32
+            status.element == expected
+                && (1..=i32::MAX as u32).contains(&status.transients)
                 && status.points == self.program.points
-                && status.bytes == self.program.data_bytes(),
-            "Unexpected DDR FID {} at archive block {}",
-            status.element,
-            *completed + 1
+                && status.bytes == self.program.upload_bytes()
+                && data.len() == status.bytes as usize,
+            "Unexpected DDR FID upload {} while saving archive block {block}",
+            status.element
         );
-        for word in [0, self.program.receiver_mode, status.element as u16, 0] {
-            output.write_all(&word.to_be_bytes())?;
+        if progress.group == 0 {
+            for word in [0, self.program.receiver_mode, block as u16, 0] {
+                output.write_all(&word.to_be_bytes())?;
+            }
+            output.write_all(&status.transients.to_be_bytes())?;
+            output.write_all(&[0; 16])?;
+            progress.transients = status.transients;
+        } else {
+            ensure!(
+                progress.transients == status.transients,
+                "DDR transients changed between trace uploads of archive block {block}"
+            );
         }
-        output.write_all(&status.transients.to_be_bytes())?;
-        output.write_all(&[0; 16])?;
         output.write_all(data)?;
-        *completed += 1;
-        (self.log)(format!(
-            "Saved DDR FID {} of {}",
-            *completed, self.program.elements
-        ));
+        progress.group += 1;
+        if progress.group == uploads {
+            progress.blocks = block;
+            progress.group = 0;
+            (self.log)(format!(
+                "Saved DDR FID {block} of {}",
+                self.program.elements
+            ));
+        } else if progress.group == 1 {
+            (self.log)(format!(
+                "Received first DDR trace group for FID {block} of {}",
+                self.program.elements
+            ));
+        }
         Ok(())
     }
 }
@@ -1385,8 +1492,15 @@ mod tests {
             .unwrap();
     }
 
-    fn send_fid(writer: &Writer<DataUpload>, element: u32, points: u32, transients: u32) {
-        let total_bytes = points * 4;
+    fn send_fid(
+        writer: &Writer<DataUpload>,
+        element: u32,
+        points: u32,
+        transients: u32,
+        traces: u32,
+    ) {
+        let trace_bytes = points * 4;
+        let total_bytes = trace_bytes * traces;
         send_status(
             writer,
             [
@@ -1405,11 +1519,13 @@ mod tests {
             ],
         );
         {
-            let mut values: Vec<_> = [42.0_f32 + (element - 1) as f32, 1.5, -1.0, -0.25]
-                .into_iter()
-                .flat_map(f32::to_be_bytes)
-                .collect();
-            values.resize(total_bytes as usize, 0);
+            let mut values = vec![0; total_bytes as usize];
+            for (index, trace) in values.chunks_exact_mut(trace_bytes as usize).enumerate() {
+                let first = 42.0_f32 + ((element - 1) * traces) as f32 + index as f32;
+                for (word, value) in trace.chunks_exact_mut(4).zip([first, 1.5, -1.0, -0.25]) {
+                    word.copy_from_slice(&value.to_be_bytes());
+                }
+            }
             for (offset, data) in [(0, &values[..8]), (8, &values[8..])] {
                 writer
                     .write(
@@ -1694,7 +1810,9 @@ mod tests {
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
+            let abort_mid_block = abort && fixture_name.starts_with("400mr-repdfs");
             let abort_before_fid = abort
+                && !abort_mid_block
                 && (solid_elements == Some(1)
                     || matches!(
                         fixture_name,
@@ -1917,6 +2035,7 @@ mod tests {
             }
             let saved = Parameters::open(&source.join("procpar")).unwrap();
             let transients = saved.number("nt").unwrap() as u32;
+            let traces = TraceLayout::read(&saved, points as u32, 4).unwrap();
             let destination = tempfile::tempdir().unwrap();
             let canceled = Arc::new(AtomicBool::new(false));
             let request_abort = canceled.clone();
@@ -2159,11 +2278,14 @@ mod tests {
                         && !sent
                         && !abort_before_fid
                     {
-                        send_fid(&data, 1, points, transients);
-                        if !abort {
-                            for element in 2..=elements as u32 {
-                                send_fid(&data, element, points, transients);
-                            }
+                        let uploads = if abort_mid_block {
+                            1
+                        } else {
+                            let blocks = if abort { 1 } else { elements as u32 };
+                            blocks * traces.uploads()
+                        };
+                        for element in 1..=uploads {
+                            send_fid(&data, element, points, transients, traces.per_upload);
                         }
                         sent = true;
                     }
@@ -2177,6 +2299,8 @@ mod tests {
                 abort
                     && if abort_before_fid {
                         message.ends_with("requested DDS APARSER")
+                    } else if abort_mid_block {
+                        message.starts_with("Received first DDR trace group for FID 1")
                     } else {
                         message.starts_with("Saved DDR FID 1")
                     }
@@ -2287,16 +2411,23 @@ mod tests {
                 "complete"
             }));
             peer.join().unwrap();
-            if cancel_before_start || abort_before_fid {
+            if cancel_before_start || abort_before_fid || abort_mid_block {
                 assert!(result.archive.is_none());
                 continue;
             }
             let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+            let blocks = if abort { 1 } else { elements as u64 };
+            assert_eq!(dataset.header.traces_per_block, u64::from(traces.per_block));
             assert_eq!(
                 dataset.header.trace_count(),
-                if abort { 1 } else { elements as u64 }
+                blocks * u64::from(traces.per_block)
             );
-            assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+            for index in 0..u64::from(traces.per_block) {
+                assert_eq!(
+                    dataset.trace(index).unwrap().points[0].re,
+                    42.0 + index as f32
+                );
+            }
             assert_eq!(dataset.trace(0).unwrap().transients, transients as i32);
             if edited_s2pul {
                 assert_eq!(dataset.params.number("nt"), Some(24.0));

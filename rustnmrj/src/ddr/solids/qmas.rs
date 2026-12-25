@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 #[path = "qmas/dfs.rs"]
 mod dfs;
+#[path = "qmas/repeated_sweep.rs"]
+mod repeated_sweep;
 use crate::fid::Parameters;
+pub(super) use repeated_sweep::RepeatedSweep;
 
 #[path = "qmas/experiments.rs"]
 mod experiments;

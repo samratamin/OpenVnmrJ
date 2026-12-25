@@ -616,7 +616,7 @@ impl Sequence {
                 | "onepuldec2" | "tancpxdec2" | "tancpx" | "tancpxidref" | "tancpxecho"
                 | "tancpxhahnecho" | "tancpxflip" | "tancpxedit" | "tancpxblew" | "tancpxdumbo"
                 | "tancpxpmlg" | "tancpxpips" | "tancpxfslg" | "onepultoss" | "tancpxtoss"
-                | "tancpxtoss5" | "onepulHrr" | "onepulhrr" | "onepuldfs" | "onepulsfs"
+                | "tancpxtoss5" | "onepulHrr" | "onepulhrr" | "onepuldfs" | "onepulsfs" | "repdfs"
                 | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "cpcpmg1d"
                 | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest" | "masapt1d"
                 | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"

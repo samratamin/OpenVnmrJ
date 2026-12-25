@@ -434,7 +434,7 @@ impl Scan {
             d2: delay("d2")?,
             p1: pulse("p1", true)?,
             pw: pulse("pw", false)?,
-            rof1: pulse("rof1", false)?,
+            rof1: pulse("rof1", params.text("seqfil") == Some("repdfs"))?,
             rof2: pulse("rof2", false)?,
             nt: integer("nt", 1.0, 32_767.0)?,
             active_bs: if params.is_active("bs") { bs } else { 0 },

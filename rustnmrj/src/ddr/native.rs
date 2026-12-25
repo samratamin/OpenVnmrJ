@@ -224,6 +224,7 @@ impl Program {
             points: startup.points,
             width: 4,
             elements: count,
+            traces: startup.receiver.traces,
             receiver_mode: 0x00c9,
             timeout,
             controllers,
@@ -349,7 +350,6 @@ fn scan_words(
         }
         fifo.flush();
     }
-    let solid = element.solid.is_some();
     fifo.code
         .extend([ENDOFSCAN, 0, scan.nt, scan.block(), 0, 0x206, 2, active, 0]);
     if number < count {
@@ -357,8 +357,8 @@ fn scan_words(
     } else {
         if node != "lock1" {
             if let Some(((channel, _), mut gate)) = rf.zip(final_gate) {
-                if solid {
-                    gate &= !0x0002_0000;
+                if let Some(solid) = &element.solid {
+                    gate = solid.final_rf_gate(node, gate);
                 }
                 fifo.pending.extend([
                     0x0800_6000,

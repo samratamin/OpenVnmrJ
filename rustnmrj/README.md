@@ -355,6 +355,9 @@ in the new acquisition's parameter copy.
   mixing-to-readout decoupling transition.
   `r2inv1d` generates the selective inversion waveform and supports
   saved rotor-synchronized mixing arrays and zero-mix calibration settings.
+  `repdfs` repeats the double-frequency sweep and stores all `nf` traces
+  per FID block. The receiver accepts separate or grouped `nfmod` uploads
+  and keeps complete blocks when acquisition is aborted.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

@@ -106,7 +106,7 @@ pub(super) fn is_quadrupolar(name: &str) -> bool {
     qmas::supports(name)
 }
 pub(super) fn supports_quadrupolar_observe(name: &str) -> bool {
-    is_quadrupolar(name) || name == "qcpmg1d" || is_presto(name)
+    is_quadrupolar(name) || matches!(name, "qcpmg1d" | "repdfs") || is_presto(name)
 }
 
 pub(super) fn whole_echo(name: &str) -> bool {
@@ -425,6 +425,7 @@ pub(super) struct Onepul {
     quadrupole_echo: bool,
     quadrupolar: Option<qmas::Quadrupolar>,
     cpmg: Option<cpmg::Train>,
+    repeated_sweep: Option<qmas::RepeatedSweep>,
     diagnostic: Option<diagnostics::Diagnostic>,
     lg_tilt: Option<u64>,
     lg_fm: Option<lgcp::FmContact>,
@@ -760,6 +761,7 @@ impl Onepul {
             qmas::decoupling_on(params, "X")?
         } else if quadrupolar_sequence
             || cpmg_sequence
+            || sequence == Some("repdfs")
             || sequence == Some("spsmall")
             || gradient_name.is_some()
             || transfer_name.is_some()
@@ -855,6 +857,9 @@ impl Onepul {
         let cpmg = cpmg_sequence
             .then(|| cpmg::Train::read(params, acquisition_delay))
             .transpose()?;
+        let repeated_sweep = (sequence == Some("repdfs"))
+            .then(|| qmas::RepeatedSweep::read(params))
+            .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
         if let Some(experiment) = &shaped_two {
@@ -887,7 +892,14 @@ impl Onepul {
         if let Some(rfdr) = &rfdr {
             tx += rfdr.ticks() as f64 / super::CLOCK;
         }
-        if let Some(train) = &cpmg {
+        if let Some(repeat) = &repeated_sweep {
+            let [hard, rd, sampling] =
+                [observe_width, receiver_delay, acquisition].map(delay_ticks);
+            let active = repeat.active(&decoupling, hard, rd, sampling);
+            let elapsed = repeat.duration(hard, rd, sampling);
+            tx = active as f64 / super::CLOCK;
+            off += (elapsed - active) as f64 / super::CLOCK;
+        } else if let Some(train) = &cpmg {
             let observed = train.observe_ticks() as f64 / super::CLOCK;
             let elapsed = train.ticks() as f64 / super::CLOCK;
             if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
@@ -1401,6 +1413,7 @@ impl Onepul {
             quadrupole_echo,
             quadrupolar,
             cpmg,
+            repeated_sweep,
             diagnostic,
             lg_tilt,
             lg_fm,
@@ -1427,6 +1440,14 @@ impl Onepul {
         self.gradient.is_some()
     }
 
+    pub(super) fn final_rf_gate(&self, node: &str, gate: u32) -> u32 {
+        if node == "rf1" && self.repeated_sweep.is_some() {
+            gate
+        } else {
+            gate & !0x0002_0000
+        }
+    }
+
     pub fn activates_gradient(&self) -> bool {
         self.gradient
             .as_ref()
@@ -1450,6 +1471,13 @@ impl Onepul {
     }
 
     pub fn seconds(&self) -> f64 {
+        if let Some(repeat) = &self.repeated_sweep {
+            return (self.d1
+                + 2 * TICKS_2US
+                + repeat.duration(self.observe_width, self.receiver_delay, self.acquisition))
+                as f64
+                / super::CLOCK;
+        }
         if let Some(train) = &self.cpmg {
             let excitation = self
                 .contact
@@ -1579,6 +1607,11 @@ impl Onepul {
             )
             .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
             .chain(
+                self.repeated_sweep
+                    .as_ref()
+                    .map(qmas::RepeatedSweep::initial_phase),
+            )
+            .chain(
                 self.recoupling
                     .as_ref()
                     .and_then(recoupling::Recoupling::initial_phase)
@@ -1611,6 +1644,11 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf1"
+            && let Some(repeat) = &self.repeated_sweep
+        {
+            records.push(repeat.pattern(self));
+        }
         if let Some(experiment) = &self.lg_evolution {
             records.extend(experiment.pattern(node));
         }
@@ -1808,6 +1846,7 @@ impl Onepul {
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
         ensure!(
             self.cpmg.is_none()
+                && self.repeated_sweep.is_none()
                 && self.diagnostic.is_none()
                 && self.lg_tilt.is_none()
                 && self.lg_evolution.is_none()
@@ -1868,6 +1907,9 @@ impl Onepul {
         );
         if let Some(train) = &self.cpmg {
             return Ok(train.emit(self, node, receiver, index));
+        }
+        if let Some(repeat) = &self.repeated_sweep {
+            return Ok(repeat.emit(self, node, receiver, index));
         }
         self.emit(node, Some(startup), |fifo| {
             receiver.sample(fifo, index, self.acquisition_delay, true);
