@@ -470,7 +470,7 @@ pub(crate) fn run(
     )
 }
 
-fn run_at(
+pub(super) fn run_at(
     broker: SocketAddr,
     request: Request,
     runtime: &Path,
@@ -478,6 +478,9 @@ fn run_at(
     mas_port: Option<&Path>,
     spinner_limit: u16,
 ) -> Result<Response> {
+    let mut reservation = matches!(request, Request::Set { .. })
+        .then(|| super::WriteReservation::acquire(broker))
+        .transpose()?;
     let mut channel = connect_channel(broker, 1, TIMEOUT)?;
     let mut alerts = Vec::new();
     let result = run_on_channel(
@@ -493,6 +496,13 @@ fn run_at(
             }
         },
     );
+    if let Some(reservation) = &mut reservation
+        && result
+            .as_ref()
+            .is_err_and(|error| error.is::<super::UnconfirmedCleanup>())
+    {
+        reservation.waiting_for_cleanup = true;
+    }
     if alerts.is_empty() {
         return result;
     }
@@ -523,7 +533,16 @@ fn run_on_channel(
     // Establish ordering with the console monitor before requesting a snapshot.
     // Status updates are unsolicited too, so hold the latest counter we saw
     // before issuing the status request.
-    let before = baseline(channel, &mut observe).context("Read INOVA hardware status")?;
+    let mut cleanup = super::CleanupNotice::default();
+    let before = baseline(channel, &mut |alert| {
+        cleanup.record(alert);
+        observe(alert);
+    })
+    .context("Read INOVA hardware status");
+    if cleanup.pending() && matches!(request, Request::Set { .. }) {
+        return Err(super::UnconfirmedCleanup(broker).into());
+    }
+    let before = before?;
     let mut response = Response {
         snapshot: before,
         fresh: true,
@@ -649,22 +668,39 @@ fn run_on_channel(
             let start = Instant::now();
             channel
                 .frame(&payload)
-                .context("Send INOVA hardware change")?;
+                .context("Send INOVA hardware change")
+                .map_err(|error| error.context(super::UnconfirmedCleanup(broker)))?;
             if !confirm {
                 response.fresh = false;
                 response.message = format!("Submitted {} INOVA hardware change(s)", writes.len());
                 response.values.push(Value::Real(1.0));
                 return Ok(response);
             }
+            let mut readback_cleanup = super::CleanupNotice::default();
             let after = next_snapshot(
                 channel,
                 start + TIMEOUT,
                 Some(before.operations),
-                &mut observe,
+                &mut |alert| {
+                    readback_cleanup.record(alert);
+                    observe(alert);
+                },
             )
             .context(
                 "INOVA did not acknowledge the hardware request. Read hardware before retrying.",
-            )?;
+            );
+            let stopped = readback_cleanup.stop.is_some();
+            if readback_cleanup.pending() || after.is_err() && !stopped {
+                return match after {
+                    Ok(_) => Err(super::UnconfirmedCleanup(broker).into()),
+                    Err(error) => Err(error.context(super::UnconfirmedCleanup(broker))),
+                };
+            }
+            ensure!(
+                !stopped,
+                "The INOVA console stopped while applying the hardware request"
+            );
+            let after = after?;
             for write in &writes {
                 let observed = after.value(write.readback);
                 ensure!(
@@ -1053,6 +1089,15 @@ mod tests {
         initial: [u8; FRAME_SIZE],
         requests: Vec<(&'static str, [u8; FRAME_SIZE])>,
     ) -> (SocketAddr, thread::JoinHandle<()>) {
+        console_with_notices(initial, requests, &[(14, 201)], &[(14, 201)])
+    }
+
+    fn console_with_notices(
+        initial: [u8; FRAME_SIZE],
+        requests: Vec<(&'static str, [u8; FRAME_SIZE])>,
+        baseline_notices: &'static [(i32, i32)],
+        readback_notices: &'static [(i32, i32)],
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
         let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let broker = bind();
         let address = broker.local_addr().unwrap();
@@ -1089,8 +1134,16 @@ mod tests {
             for (expected, reply) in requests {
                 assert_eq!(message(&mut input), expected);
                 output.write_all(&initial).unwrap();
-                warning[8..12].copy_from_slice(&201_i32.to_be_bytes());
-                output.write_all(&warning).unwrap();
+                let notices = if expected.starts_with("2\n") {
+                    readback_notices
+                } else {
+                    baseline_notices
+                };
+                for (done, event) in notices {
+                    warning[4..8].copy_from_slice(&done.to_be_bytes());
+                    warning[8..12].copy_from_slice(&event.to_be_bytes());
+                    output.write_all(&warning).unwrap();
+                }
                 output.write_all(&reply[..50]).unwrap();
                 output.write_all(&reply[50..]).unwrap();
             }
@@ -1158,6 +1211,77 @@ mod tests {
             .unwrap();
         assert!(error.to_string().contains("state 20 is busy"));
         simulator.join().unwrap();
+    }
+
+    #[test]
+    fn confirmed_write_holds_the_console_when_a_fault_precedes_matching_readback() {
+        let initial = status(0, IDLE, &[]);
+        let before = status(1, IDLE, &[(82, 0x4040), (110, 31)]);
+        let after = status(2, IDLE, &[(82, 0x4040), (110, 34)]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let (address, simulator) = console_with_notices(
+            initial,
+            vec![("15\n", before), ("2\n3,2,34,15\n", after)],
+            &[(14, 201)],
+            &[(15, 201)],
+        );
+        let request =
+            || Request::parse("sethw", &[text("lockpower"), Value::Real(34.0)], 0).unwrap();
+        let first = run_at(address, request(), &runtime, None, None, 0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{first:#}").contains("waiting for firmware cleanup"),
+            "{first:#}"
+        );
+        let retry = run_at(address, request(), &runtime, None, None, 0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{retry:#}").contains("waiting for firmware cleanup"),
+            "{retry:#}"
+        );
+        simulator.join().unwrap();
+        super::super::WRITE_RESERVATIONS
+            .lock()
+            .unwrap()
+            .remove(&address);
+    }
+
+    #[test]
+    fn one_ready_cannot_release_two_stops_during_preflight_or_readback() {
+        let initial = status(0, IDLE, &[]);
+        let before = status(1, IDLE, &[(82, 0x4040), (110, 31)]);
+        let after = status(2, IDLE, &[(82, 0x4040), (110, 34)]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        const OUTSTANDING: &[(i32, i32)] = &[(15, 201), (16, 16), (90, 0)];
+        for during_baseline in [true, false] {
+            let mut requests = vec![("15\n", before)];
+            let (baseline_notices, readback_notices) = if during_baseline {
+                (OUTSTANDING, &[][..])
+            } else {
+                requests.push(("2\n3,2,34,15\n", after));
+                (&[][..], OUTSTANDING)
+            };
+            let (address, simulator) =
+                console_with_notices(initial, requests, baseline_notices, readback_notices);
+            for _ in 0..2 {
+                let request =
+                    Request::parse("sethw", &[text("lockpower"), Value::Real(34.0)], 0).unwrap();
+                let error = run_at(address, request, &runtime, None, None, 0)
+                    .err()
+                    .unwrap();
+                assert!(
+                    format!("{error:#}").contains("waiting for firmware cleanup"),
+                    "{error:#}"
+                );
+            }
+            simulator.join().unwrap();
+            super::super::WRITE_RESERVATIONS
+                .lock()
+                .unwrap()
+                .remove(&address);
+        }
     }
 
     #[test]

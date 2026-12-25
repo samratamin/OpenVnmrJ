@@ -4,7 +4,8 @@
 
 // Native host-side INOVA acquisition over the original firmware protocol.
 use super::{
-    BROKER_PORT, Channel, FRAME_SIZE, connect_channel, control, i32_at, read_exact_before, upload,
+    ABORT_ACK_TIMEOUT, Alert, BROKER_PORT, Channel, CleanupNotice, FRAME_SIZE, WriteReservation,
+    connect_channel, control, i32_at, read_exact_before, upload,
 };
 use crate::{
     fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides},
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -27,8 +28,11 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(4);
+const ABORT_NOTICE: Alert = Alert {
+    done: 16,
+    event: 16,
+};
 const RECEIVE_POLL: Duration = Duration::from_millis(150);
-const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACQ_IDLE: i16 = 10;
 const ACODE_BUFFER: u16 = 21_839;
 const RTVAR_BUFFER: u32 = 0x00aa_aaaa;
@@ -484,24 +488,43 @@ impl Program {
             return Ok(cancelled_before_start());
         }
 
+        let mut reservation = WriteReservation::acquire(broker)?;
         log(format!("Connecting to {family} broker {broker}"));
         let mut control = connect_channel(broker, 1, TIMEOUT)?;
-        let status = control
-            .status(TIMEOUT, |alert| log(format!("{family} {alert}")))
-            .context("Check the console state before go")?;
+        let mut cleanup = CleanupNotice::default();
+        let status = control.status(TIMEOUT, |alert| {
+            log(format!("{family} {alert}"));
+            cleanup.record(alert);
+        });
+        let mut monitor = ControlMonitor::start(&mut control.input, family, log, cleanup);
+        monitor.drain(&mut control.input, family, log, observe);
+        monitor.verify_prior_cleanup(&mut control.input, family, log, observe, &mut reservation)?;
+        ensure!(
+            monitor.frames.is_some(),
+            "{family} channel 1 monitoring is unavailable"
+        );
+        let status = status.context("Check the console state before go")?;
         ensure!(
             status.state == ACQ_IDLE,
             "{family} console is not idle (state {})",
             status.state
         );
-        let mut monitor = ControlMonitor::start(&mut control.input, family, log);
         log("Console reports idle".into());
-        let mut receiver = connect_channel(broker, 2, TIMEOUT)?;
-        let downloader = connect_channel(broker, 3, TIMEOUT)?;
+        let transfers = connect_channel(broker, 2, TIMEOUT).and_then(|receiver| {
+            connect_channel(broker, 3, TIMEOUT).map(|downloader| (receiver, downloader))
+        });
+        monitor.drain(&mut control.input, family, log, observe);
+        monitor.verify_prior_cleanup(&mut control.input, family, log, observe, &mut reservation)?;
+        ensure!(
+            monitor.frames.is_some(),
+            "{family} channel 1 monitoring is unavailable"
+        );
+        let (mut receiver, downloader) = transfers?;
         if cancel.load(Ordering::Acquire) {
             return Ok(cancelled_before_start());
         }
         let mut download = Download(downloader);
+        reservation.waiting_for_cleanup = true;
         download.command("startExp none none 0 1 0")?;
         log(format!(
             "{family} channels 1, 2, and 3 connected; firmware acknowledged startExp"
@@ -538,7 +561,11 @@ impl Program {
                 .context("Missing INOVA A-code buffer count")?;
             ensure!(available > 0, "INOVA reports no free A-code buffers");
             monitor.drain(&mut control.input, family, log, observe);
-            if monitor.stop.is_some() || cancel.load(Ordering::Acquire) {
+            if monitor.frames.is_none() {
+                download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                bail!("{family} channel 1 closed before PARSE_ACODE");
+            }
+            if monitor.cleanup.stop.is_some() || cancel.load(Ordering::Acquire) {
                 download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
                 return Ok(());
             }
@@ -554,8 +581,12 @@ impl Program {
             let zeros = vec![0; self.buffer_size];
             for block in &self.acodes {
                 monitor.drain(&mut control.input, family, log, observe);
-                if monitor.stop.is_some() {
+                if monitor.cleanup.stop.is_some() || monitor.frames.is_none() {
                     download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                    ensure!(
+                        monitor.frames.is_some(),
+                        "{family} channel 1 closed during download"
+                    );
                     return Ok(());
                 }
                 if cancel.load(Ordering::Acquire) {
@@ -575,8 +606,12 @@ impl Program {
                     .context("Pad compiled INOVA A-code buffer")?;
             }
             monitor.drain(&mut control.input, family, log, observe);
-            if monitor.stop.is_some() {
+            if monitor.cleanup.stop.is_some() || monitor.frames.is_none() {
                 download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                ensure!(
+                    monitor.frames.is_some(),
+                    "{family} channel 1 closed before the downlink finished"
+                );
                 return Ok(());
             }
             download.terminal(self.buffer_size, DOWNLOAD_COMPLETE)?;
@@ -587,8 +622,11 @@ impl Program {
             Ok(())
         })();
         if let Err(error) = transfer {
-            if let Some((alert, _)) = monitor.stop {
+            monitor.drain(&mut control.input, family, log, observe);
+            if let Some((alert, _)) = monitor.cleanup.stop {
                 if !parser_sent {
+                    reservation.waiting_for_cleanup =
+                        !monitor.wait_ready(&mut control.input, family, log, observe, None);
                     return Err(error)
                         .context(format!("{family} reported {alert} before parsing began"));
                 }
@@ -599,19 +637,49 @@ impl Program {
                         "INOVA transfer failed and abort could not be confirmed: {abort_error:#}"
                     ));
                 }
+                reservation.waiting_for_cleanup = !monitor.wait_ready(
+                    &mut control.input,
+                    family,
+                    log,
+                    observe,
+                    abort_sent.then_some(ABORT_NOTICE),
+                );
                 return Err(error).context(
-                    "INOVA transfer failed. Abort was sent; its acknowledgement was not received",
+                    "INOVA transfer failed. Abort was sent; its FID acknowledgement was not received",
                 );
             } else {
-                let _ = download.command("endExp none none 0 1 0");
+                let ended = download.command("endExp none none 0 1 0").is_ok();
+                monitor.drain(&mut control.input, family, log, observe);
+                if monitor.cleanup.stop.is_some()
+                    || error.is::<AllocationError>()
+                    || monitor.frames.is_none()
+                {
+                    reservation.waiting_for_cleanup =
+                        !monitor.wait_ready(&mut control.input, family, log, observe, None);
+                } else {
+                    reservation.waiting_for_cleanup = !ended;
+                }
                 return Err(error).context("Prepare the INOVA experiment");
             }
         }
         if !parser_sent {
-            if let Some((alert, _)) = monitor.stop {
+            if let Some((alert, _)) = monitor.cleanup.stop {
+                reservation.waiting_for_cleanup =
+                    !monitor.wait_ready(&mut control.input, family, log, observe, None);
                 bail!("{family} reported {alert} before parsing began");
             }
             download.command("endExp none none 0 1 0")?;
+            monitor.drain(&mut control.input, family, log, observe);
+            if let Some((alert, _)) = monitor.cleanup.stop {
+                reservation.waiting_for_cleanup =
+                    !monitor.wait_ready(&mut control.input, family, log, observe, None);
+                bail!("{family} reported {alert} before parsing began");
+            }
+            ensure!(
+                monitor.frames.is_some(),
+                "{family} channel 1 closed before endExp cleanup could be verified"
+            );
+            reservation.waiting_for_cleanup = false;
             return Ok(cancelled_before_start());
         }
 
@@ -626,22 +694,44 @@ impl Program {
             family,
             log,
             observe,
+            terminal_deadline: None,
         };
-        let upload = upload::receive(
-            BufReader::new(&mut reader),
-            &mut fid,
-            &self.layout,
-            true,
-            |warning| {
-                log(format!("{family} warning {warning}"));
-            },
-        );
-        reader.drain_status();
+        let mut buffered = BufReader::new(&mut reader);
+        let mut upload = upload::receive(&mut buffered, &mut fid, &self.layout, true, |warning| {
+            log(format!("{family} warning {warning}"));
+        });
+        buffered.get_mut().drain_status();
+        if let Ok(outcome) = &mut upload
+            && outcome.early_end.is_none()
+        {
+            match after_final_fid(&mut buffered, |error| {
+                log(format!("{family} warning {error}"))
+            }) {
+                Ok(status) => outcome.early_end = status,
+                Err(error) => upload = Err(error),
+            }
+        }
+        let reader = buffered.into_inner();
+        let requires_cleanup = upload.is_err()
+            || upload
+                .as_ref()
+                .is_ok_and(|upload| upload.early_end.is_some())
+            || reader.monitor.cleanup.stop.is_some()
+            || reader.monitor.frames.is_none();
+        let terminal_notice = upload
+            .as_ref()
+            .ok()
+            .and_then(|upload| upload.early_end)
+            .map(|(done, event)| Alert {
+                done: done as i32,
+                event: event as i32,
+            })
+            .filter(|alert| alert.stops_acquisition());
         let block_size = self.layout.archive_block_size();
-        let (completed, message, failed) = match upload {
+        let (completed, mut message, mut failed) = match upload {
             Ok(upload) => {
                 let completed = upload.completed;
-                match (upload.early_end, reader.monitor.stop) {
+                match (upload.early_end, reader.monitor.cleanup.stop) {
                     (Some((16, 16)), _) if reader.abort_sent => (
                         completed,
                         format!("{family} confirmed abort (16); saved {completed} complete FIDs"),
@@ -667,7 +757,7 @@ impl Program {
                 }
             }
             Err(error) => {
-                let error = if let Some((alert, _)) = reader.monitor.stop {
+                let error = if let Some((alert, _)) = reader.monitor.cleanup.stop {
                     error.context(format!(
                         "{family} reported {alert}; no terminal FID status was received"
                     ))
@@ -686,6 +776,7 @@ impl Program {
                     .len();
                 let completed = (length.saturating_sub(32) / block_size) as u32;
                 if completed == 0 {
+                    reservation.waiting_for_cleanup = !reader.wait_ready(terminal_notice);
                     return Err(error);
                 }
                 (
@@ -695,6 +786,17 @@ impl Program {
                 )
             }
         };
+        if requires_cleanup {
+            reservation.waiting_for_cleanup = !reader.wait_ready(terminal_notice);
+            if reservation.waiting_for_cleanup {
+                failed = true;
+                message.push_str(
+                    "\nFirmware cleanup unconfirmed. Writes remain blocked for this console.",
+                );
+            }
+        } else {
+            reservation.waiting_for_cleanup = false;
+        }
         let archive = if completed == 0 {
             None
         } else {
@@ -767,6 +869,7 @@ struct AcquisitionInput<'a, F, S> {
     cancel: &'a AtomicBool,
     abort_sent: bool,
     abort_deadline: Option<Instant>,
+    terminal_deadline: Option<Instant>,
     monitor: ControlMonitor,
     family: &'a str,
     log: &'a F,
@@ -775,11 +878,16 @@ struct AcquisitionInput<'a, F, S> {
 
 struct ControlMonitor {
     frames: Option<StatusFrames>,
-    stop: Option<(super::Alert, Instant)>,
+    cleanup: CleanupNotice,
 }
 
 impl ControlMonitor {
-    fn start(stream: &mut TcpStream, family: &str, log: &impl Fn(String)) -> Self {
+    fn start(
+        stream: &mut TcpStream,
+        family: &str,
+        log: &impl Fn(String),
+        cleanup: CleanupNotice,
+    ) -> Self {
         let frames = match stream.set_nonblocking(true) {
             Ok(()) => Some(StatusFrames {
                 bytes: [0; FRAME_SIZE],
@@ -792,7 +900,7 @@ impl ControlMonitor {
                 None
             }
         };
-        Self { frames, stop: None }
+        Self { frames, cleanup }
     }
 
     fn drain(
@@ -808,9 +916,7 @@ impl ControlMonitor {
                     observe(control::Snapshot::decode(frame));
                 } else if let Some(alert) = super::Alert::decode(frame) {
                     log(format!("{family} {alert}"));
-                    if alert.stops_acquisition() && self.stop.is_none() {
-                        self.stop = Some((alert, Instant::now() + ABORT_ACK_TIMEOUT));
-                    }
+                    self.cleanup.record(alert);
                 }
             })
         {
@@ -820,6 +926,60 @@ impl ControlMonitor {
             ));
         }
     }
+    fn verify_prior_cleanup(
+        &mut self,
+        stream: &mut TcpStream,
+        family: &str,
+        log: &impl Fn(String),
+        observe: &impl Fn(control::Snapshot),
+        reservation: &mut WriteReservation,
+    ) -> Result<()> {
+        if self.cleanup.stop.is_some() {
+            reservation.waiting_for_cleanup = !self.wait_ready(stream, family, log, observe, None);
+            ensure!(
+                !reservation.waiting_for_cleanup,
+                "{family} is waiting for firmware cleanup (SYSTEM_READY)"
+            );
+            self.cleanup = CleanupNotice::default();
+        }
+        Ok(())
+    }
+
+    fn wait_ready(
+        &mut self,
+        stream: &mut TcpStream,
+        family: &str,
+        log: &impl Fn(String),
+        observe: &impl Fn(control::Snapshot),
+        expected: Option<Alert>,
+    ) -> bool {
+        let ready = |cleanup: &CleanupNotice| cleanup.is_ready(expected);
+        if !ready(&self.cleanup) {
+            log(format!(
+                "{family} waiting for firmware cleanup (SYSTEM_READY)"
+            ));
+        }
+        let deadline = self
+            .cleanup
+            .stop
+            .filter(|(alert, _)| expected.is_none_or(|expected| *alert == expected))
+            .map_or_else(
+                || Instant::now() + ABORT_ACK_TIMEOUT,
+                |(_, deadline)| deadline,
+            );
+        while !ready(&self.cleanup) && self.frames.is_some() && Instant::now() < deadline {
+            self.drain(stream, family, log, observe);
+            if !ready(&self.cleanup) && self.frames.is_some() {
+                thread::sleep(RECEIVE_POLL);
+            }
+        }
+        if !ready(&self.cleanup) {
+            log(format!(
+                "{family} cleanup was not confirmed by SYSTEM_READY; writes remain blocked"
+            ));
+        }
+        ready(&self.cleanup)
+    }
 }
 
 impl<F: Fn(String), S: Fn(control::Snapshot)> AcquisitionInput<'_, F, S> {
@@ -827,6 +987,56 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> AcquisitionInput<'_, F, S> {
         self.monitor
             .drain(&mut self.control.input, self.family, self.log, self.observe);
     }
+
+    fn wait_ready(&mut self, terminal: Option<Alert>) -> bool {
+        self.monitor.wait_ready(
+            &mut self.control.input,
+            self.family,
+            self.log,
+            self.observe,
+            self.abort_sent.then_some(ABORT_NOTICE).or(terminal),
+        )
+    }
+}
+
+// Normal completion can leave the data stream open with no ENDDAT. Read one
+// extra poll interval to see a late stop or the start of a split packet, then
+// require a complete terminal frame only when the stream or channel 1 warrants it.
+fn after_final_fid<F: Fn(String), S: Fn(control::Snapshot)>(
+    buffered: &mut BufReader<&mut AcquisitionInput<'_, F, S>>,
+    mut warn: impl FnMut(i32),
+) -> Result<Option<(u32, u32)>> {
+    let probe = Instant::now() + RECEIVE_POLL;
+    for _ in 0..1024 {
+        buffered.get_mut().drain_status();
+        let stopping =
+            buffered.get_ref().abort_sent || buffered.get_ref().monitor.cleanup.stop.is_some();
+        if !stopping && buffered.buffer().is_empty() {
+            if Instant::now() >= probe {
+                return Ok(None);
+            }
+            buffered.get_mut().terminal_deadline = Some(probe);
+            let found = match buffered.fill_buf() {
+                Ok(data) => !data.is_empty(),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => false,
+                Err(error) => return Err(error).context("Check for data after the last INOVA FID"),
+            };
+            buffered.get_mut().drain_status();
+            if !found
+                && !buffered.get_ref().abort_sent
+                && buffered.get_ref().monitor.cleanup.stop.is_none()
+            {
+                return Ok(None);
+            }
+        }
+        buffered.get_mut().terminal_deadline = Some(Instant::now() + ABORT_ACK_TIMEOUT);
+        let (done, error) = upload::end_status(&mut *buffered)?;
+        if done != 14 {
+            return Ok(Some((done, error)));
+        }
+        warn(error as i32);
+    }
+    bail!("Too many INOVA warning packets after the last FID")
 }
 
 impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S> {
@@ -835,7 +1045,7 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S
             self.drain_status();
             if self.cancel.load(Ordering::Acquire)
                 && !self.abort_sent
-                && self.monitor.stop.is_none()
+                && self.monitor.cleanup.stop.is_none()
             {
                 abort_console(self.control, &mut self.abort_sent, self.log)
                     .map_err(io::Error::other)?;
@@ -852,12 +1062,22 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S
             }
             if self
                 .monitor
+                .cleanup
                 .stop
                 .is_some_and(|(_, limit)| Instant::now() >= limit)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "The console stopped without a terminal FID status",
+                ));
+            }
+            if self
+                .terminal_deadline
+                .is_some_and(|limit| Instant::now() >= limit)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The INOVA terminal frame after the last FID was incomplete",
                 ));
             }
             match self.stream.read(bytes) {
@@ -876,6 +1096,21 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S
         }
     }
 }
+
+#[derive(Debug)]
+struct AllocationError(String);
+
+impl std::fmt::Display for AllocationError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "INOVA downlink rejected buffer allocation ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AllocationError {}
 
 struct Download(Channel);
 
@@ -905,8 +1140,12 @@ impl Download {
             .unwrap_or(reply.len());
         let reply = std::str::from_utf8(&reply[..end]).context("Invalid INOVA downlink reply")?;
         let mut fields = reply.split_whitespace();
+        let result = fields.next();
+        if result == Some("2B") {
+            return Err(AllocationError(reply.to_owned()).into());
+        }
         ensure!(
-            fields.next() == Some("OK"),
+            result == Some("OK"),
             "INOVA downlink rejected the operation ({reply})"
         );
         fields
@@ -1222,7 +1461,7 @@ mod tests {
         stream.write_all(&frame).unwrap();
     }
 
-    fn send_fid(stream: &mut TcpStream, index: u32, done: u32, samples: [i16; 4]) {
+    fn send_fid(stream: &mut impl Write, index: u32, done: u32, samples: [i16; 4]) {
         stream.write_all(b"UPLINK").unwrap();
         for word in [index, 0, 8, 8, 4, 8, 0, 0, 0, done, 0, 0_u32] {
             stream.write_all(&word.to_be_bytes()).unwrap();
@@ -1232,7 +1471,7 @@ mod tests {
         }
     }
 
-    fn send_end_status(stream: &mut TcpStream, header: [u32; 12]) {
+    fn send_end_status(stream: &mut impl Write, header: [u32; 12]) {
         stream.write_all(b"ENDDAT").unwrap();
         for word in header {
             stream.write_all(&word.to_be_bytes()).unwrap();
@@ -1283,12 +1522,26 @@ mod tests {
     enum Scenario {
         Complete,
         Abort,
+        AbortFinalFid,
+        AbortWithoutReady,
         Interrupted,
         DownloadError,
         FirmwareError,
         FirmwareErrorWithoutTerminal,
+        SplitFinalTerminal,
+        DelayedFinalTerminal,
+        SplitFinalWarning,
         Busy,
         Reject,
+    }
+
+    impl Scenario {
+        fn aborts(self) -> bool {
+            matches!(
+                self,
+                Self::Abort | Self::AbortFinalFid | Self::AbortWithoutReady
+            )
+        }
     }
 
     fn send_alert(stream: &mut TcpStream, done: i32, event: i32) {
@@ -1301,10 +1554,18 @@ mod tests {
         stream.write_all(&message[7..]).unwrap();
     }
 
-    fn simulate(broker: TcpListener, scenario: Scenario, after_first: mpsc::Sender<()>) {
+    fn simulate(
+        broker: TcpListener,
+        scenario: Scenario,
+        after_first: mpsc::Sender<()>,
+        allow_ready: mpsc::Receiver<()>,
+    ) {
         let (mut exp_in, mut exp_out) = Ports::new().accept(&broker, 1);
         assert_eq!(text(&fixed::<512>(&mut exp_in)), "15\n");
         send_alert(&mut exp_out, 14, 107);
+        if scenario == Scenario::AbortWithoutReady {
+            send_alert(&mut exp_out, 90, 0);
+        }
         let mut status = [0; 512];
         status[..4].copy_from_slice(&3_i32.to_be_bytes());
         let state = if scenario == Scenario::Busy {
@@ -1341,6 +1602,8 @@ mod tests {
             reply(&mut down_out, "2B 0");
             assert_eq!(text(&fixed::<200>(&mut down_in)), "endExp none none 0 1 0");
             reply(&mut down_out, "OK");
+            send_alert(&mut exp_out, 15, 201);
+            send_alert(&mut exp_out, 90, 0);
             assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
             return;
         }
@@ -1393,6 +1656,7 @@ mod tests {
                 "unexpected terminal {status} after {sent} A-code buffers"
             );
             send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 201, 0]);
+            send_alert(&mut exp_out, 90, 0);
             assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
             return;
         }
@@ -1404,13 +1668,37 @@ mod tests {
         send_fid(&mut fid_out, 1, 12, [-3, 0, 1, 2]);
         send_end_status(&mut fid_out, [1, 0, 8, 8, 4, 8, 0, 0, 0, 14, 103, 0]);
         send_fid(&mut fid_out, 1, 11, [-6, 7, 8, 9]);
-        if scenario == Scenario::Abort {
+        if scenario.aborts() {
             after_first.send(()).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
-            send_alert(&mut exp_out, 16, 16);
-            send_alert(&mut exp_out, 90, 0);
+            if scenario == Scenario::AbortFinalFid {
+                // An earlier hard stop finished while our abort was already
+                // in flight. Its ready message belongs to that earlier stop.
+                send_alert(&mut exp_out, 15, 201);
+                send_alert(&mut exp_out, 90, 0);
+            } else {
+                if scenario == Scenario::AbortWithoutReady {
+                    send_alert(&mut exp_out, 90, 0);
+                }
+                send_alert(&mut exp_out, 16, 16);
+            }
+            if scenario == Scenario::Abort {
+                send_alert(&mut exp_out, 90, 0);
+            } else if scenario == Scenario::AbortWithoutReady {
+                send_alert(&mut exp_out, 90, 1);
+            }
             send_end_status(&mut fid_out, [2, 0, 8, 8, 4, 8, 0, 0, 0, 14, 104, 0]);
-            send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
+            let mut terminal = Vec::new();
+            if scenario == Scenario::AbortFinalFid {
+                send_fid(&mut terminal, 2, 11, [9, 8, 7, -6]);
+            }
+            send_end_status(&mut terminal, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
+            fid_out.write_all(&terminal).unwrap();
+            if scenario == Scenario::AbortFinalFid {
+                allow_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                send_alert(&mut exp_out, 16, 16);
+                send_alert(&mut exp_out, 90, 0);
+            }
         } else if matches!(
             scenario,
             Scenario::FirmwareError | Scenario::FirmwareErrorWithoutTerminal
@@ -1424,6 +1712,45 @@ mod tests {
                 fid_out.shutdown(std::net::Shutdown::Write).unwrap();
             }
             assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
+        } else if matches!(
+            scenario,
+            Scenario::SplitFinalTerminal
+                | Scenario::DelayedFinalTerminal
+                | Scenario::SplitFinalWarning
+        ) {
+            let mut mixed = Vec::new();
+            send_fid(&mut mixed, 2, 11, [9, 8, 7, -6]);
+            let mut terminal = Vec::new();
+            let (done, error) = if scenario == Scenario::SplitFinalWarning {
+                (14, 105)
+            } else {
+                (15, 201)
+            };
+            send_end_status(&mut terminal, [0, 0, 0, 0, 0, 0, 0, 0, 0, done, error, 0]);
+            let split = if scenario == Scenario::DelayedFinalTerminal {
+                0
+            } else {
+                2
+            };
+            mixed.extend_from_slice(&terminal[..split]);
+            fid_out.write_all(&mixed).unwrap();
+            if split == 0 {
+                thread::sleep(Duration::from_millis(50));
+            } else {
+                thread::sleep(Duration::from_millis(250));
+            }
+            if scenario == Scenario::SplitFinalWarning {
+                fid_out.write_all(&terminal[split..]).unwrap();
+            } else {
+                // Another stop and its ready reach channel 1 first.
+                send_alert(&mut exp_out, 15, 200);
+                send_alert(&mut exp_out, 90, 0);
+                fid_out.write_all(&terminal[split..]).unwrap();
+                allow_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                send_alert(&mut exp_out, 15, 201);
+                send_alert(&mut exp_out, 90, 0);
+            }
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
         } else if scenario == Scenario::Interrupted {
             fid_out.write_all(b"UPLINK").unwrap();
             for word in [2, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
@@ -1432,10 +1759,21 @@ mod tests {
             fid_out.write_all(&9_i16.to_be_bytes()).unwrap();
             fid_out.shutdown(std::net::Shutdown::Write).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
+            send_alert(&mut exp_out, 16, 16);
+            send_alert(&mut exp_out, 90, 0);
         } else {
             send_alert(&mut exp_out, 13, 201);
             send_alert(&mut exp_out, 14, 201);
             send_fid(&mut fid_out, 2, 11, [9, 8, 7, -6]);
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
+        }
+        if scenario == Scenario::AbortFinalFid {
+            simulate(
+                broker,
+                Scenario::Complete,
+                mpsc::channel().0,
+                mpsc::channel().1,
+            );
         }
     }
 
@@ -1446,13 +1784,25 @@ mod tests {
         let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = broker.local_addr().unwrap();
         let (first_tx, first_rx) = mpsc::channel();
-        let simulator = thread::spawn(move || simulate(broker, scenario, first_tx));
+        let (allow_ready, ready_gate) = mpsc::channel();
+        let simulator = thread::spawn(move || simulate(broker, scenario, first_tx, ready_gate));
         let first_rx = std::sync::Mutex::new(first_rx);
         let cancel = AtomicBool::new(false);
         let cancellation = &cancel;
         let warnings = std::sync::Mutex::new(Vec::new());
         let notices = std::sync::Mutex::new(Vec::new());
+        let (waiting_tx, waiting_rx) = mpsc::channel();
         let log = |line: String| {
+            if matches!(
+                scenario,
+                Scenario::AbortFinalFid
+                    | Scenario::SplitFinalTerminal
+                    | Scenario::DelayedFinalTerminal
+            ) && line.contains("waiting for firmware cleanup")
+            {
+                waiting_tx.send(()).unwrap();
+            }
+
             if scenario == Scenario::DownloadError && line.contains("requested PARSE_ACODE") {
                 first_rx
                     .lock()
@@ -1470,7 +1820,7 @@ mod tests {
         let result = thread::scope(|scope| {
             let run = scope
                 .spawn(|| program.run(address, destination.path(), cancellation, &log, &|_| {}));
-            if scenario == Scenario::Abort {
+            if scenario.aborts() {
                 first_rx
                     .lock()
                     .unwrap()
@@ -1478,7 +1828,68 @@ mod tests {
                     .unwrap();
                 cancel.store(true, Ordering::Release);
             }
-            run.join().unwrap()
+            if matches!(
+                scenario,
+                Scenario::AbortFinalFid
+                    | Scenario::SplitFinalTerminal
+                    | Scenario::DelayedFinalTerminal
+            ) {
+                waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let retry = program.run(
+                    address,
+                    destination.path(),
+                    &AtomicBool::new(false),
+                    &|_| {},
+                    &|_| {},
+                );
+                assert!(
+                    retry
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("waiting for firmware cleanup")
+                );
+                let write = control::run_at(
+                    address,
+                    control::Request::Set {
+                        updates: vec![("lock".into(), crate::magic::Value::Text("on".into()))],
+                        confirm: true,
+                    },
+                    bundle.path(),
+                    None,
+                    None,
+                    5_000,
+                );
+                assert!(
+                    write
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("waiting for firmware cleanup")
+                );
+                allow_ready.send(()).unwrap();
+            }
+            let result = run.join().unwrap();
+            if scenario == Scenario::AbortFinalFid {
+                let next = program
+                    .run(
+                        address,
+                        destination.path(),
+                        &AtomicBool::new(false),
+                        &|_| {},
+                        &|_| {},
+                    )
+                    .unwrap();
+                assert!(!next.failed);
+                assert_eq!(
+                    Dataset::open(&next.archive.unwrap())
+                        .unwrap()
+                        .header
+                        .trace_count(),
+                    2
+                );
+            }
+            result
         });
         simulator.join().unwrap();
         let notices = notices.into_inner().unwrap().join("\n");
@@ -1486,19 +1897,27 @@ mod tests {
         assert_eq!(
             warnings.into_inner().unwrap(),
             match scenario {
-                Scenario::Abort => &[103, 104][..],
+                Scenario::Abort | Scenario::AbortFinalFid | Scenario::AbortWithoutReady =>
+                    &[103, 104][..],
                 Scenario::Complete
                 | Scenario::Interrupted
                 | Scenario::FirmwareError
-                | Scenario::FirmwareErrorWithoutTerminal => &[103],
+                | Scenario::FirmwareErrorWithoutTerminal
+                | Scenario::SplitFinalTerminal
+                | Scenario::DelayedFinalTerminal => &[103],
+                Scenario::SplitFinalWarning => &[103, 105],
                 Scenario::Busy | Scenario::Reject | Scenario::DownloadError => &[],
             }
         );
         match scenario {
-            Scenario::Complete | Scenario::Abort => {
+            Scenario::Complete
+            | Scenario::SplitFinalWarning
+            | Scenario::Abort
+            | Scenario::AbortFinalFid
+            | Scenario::AbortWithoutReady => {
                 let result = result.unwrap();
-                assert!(!result.failed);
-                assert!(result.message.contains(if scenario == Scenario::Abort {
+                assert_eq!(result.failed, scenario == Scenario::AbortWithoutReady);
+                assert!(result.message.contains(if scenario.aborts() {
                     "confirmed abort"
                 } else {
                     "complete"
@@ -1506,11 +1925,38 @@ mod tests {
                 let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
                 assert_eq!(
                     dataset.header.trace_count(),
-                    if scenario == Scenario::Abort { 1 } else { 2 }
+                    if matches!(scenario, Scenario::Abort | Scenario::AbortWithoutReady) {
+                        1
+                    } else {
+                        2
+                    }
                 );
                 let trace = dataset.trace(0).unwrap();
                 assert_eq!(trace.transients, 8);
                 assert_eq!(trace.points[0].re, -6.0);
+                if scenario == Scenario::AbortWithoutReady {
+                    assert!(result.message.contains("Writes remain blocked"));
+                    let retry = program.run(
+                        address,
+                        destination.path(),
+                        &AtomicBool::new(false),
+                        &|_| {},
+                        &|_| {},
+                    );
+                    assert!(
+                        retry
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("waiting for firmware cleanup")
+                    );
+                    super::super::WRITE_RESERVATIONS
+                        .lock()
+                        .unwrap()
+                        .remove(&address);
+                } else {
+                    assert!(WriteReservation::acquire(address).is_ok());
+                }
                 if scenario == Scenario::Complete {
                     assert_eq!(dataset.trace(1).unwrap().points[0].re, 9.0);
                     assert!(
@@ -1565,6 +2011,23 @@ mod tests {
                 assert_eq!(dataset.header.trace_count(), 1);
                 assert_eq!(dataset.trace(0).unwrap().points[0].re, -6.0);
             }
+            Scenario::SplitFinalTerminal | Scenario::DelayedFinalTerminal => {
+                let result = result.unwrap();
+                assert!(result.failed);
+                assert!(
+                    result.message.contains("done code 15, error 201"),
+                    "{}",
+                    result.message
+                );
+                assert!(
+                    !result.message.contains("cleanup unconfirmed"),
+                    "{}",
+                    result.message
+                );
+                let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+                assert_eq!(dataset.header.trace_count(), 2);
+                assert_eq!(dataset.trace(1).unwrap().points[0].re, 9.0);
+            }
             Scenario::DownloadError => {
                 let result = result.unwrap();
                 assert!(result.failed);
@@ -1581,6 +2044,100 @@ mod tests {
                 assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
             }
         }
+        // Ephemeral ports can be reassigned across independent fixture runs.
+        super::super::WRITE_RESERVATIONS
+            .lock()
+            .unwrap()
+            .remove(&address);
+    }
+
+    #[test]
+    fn truncated_preflight_status_keeps_observed_firmware_cleanup_reserved() {
+        for hardware_first in [false, true] {
+            let bundle = tempfile::tempdir().unwrap();
+            let program = test_program(bundle.path());
+            let destination = tempfile::tempdir().unwrap();
+            let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = broker.local_addr().unwrap();
+            let simulator = thread::spawn(move || {
+                let (mut input, mut output) = Ports::new().accept(&broker, 1);
+                let frame = fixed::<512>(&mut input);
+                assert_eq!(
+                    text(&frame),
+                    if hardware_first { "14\n2\n11" } else { "15\n" }
+                );
+                send_alert(&mut output, 15, 201);
+                output.write_all(&3_i32.to_be_bytes()).unwrap();
+                output.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            let go = || {
+                program.run(
+                    address,
+                    destination.path(),
+                    &AtomicBool::new(false),
+                    &|_| {},
+                    &|_| {},
+                )
+            };
+            let set = || {
+                control::run_at(
+                    address,
+                    control::Request::Set {
+                        updates: vec![("lock".into(), crate::magic::Value::Text("on".into()))],
+                        confirm: true,
+                    },
+                    bundle.path(),
+                    None,
+                    None,
+                    5_000,
+                )
+            };
+            if hardware_first {
+                let failure = set().err().unwrap();
+                assert!(
+                    format!("{failure:#}").contains("waiting for firmware cleanup"),
+                    "{failure:#}"
+                );
+            } else {
+                let failure = go().err().unwrap();
+                assert!(
+                    format!("{failure:#}").contains("waiting for firmware cleanup"),
+                    "{failure:#}"
+                );
+            }
+            simulator.join().unwrap();
+            for failure in [go().err().unwrap(), set().err().unwrap()] {
+                assert!(
+                    format!("{failure:#}").contains("waiting for firmware cleanup"),
+                    "{failure:#}"
+                );
+            }
+            super::super::WRITE_RESERVATIONS
+                .lock()
+                .unwrap()
+                .remove(&address);
+        }
+    }
+
+    #[test]
+    fn abort_waits_for_ready_after_a_coalesced_final_fid_and_terminal_status() {
+        run_scenario(Scenario::AbortFinalFid);
+    }
+
+    #[test]
+    fn split_final_terminal_requires_its_matching_cleanup_and_keeps_both_fids() {
+        run_scenario(Scenario::SplitFinalTerminal);
+        run_scenario(Scenario::DelayedFinalTerminal);
+    }
+
+    #[test]
+    fn split_warning_after_the_final_fid_keeps_success() {
+        run_scenario(Scenario::SplitFinalWarning);
+    }
+
+    #[test]
+    fn stale_or_malformed_ready_does_not_release_a_stopped_console() {
+        run_scenario(Scenario::AbortWithoutReady);
     }
 
     #[test]
@@ -2060,7 +2617,10 @@ mod tests {
                     );
                 }
                 send_end_status(&mut uplink, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
+                send_alert(&mut status, 16, 16);
+                send_alert(&mut status, 90, 0);
             }
+            assert_eq!(control.read(&mut [0]).unwrap(), 0);
         });
         let destination = tempfile::tempdir().unwrap();
         let received_status = std::sync::Mutex::new(false);

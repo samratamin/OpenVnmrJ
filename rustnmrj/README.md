@@ -76,6 +76,18 @@ selector and the paired receiver ordering used by the 400-MR. The original
 comparison covers full phase-sensitive processing. The four-trace path
 requires time-domain solvent filtering to be off.
 
+On INOVA and Mercury, a firmware stop can finish returning data before it
+is ready to accept another write. RustNMRJ preserves complete FIDs, waits
+for the matching channel-1 stop and its own `SYSTEM_READY`, and logs an unconfirmed
+cleanup if that sequence is missing. The in-process reservation then holds
+further acquisition and hardware-setting requests for that console.
+
+DDS acquisition renews the firmware upload window using the count of
+validated transfers. In a paired run the slower active receiver determines
+when credit advances. For large FIDs the starting window is reduced to
+limit buffered payload. Abort stops authorizing new uploads and retains
+complete archive blocks already received.
+
 ## Use VNMR commands
 
 The VNMR command field stays above the graphics canvas.

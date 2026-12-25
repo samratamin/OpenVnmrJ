@@ -8,13 +8,65 @@ pub(crate) mod acquisition;
 // conhandler.c, and hostAcqStructs.h. The wire protocol uses two TCP streams.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::{BTreeSet, VecDeque},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 const BROKER_PORT: u16 = 5000;
 const FRAME_SIZE: usize = 512;
+const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+static WRITE_RESERVATIONS: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+
+#[derive(Debug)]
+struct UnconfirmedCleanup(SocketAddr);
+
+impl std::fmt::Display for UnconfirmedCleanup {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "Console {} is waiting for firmware cleanup (SYSTEM_READY)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnconfirmedCleanup {}
+
+struct WriteReservation {
+    broker: SocketAddr,
+    waiting_for_cleanup: bool,
+}
+
+impl WriteReservation {
+    fn acquire(broker: SocketAddr) -> Result<Self> {
+        let mut reservations = WRITE_RESERVATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            reservations.insert(broker),
+            "Console {broker} is in use or is waiting for firmware cleanup (SYSTEM_READY)"
+        );
+        Ok(Self {
+            broker,
+            waiting_for_cleanup: false,
+        })
+    }
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        if !self.waiting_for_cleanup {
+            WRITE_RESERVATIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.broker);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Alert {
@@ -57,6 +109,42 @@ impl std::fmt::Display for Alert {
             "channel 1 {label} (done {}, event {})",
             self.done, self.event
         )
+    }
+}
+
+#[derive(Default)]
+struct CleanupNotice {
+    stop: Option<(Alert, Instant)>,
+    awaiting_ready: VecDeque<Alert>,
+    confirmed: Vec<Alert>,
+}
+
+impl CleanupNotice {
+    fn record(&mut self, alert: Alert) {
+        if alert.stops_acquisition() {
+            if self.awaiting_ready.is_empty() {
+                self.stop = Some((alert, Instant::now() + ABORT_ACK_TIMEOUT));
+            }
+            self.awaiting_ready.push_back(alert);
+        }
+        if alert.done == 90
+            && alert.event == 0
+            && let Some(stop) = self.awaiting_ready.pop_front()
+        {
+            self.confirmed.push(stop);
+        }
+    }
+
+    fn pending(&self) -> bool {
+        !self.awaiting_ready.is_empty()
+    }
+
+    fn is_ready(&self, expected: Option<Alert>) -> bool {
+        !self.pending()
+            && match expected {
+                Some(alert) => self.confirmed.contains(&alert),
+                None => !self.confirmed.is_empty(),
+            }
     }
 }
 
@@ -620,6 +708,24 @@ mod upload {
             completed: next - 1,
             early_end: None,
         })
+    }
+
+    pub(super) fn end_status(mut input: impl Read) -> Result<(u32, u32)> {
+        let mut prefix = [0_u8; 6];
+        input
+            .read_exact(&mut prefix)
+            .context("Read INOVA terminal packet marker")?;
+        ensure!(
+            &prefix == b"ENDDAT",
+            "Unexpected INOVA data after the last FID"
+        );
+        let mut header = [0_u8; HEADER_BYTES];
+        input
+            .read_exact(&mut header)
+            .context("Read INOVA terminal status")?;
+        let done = super::i32_at(&header, 9 * 4);
+        let error = super::i32_at(&header, 10 * 4);
+        Ok((done as u32, error as u32))
     }
 
     fn noise_offsets(bytes: &[u8], width: u32) -> [f32; 2] {

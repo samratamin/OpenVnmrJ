@@ -13,7 +13,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustdds::{
-    DomainParticipant, DomainParticipantStatusEvent, GUID, RTPSEntity, TopicKind,
+    DomainParticipant, DomainParticipantStatusEvent, GUID, QosPolicies, QosPolicyBuilder,
+    RTPSEntity, TopicKind,
+    policy::History,
     serialization::{CDRDeserializerAdapter, CDRSerializerAdapter},
 };
 use std::{
@@ -54,6 +56,9 @@ const APARSER: i32 = 3;
 const ABORT: i32 = 4;
 const UPLINK_READY: i32 = 10;
 const UPLINK_DONE: i32 = 20;
+const UPLINK_CONTINUE: i32 = 30;
+const MAX_UPLINK_WINDOW: u32 = 64;
+const UPLINK_PAYLOAD_BUDGET: u32 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Record {
@@ -843,6 +848,64 @@ impl EndpointMatches {
     }
 }
 
+// nvrecvproc grants credit when all active DDRs retire another half window.
+// One transfer is a whole FID, a block-size update, or a zero FID.
+struct UplinkFlow {
+    retired: [u32; 2],
+    receivers: usize,
+    window: u32,
+    acknowledged: u32,
+}
+
+impl UplinkFlow {
+    fn window(bytes: u32, receivers: u8) -> u32 {
+        let within_budget = UPLINK_PAYLOAD_BUDGET / (bytes * u32::from(receivers));
+        within_budget.clamp(2, MAX_UPLINK_WINDOW)
+    }
+
+    fn new(bytes: u32, receivers: u8) -> Self {
+        Self {
+            retired: [0; 2],
+            receivers: usize::from(receivers),
+            window: Self::window(bytes, receivers),
+            acknowledged: 0,
+        }
+    }
+
+    fn retire(&mut self, receiver: usize) -> Result<Option<u32>> {
+        let count = &mut self.retired[receiver];
+        ensure!(
+            *count < i32::MAX as u32,
+            "DDS upload count exceeds the firmware range"
+        );
+        *count += 1;
+        let next = self.acknowledged.saturating_add(self.window / 2);
+        if self.retired[..self.receivers]
+            .iter()
+            .all(|&count| count >= next)
+        {
+            self.acknowledged = next;
+            Ok(Some(next))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn uplink_qos(bytes: u32, receivers: u8) -> QosPolicies {
+    // Size the shared RTPS history for a normally delivered burst from both
+    // receivers, including status packets. RTPS gap recovery has its own limits.
+    let packets = 1 + bytes.div_ceil(MAX_RECEIVER_PACKET as u32);
+    let depth = UplinkFlow::window(bytes, receivers) * u32::from(receivers) * packets + 32;
+    reliable().modify_by(
+        &QosPolicyBuilder::new()
+            .history(History::KeepLast {
+                depth: depth as i32,
+            })
+            .build(),
+    )
+}
+
 struct Transfer {
     monitor: Monitor,
     control: BTreeMap<String, Writer<CodeDownload>>,
@@ -869,12 +932,18 @@ impl Transfer {
             let topic = topic(format!("h/ddr{number}/upload/reply"), "Data_Upload")?;
             uplinks.push(publisher.create_datawriter_cdr(&topic, None)?);
         }
+        let upload_qos = uplink_qos(program.upload_bytes(), program.receivers);
+        let upload_topic = participant.create_topic(
+            "upload/strm".into(),
+            "Data_Upload".into(),
+            &upload_qos,
+            TopicKind::WithKey,
+        )?;
         Ok(Self {
             replies: subscriber
                 .create_datareader_cdr(&topic("cntlr/dwnld/reply".into(), "Codes_Downld")?, None)?,
             uplinks,
-            data: subscriber
-                .create_datareader_cdr(&topic("upload/strm".into(), "Data_Upload")?, None)?,
+            data: subscriber.create_datareader_cdr(&upload_topic, Some(upload_qos))?,
             monitor,
             control,
         })
@@ -1112,19 +1181,19 @@ impl Transfer {
         Ok(true)
     }
 
-    fn signal_receiver(&self, command: i32) -> Result<()> {
+    fn signal_receiver(&self, command: i32, count: u32) -> Result<()> {
         let mut result = Ok(());
         for (index, uplink) in self.uplinks.iter().enumerate() {
             let sent = uplink
                 .write(
                     DataUpload {
                         sequence: command,
-                        element: if command == UPLINK_READY {
-                            index as u32
-                        } else {
+                        element: if command == UPLINK_DONE {
                             0
+                        } else {
+                            index as u32
                         },
-                        total_bytes: if command == UPLINK_READY { 64 } else { 0 },
+                        total_bytes: count,
                         ..DataUpload::default()
                     },
                     None,
@@ -1133,6 +1202,11 @@ impl Transfer {
                     anyhow::anyhow!("DDR{} receiver command {command}: {error}", index + 1)
                 });
             result = result.and(sent);
+        }
+        // Reliable RTPS delivers the routine credit asynchronously. Keep the
+        // receive loop responsive to operator abort and other receivers.
+        if command == UPLINK_CONTINUE {
+            return result;
         }
         for (index, uplink) in self.uplinks.iter().enumerate() {
             let acknowledged = uplink
@@ -1640,7 +1714,8 @@ impl Acquisition<'_> {
                 return Ok(false);
             }
             ready = true;
-            transfer.signal_receiver(UPLINK_READY)?;
+            let window = UplinkFlow::window(self.program.upload_bytes(), self.program.receivers);
+            transfer.signal_receiver(UPLINK_READY, window)?;
             let tables = self.program.controllers["master1"]
                 .iter()
                 .filter(|record| record.kind == 4)
@@ -1711,7 +1786,7 @@ impl Acquisition<'_> {
         let completion = if ready || incomplete_transfer && !running {
             (|| {
                 if ready {
-                    transfer.signal_receiver(UPLINK_DONE)?;
+                    transfer.signal_receiver(UPLINK_DONE, 0)?;
                 }
                 let (_, idle) = transfer
                     .monitor
@@ -1811,6 +1886,11 @@ impl Acquisition<'_> {
         let mut next_status = Instant::now();
         let mut aborting = false;
         let mut fids = [None, None];
+        // Intermediate block-size uploads can precede all final uploads
+        // for the same archive block. Keep their CT by independent tag.
+        let uploads = self.program.traces.uploads();
+        let mut intermediate = [vec![0; uploads as usize], vec![0; 1]];
+        let mut flow = UplinkFlow::new(self.program.upload_bytes(), self.program.receivers);
         while Instant::now() < deadline {
             if !aborting && self.cancel.load(Ordering::Acquire) {
                 transfer.monitor.verify_master(master)?;
@@ -1858,6 +1938,7 @@ impl Acquisition<'_> {
                 );
             }
             let fid = &mut fids[receiver];
+            let mut retired = false;
             match packet.kind {
                 1 => {
                     ensure!(
@@ -1905,6 +1986,11 @@ impl Acquisition<'_> {
                                 fid.is_none(),
                                 "DDR sent a zero FID before the prior transfer completed"
                             );
+                            let group = if self.program.receivers == 2 {
+                                0
+                            } else {
+                                progress.group
+                            };
                             self.commit(
                                 receiver,
                                 &status,
@@ -1912,6 +1998,8 @@ impl Acquisition<'_> {
                                 output,
                                 progress,
                             )?;
+                            intermediate[receiver][group as usize] = 0;
+                            retired = true;
                         }
                         11 | 12 => {
                             ensure!(
@@ -1951,13 +2039,72 @@ impl Acquisition<'_> {
                             "DDR FID {} data CRC mismatch",
                             status.element
                         );
-                        if status.done == 11 {
+                        let (first, next_group) = if self.program.receivers == 2 {
+                            (progress.completed_by_receiver[receiver] + 1, 0)
+                        } else {
+                            (progress.blocks * uploads + 1, progress.group as usize)
+                        };
+                        if status.done & 0xffff == 11 {
                             self.commit(receiver, status, bytes, output, progress)?;
+                            intermediate[receiver][next_group] = 0;
+                        } else {
+                            let group = status
+                                .element
+                                .checked_sub(first)
+                                .map(|index| index as usize);
+                            let last = group
+                                .filter(|&group| group >= next_group)
+                                .and_then(|group| intermediate[receiver].get_mut(group));
+                            let paired_valid = self.program.receivers == 1
+                                || status.element <= self.program.cycles()
+                                    && status.requested_transients == self.program.scans;
+                            let Some(last) = last.filter(|previous| {
+                                paired_valid
+                                    && status.transients > **previous
+                                    && status.transients < status.requested_transients
+                                    && status.requested_transients <= i32::MAX as u32
+                            }) else {
+                                bail!(
+                                    "Unexpected DDR{} intermediate upload for FID {} at transient {}",
+                                    receiver + 1,
+                                    status.element,
+                                    status.transients
+                                );
+                            };
+                            *last = status.transients;
                         }
                         *fid = None;
+                        retired = true;
                     }
                 }
                 other => bail!("Unexpected DDS upload message type {other}"),
+            }
+            if retired
+                && !aborting
+                && !self.cancel.load(Ordering::Acquire)
+                && let Some(credit) = flow.retire(receiver)?
+            {
+                transfer.monitor.verify_master(master)?;
+                ensure!(
+                    transfer
+                        .monitor
+                        .endpoints
+                        .writers
+                        .get(&transfer.data.guid())
+                        .is_some_and(|writers| writers.len() == data_writers.len()
+                            && data_writers.iter().all(|writer| writers.contains(writer)))
+                        && transfer
+                            .uplinks
+                            .iter()
+                            .zip(data_writers)
+                            .all(|(uplink, data)| {
+                                transfer
+                                    .endpoint(uplink.guid())
+                                    .is_some_and(|reader| reader.prefix == data.prefix)
+                            }),
+                    "DDS receiver endpoints changed during upload"
+                );
+                transfer.signal_receiver(UPLINK_CONTINUE, credit)?;
             }
             if progress.blocks == self.program.elements && !aborting {
                 ensure!(
@@ -2075,6 +2222,7 @@ impl Acquisition<'_> {
 struct FidHeader {
     element: u32,
     transients: u32,
+    requested_transients: u32,
     points: u32,
     bytes: u32,
     done: u32,
@@ -2086,6 +2234,7 @@ impl FidHeader {
         Self {
             element: word(data, 0),
             transients: word(data, 8),
+            requested_transients: word(data, 12),
             points: word(data, 16),
             bytes: word(data, 20),
             done: word(data, 36),
@@ -2394,6 +2543,7 @@ mod tests {
         let status = |element| FidHeader {
             element,
             transients: 8,
+            requested_transients: 8,
             points: program.points,
             bytes: program.upload_bytes(),
             done: 11,
@@ -3163,6 +3313,26 @@ mod tests {
     }
 
     #[test]
+    fn ddr_uplink_credit_waits_for_all_active_receivers() {
+        let mut flow = UplinkFlow::new(4096, 2);
+        assert_eq!(flow.window, 64);
+        for _ in 0..64 {
+            assert_eq!(flow.retire(1).unwrap(), None);
+        }
+        for count in 1..=64 {
+            let expected = (count % 32 == 0).then_some(count);
+            assert_eq!(flow.retire(0).unwrap(), expected);
+        }
+        assert_eq!(flow.retire(0).unwrap(), None);
+        let large = UplinkFlow::new(16 * 1024 * 1024, 1);
+        assert_eq!(large.window, 2);
+        assert!(matches!(
+            uplink_qos(4096, 2).history(),
+            Some(History::KeepLast { depth: 288 })
+        ));
+    }
+
+    #[test]
     fn ddr_download_and_float_fids_over_rtps() {
         let fixtures = [
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
@@ -3235,6 +3405,7 @@ mod tests {
             (0, ConsoleFamily::Mr, true, "400mr-cosy-five.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-streaming.par"),
             (0, ConsoleFamily::Mr, true, "400mr-cosy-streaming.par"),
+            (123, ConsoleFamily::Mr, true, "400mr-cosy-streaming.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostautotable.par"),
             (0, ConsoleFamily::Mr, true, "400mr-hostautotable.par"),
@@ -3829,6 +4000,7 @@ mod tests {
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let streamed = fixture_name == "400mr-cosy-streaming.par";
+            let abort_at_uplink_limit = streamed && domain == 123 && abort;
             // Custom fixtures may invoke Zig before opening the DDS client.
             // Keep the simulator alive through compilation and discovery.
             let scenario_timeout = Duration::from_secs(if fixture_name.contains("-host") {
@@ -4242,7 +4414,10 @@ mod tests {
             }
             let saved = Parameters::open(&source.join("procpar")).unwrap();
             let transients = saved.number("nt").unwrap() as u32;
-            let traces = TraceLayout::read(&saved, points as u32, 4).unwrap();
+            let traces = TraceLayout::read(&saved, points, 4).unwrap();
+            let upload_bytes = points * 4 * traces.per_upload;
+            let receiver_count = if dual { 2 } else { 1 };
+            let window = UplinkFlow::window(upload_bytes, receiver_count);
             let destination = tempfile::tempdir().unwrap();
             let canceled = Arc::new(AtomicBool::new(false));
             let request_abort = canceled.clone();
@@ -4270,7 +4445,7 @@ mod tests {
             let isolated = native_experiment_domain();
             let peer_domain = match (isolated, domain) {
                 (0, _) => domain,
-                (_, 0) => isolated,
+                (_, 0 | 123) => isolated,
                 (_, 117..=122) => isolated + (domain - 116),
                 _ => panic!("No isolated DDS domain assigned for scenario {domain}"),
             };
@@ -4331,7 +4506,7 @@ mod tests {
                         publisher
                             .create_datawriter_cdr(
                                 &second_topics("upload/strm".into(), "Data_Upload"),
-                                None,
+                                Some(uplink_qos(upload_bytes, receiver_count)),
                             )
                             .unwrap()
                     });
@@ -4351,7 +4526,10 @@ mod tests {
                     )
                     .unwrap();
                 let data = pub_
-                    .create_datawriter_cdr(&key_topic("upload/strm".into(), "Data_Upload"), None)
+                    .create_datawriter_cdr(
+                        &key_topic("upload/strm".into(), "Data_Upload"),
+                        Some(uplink_qos(upload_bytes, receiver_count)),
+                    )
                     .unwrap();
                 let mut uplink = sub
                     .create_datareader_cdr::<DataUpload>(
@@ -4401,6 +4579,8 @@ mod tests {
                 let mut queried = BTreeSet::new();
                 let mut pending = BTreeSet::new();
                 let mut uploaded = 0;
+                let mut uploaded2 = 0;
+                let mut credits = [0, 0];
                 let deadline = Instant::now() + scenario_timeout;
                 while Instant::now() < deadline {
                     client_finished |= stop.try_recv().is_ok();
@@ -4412,12 +4592,24 @@ mod tests {
                         if ended && ended2 && (sent || abort_before_fid && aborted) {
                             assert_eq!(complete.len(), nodes.len());
                             if streamed {
-                                if abort {
+                                if abort_at_uplink_limit {
+                                    assert_eq!(uploaded, window);
+                                    assert_eq!(credits[0], window / 2);
+                                    assert_eq!(chunks.len(), expected.len());
+                                } else if abort {
                                     assert!(chunks.len() < expected.len());
                                     assert!(!pending.is_empty());
                                 } else {
                                     assert_eq!(chunks.len(), expected.len());
                                     assert!(pending.is_empty());
+                                    assert!(
+                                        uploaded > window,
+                                        "streaming did not exhaust the initial credit"
+                                    );
+                                    assert!(
+                                        credits[0] >= window,
+                                        "streaming did not renew credits twice"
+                                    );
                                 }
                             }
                             return;
@@ -4513,12 +4705,19 @@ mod tests {
                         && let Some(command) = sample.into_value().value()
                     {
                         match command.sequence {
-                            10 => {
+                            UPLINK_READY => {
                                 assert!(!cancel_before_start);
-                                assert_eq!(command.element, 0);
+                                assert_eq!((command.element, command.total_bytes), (0, window));
                                 ready = true;
                             }
-                            20 => {
+                            UPLINK_CONTINUE => {
+                                assert_eq!(command.element, 0);
+                                assert_eq!(command.total_bytes, credits[0] + window / 2);
+                                assert!(command.total_bytes <= uploaded);
+                                assert!(!dual || command.total_bytes <= uploaded2);
+                                credits[0] = command.total_bytes;
+                            }
+                            UPLINK_DONE => {
                                 assert_eq!(aborted, abort || bad_key);
                                 ended = true;
                                 running = false;
@@ -4532,8 +4731,17 @@ mod tests {
                     {
                         match command.sequence {
                             UPLINK_READY => {
-                                assert_eq!(command.element, 1);
+                                assert_eq!((command.element, command.total_bytes), (1, window));
                                 ready2 = true;
+                            }
+                            UPLINK_CONTINUE => {
+                                assert_eq!(command.element, 1);
+                                assert_eq!(command.total_bytes, credits[1] + window / 2);
+                                assert!(
+                                    command.total_bytes <= uploaded
+                                        && command.total_bytes <= uploaded2
+                                );
+                                credits[1] = command.total_bytes;
                             }
                             UPLINK_DONE => {
                                 assert_eq!(aborted, abort || bad_key);
@@ -4607,13 +4815,20 @@ mod tests {
                     }
                     if streamed && ready && running && !sent {
                         let total = elements as u32 * traces.uploads();
-                        if (uploaded == 0 && !pending.is_empty()) || complete.len() == nodes.len() {
+                        // Hold application credits at the firmware boundary
+                        // for the paused-uplink abort case.
+                        let applied = if abort_at_uplink_limit { 0 } else { credits[0] };
+                        if uploaded < window + applied
+                            && ((uploaded == 0 && !pending.is_empty())
+                                || complete.len() == nodes.len())
+                        {
                             uploaded += 1;
                             send_fid(&data, uploaded, points, transients, traces.per_upload);
                             data.wait_for_acknowledgments(REQUEST_TIMEOUT).unwrap();
-                            sent = abort || uploaded == total;
+                            sent = uploaded == total
+                                || abort && (!abort_at_uplink_limit || uploaded == window);
                         }
-                        if uploaded > 0 && !abort {
+                        if uploaded > 0 && (!abort || abort_at_uplink_limit) {
                             for index in std::mem::take(&mut pending) {
                                 // The parser releases a few slots at a time.
                                 // More than one round of credits is required.
@@ -4655,9 +4870,10 @@ mod tests {
                             );
                         }
                         assert!(receiver.wait_for_acknowledgments(REQUEST_TIMEOUT).unwrap());
+                        uploaded2 = cycles as u32 + u32::from(!bad_key);
                         if !bad_key {
-                            let count = if abort { 1 } else { cycles as u32 };
-                            for element in 1..=count {
+                            uploaded = if abort { 1 } else { cycles as u32 };
+                            for element in 1..=uploaded {
                                 send_fid(&data, element, points, transients, 1);
                             }
                         }
@@ -4677,10 +4893,31 @@ mod tests {
                             let blocks = if abort { 1 } else { elements as u32 };
                             blocks * traces.uploads()
                         };
-                        for element in 1..=uploads {
+                        let simulate_trace_updates =
+                            fixture_name == "400mr-repdfs.par" && !abort && traces.uploads() > 1;
+                        if simulate_trace_updates && uploaded == 0 {
+                            for element in 1..=traces.uploads() {
+                                send_fid_for(
+                                    &data,
+                                    1,
+                                    (element, points, transients, traces.per_upload),
+                                    300.0,
+                                    false,
+                                );
+                            }
+                            uploaded = traces.uploads();
+                        }
+                        let updates = if simulate_trace_updates {
+                            traces.uploads()
+                        } else {
+                            0
+                        };
+                        let limit = uploads.min(window + credits[0] - updates);
+                        for element in uploaded + 1 - updates..=limit {
                             send_fid(&data, element, points, transients, traces.per_upload);
                         }
-                        sent = true;
+                        uploaded = updates + limit;
+                        sent = limit == uploads;
                     }
                     thread::sleep(POLL);
                 }
@@ -4692,6 +4929,8 @@ mod tests {
                 abort
                     && if abort_before_fid {
                         message.ends_with("requested DDS APARSER")
+                    } else if abort_at_uplink_limit {
+                        message.starts_with(&format!("Saved DDR FID {window} "))
                     } else if abort_mid_block {
                         message.starts_with("Received first DDR trace group for FID 1")
                     } else if dual {
@@ -4889,7 +5128,9 @@ mod tests {
                     Some(f64::from(*id as i16))
                 );
             }
-            let blocks = if abort {
+            let blocks = if abort_at_uplink_limit {
+                u64::from(window)
+            } else if abort {
                 if dual { 2 } else { 1 }
             } else {
                 elements as u64
