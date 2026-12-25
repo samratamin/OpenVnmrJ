@@ -108,8 +108,10 @@ Open a `phase=1,2` experiment and use **Process → Transform 2D** or **Weight &
 Transform 2D**. The `ft2da` and `wft2da` variants read the saved `f1coef`;
 `ft2d` and `wft2d` accept explicit quadrature coefficients and `'ptype'` or
 `'ntype'`. The graphics canvas displays positive and negative contours with
-F2 and F1 calibrated separately. Run `dconi` to return to the contour display
-after inspecting the FID. The F1 transform reads the saved `lpfft` or
+F2 and F1 calibrated separately. The two characters of `axis` select the
+units for F2 and F1. For example, `axis='pd'` uses observe and decoupler ppm,
+and `axis='hk'` uses Hz and kHz. `dconi` redisplays an existing spectrum with
+the current frequency references and active scaling, without repeating the FFT. The F1 transform reads the saved `lpfft` or
 `lparfft` method, forward or backward direction, fit window, filter length, and
 extension settings. Use the usual VNMR parameter assignments to edit the recipe.
 The shipped HSQC and zTOCSY archives run with their saved recipes. **F1 method**

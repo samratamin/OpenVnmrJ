@@ -1284,17 +1284,26 @@ impl App {
                 edits.insert(name.into(), Value::Real(f64::from(value)));
             }
         }
+        let display_edits = self.recipe.clone();
+        let display_activation = self.recipe_active.clone();
         let (send, receive) = mpsc::channel();
         self.two_d_task = Some(receive);
         thread::spawn(move || {
             let result = (|| {
-                let spectrum = two_d::transform(&dataset, &parameters, &options)?;
                 let restore_acquisition = !options.skip_parameter_copy;
                 let bytes = if restore_acquisition {
                     fid::overlay_archive_parameters(&original, &acquired, |group| group == 2)?
                 } else {
                     original.to_vec()
                 };
+                let display = two_d_display_parameters(
+                    fid::Parameters::load_bytes(&bytes)?,
+                    &display_edits,
+                    &display_activation,
+                    restore_acquisition.then_some(&dataset.params),
+                );
+                let spectrum =
+                    two_d::transform_with_display(&dataset, &parameters, &display, &options)?;
                 let mut activation = edits
                     .keys()
                     .map(|name: &String| (name.clone(), parameters.is_active(name)))
@@ -1605,6 +1614,27 @@ impl App {
                     self.contours.is_some(),
                     "Run ft2d or wft2d to calculate a 2D spectrum first"
                 );
+                let acquired = &self
+                    .loaded
+                    .as_ref()
+                    .context("Open a 2D experiment first")?
+                    .dataset
+                    .params;
+                let display = two_d_display_parameters(
+                    self.current_parameters()
+                        .context("Open a 2D experiment first")?
+                        .clone(),
+                    &self.recipe,
+                    &self.recipe_active,
+                    None,
+                );
+                if let (Some(spectrum), Some(contours)) =
+                    (&mut self.two_d_spectrum, &mut self.contours)
+                    && spectrum.display_axes(acquired, &display)?
+                {
+                    contours.display_axes(spectrum);
+                    self.contour_id = self.contour_id.wrapping_add(1);
+                }
                 self.contour_visible = true;
                 Ok(String::new())
             }
@@ -2011,6 +2041,28 @@ fn zero_order_phase(angle: f64) -> f32 {
     ((angle.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0) as f32
 }
 
+fn two_d_display_parameters(
+    mut current: fid::Parameters,
+    edits: &BTreeMap<String, Value>,
+    activation: &BTreeMap<String, bool>,
+    restored: Option<&fid::Parameters>,
+) -> fid::Parameters {
+    for name in [
+        "axis", "rfl", "rfp", "rfl1", "rfp1", "scalesw", "scalesw1", "downsamp",
+    ] {
+        if restored.is_some_and(|acquired| acquired.group(name) == Some(2)) {
+            continue;
+        }
+        if let Some(value) = edits.get(name) {
+            current.set(name, value.display());
+        }
+        if let Some(active) = activation.get(name) {
+            current.set_active(name, *active);
+        }
+    }
+    current
+}
+
 fn experiment_notes(directory: &Path) -> String {
     let mut notes = Vec::new();
     if let Ok(file) = std::fs::File::open(directory.join("text")).or_else(|error| {
@@ -2129,6 +2181,70 @@ mod retrieval_tests {
             app.poll(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn dconi_changes_saved_axis_units_without_transforming_quadratures_again() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadrupolar");
+        let archive = fixture.join("mqmas-shear.fid");
+        let expected = std::fs::read(fixture.join("mqmas-shear.dat")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let template = root.path().join("display.par");
+        std::fs::create_dir(&template).unwrap();
+        std::fs::write(
+            template.join("procpar"),
+            b"axis 2 2 8 0 0 4 1 0 1 64\n1 \"hh\"\n0\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(&format!("rt('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command(&format!("rtp('{}','nomenu')", template.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command("wft2d('ptype','not2dc','nopars',1,0,0,0,0,0,1,0)", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let id = app.contour_id;
+        let snapshot = app.inova_template.as_ref().unwrap().bytes.clone();
+        assert_eq!(app.two_d_spectrum.as_ref().unwrap().f2.at(0.0), 16000.0);
+        assert_eq!(app.two_d_spectrum.as_ref().unwrap().f1.at(0.0), 8000.0);
+        app.run_command("dconi", false);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(app.contour_id, id);
+
+        app.run_command("axis='hk'\nscalesw=2\nscalesw1=0.5\ndownsamp=4\nrfl=300\nrfp=20\nrfl1=200\nrfp1=50\ndconi", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_ne!(app.contour_id, id);
+        assert_eq!(app.inova_template.as_ref().unwrap().bytes, snapshot);
+        let spectrum = app.two_d_spectrum.as_ref().unwrap();
+        assert_eq!(spectrum.f2.unit(), "Hz");
+        assert_eq!(spectrum.f1.unit(), "kHz");
+        assert_eq!(spectrum.f2.at(0.0), 7860.0);
+        assert!((spectrum.f1.at(0.0) - 3.925).abs() < 1e-12);
+        two_d::verify_reference_grid(spectrum, &expected, "dconi after axis edits", 1e-5);
+
+        app.run_command("off('scalesw1')\ndconi", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!((app.two_d_spectrum.as_ref().unwrap().f1.at(0.0) - 7.85).abs() < 1e-12);
+        app.run_command("scalesw1=0.5\ndconi", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!((app.two_d_spectrum.as_ref().unwrap().f1.at(0.0) - 3.925).abs() < 1e-12);
+
+        let old_view = app.contour_id;
+        app.run_command("rfl1=1e308\nrfp1=-1e308\ndconi", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Invalid 2D frequency reference")
+        );
+        assert_eq!(app.contour_id, old_view);
+        assert!((app.two_d_spectrum.as_ref().unwrap().f1.at(0.0) - 3.925).abs() < 1e-12);
     }
 
     #[test]

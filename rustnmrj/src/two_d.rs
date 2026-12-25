@@ -46,42 +46,72 @@ pub(crate) struct Spectrum {
     magnitude: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct FrequencyAxis {
     pub count: usize,
     reference: f64,
     sweep: f64,
     divisor: f64,
     display_scale: f64,
+    unit: &'static str,
 }
 
 impl FrequencyAxis {
-    fn new(params: &Parameters, indirect: bool, count: usize) -> Result<Self> {
-        let (sw, rfl, rfp, reffrq, frequency) = if indirect {
-            ("sw1", "rfl1", "rfp1", "reffrq1", "dfrq")
+    fn new(
+        params: &Parameters,
+        display: &Parameters,
+        indirect: bool,
+        count: usize,
+    ) -> Result<Self> {
+        let (sw, rfl, rfp, scale, reffrq, frequency) = if indirect {
+            ("sw1", "rfl1", "rfp1", "scalesw1", "reffrq1", "dfrq")
         } else {
-            ("sw", "rfl", "rfp", "reffrq", "sfrq")
+            ("sw", "rfl", "rfp", "scalesw", "reffrq", "sfrq")
         };
         let sweep = params
             .number(sw)
             .filter(|value| *value > 0.0)
             .with_context(|| format!("2D processing requires positive {sw}"))?;
-        let reference = params.number(rfl).zip(params.number(rfp));
+        let reference = display.number(rfl).zip(display.number(rfp));
         let quadrupolar = indirect
             && params
                 .text("seqfil")
                 .is_some_and(crate::ddr::quadrupolar_sequence);
-        let display_scale = if quadrupolar && params.is_active("scalesw1") {
-            params
-                .number("scalesw1")
-                .filter(|value| value.is_finite() && *value > 0.0)
+        let active_scale = |name| {
+            display
+                .number(name)
+                .filter(|value| display.is_active(name) && *value > 0.0)
                 .unwrap_or(1.0)
-        } else {
-            1.0
         };
-        let component = params
+        let divisor = if indirect {
+            1.0
+        } else {
+            active_scale("downsamp")
+        };
+        let display_scale = active_scale(scale) / divisor;
+        ensure!(
+            display_scale.is_finite() && display_scale > 0.0,
+            "Invalid 2D axis scaling"
+        );
+        let component = display
             .text("axis")
             .and_then(|axis| axis.chars().nth(usize::from(indirect)));
+        let frequency_source = match component {
+            Some('p') => Some(("reffrq", "sfrq")),
+            Some('d' | '1') => Some(("reffrq1", "dfrq")),
+            Some('2') => Some(("dreffrq2", "dfrq2")),
+            Some('3') => Some(("dreffrq3", "dfrq3")),
+            _ => None,
+        };
+        let explicit_axis = frequency_source.is_some() || matches!(component, Some('h' | 'k'));
+        let reference = if explicit_axis {
+            Some((
+                display.number(rfl).unwrap_or_default(),
+                display.number(rfp).unwrap_or_default(),
+            ))
+        } else {
+            reference
+        };
         let reference_frequency = params
             .number(reffrq)
             .filter(|value| *value > 1.0)
@@ -113,32 +143,59 @@ impl FrequencyAxis {
                 }
                 .filter(|value| *value > 1.0)
             });
-        Ok(Self {
+        let (divisor, unit) = match (component, frequency_source) {
+            (Some('h'), _) => (1.0, "Hz"),
+            (Some('k'), _) => (1000.0, "kHz"),
+            (_, Some((calibrated, nominal))) => params
+                .number(calibrated)
+                .filter(|value| *value > 1.0)
+                .or_else(|| params.number(nominal).filter(|value| *value >= 1.0))
+                .map_or((1.0, "Hz"), |frequency| (frequency, "ppm")),
+            _ => match (reference, reference_frequency) {
+                (Some(_), Some(frequency)) => (frequency, "ppm"),
+                _ => (1.0, "Hz"),
+            },
+        };
+        let axis = Self {
             count,
             reference: reference.map_or(sweep / 2.0, |(left, point)| left - point),
             sweep,
             display_scale,
-            divisor: if reference.is_some() && component.is_none_or(|axis| axis != 'h') {
-                reference_frequency.unwrap_or(1.0)
-            } else {
-                1.0
-            },
-        })
+            divisor,
+            unit,
+        };
+        ensure!(
+            axis.reference.is_finite()
+                && axis.at(0.0).is_finite()
+                && axis.at((count - 1) as f64).is_finite(),
+            "Invalid 2D frequency reference"
+        );
+        Ok(axis)
     }
 
     pub fn at(&self, index: f64) -> f64 {
-        (self.sweep - index * self.sweep / self.count as f64 - self.reference) * self.display_scale
-            / self.divisor
+        (self.sweep * (1.0 - index / self.count as f64) - self.reference)
+            * (self.display_scale / self.divisor)
     }
 
     pub fn unit(&self) -> &'static str {
-        if self.divisor == 1.0 { "Hz" } else { "ppm" }
+        self.unit
     }
 }
 
+#[cfg(test)]
 pub(crate) fn transform(
     dataset: &Dataset,
     params: &Parameters,
+    options: &Options,
+) -> Result<Spectrum> {
+    transform_with_display(dataset, params, params, options)
+}
+
+pub(crate) fn transform_with_display(
+    dataset: &Dataset,
+    params: &Parameters,
+    display: &Parameters,
     options: &Options,
 ) -> Result<Spectrum> {
     ensure!(
@@ -205,8 +262,8 @@ pub(crate) fn transform(
         n2 <= MAX_POINTS / n1.max(increments),
         "Requested 2D spectrum exceeds {MAX_POINTS} complex points"
     );
-    let f2 = FrequencyAxis::new(params, false, n2)?;
-    let f1 = FrequencyAxis::new(params, true, n1)?;
+    let f2 = FrequencyAxis::new(&dataset.params, display, false, n2)?;
+    let f1 = FrequencyAxis::new(&dataset.params, display, true, n1)?;
     let t2 = TimeDomain::new(
         params,
         "",
@@ -546,6 +603,19 @@ fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize)
 }
 
 impl Spectrum {
+    pub(crate) fn display_axes(
+        &mut self,
+        acquired: &Parameters,
+        display: &Parameters,
+    ) -> Result<bool> {
+        let direct = FrequencyAxis::new(acquired, display, false, self.f2.count)?;
+        let indirect = FrequencyAxis::new(acquired, display, true, self.f1.count)?;
+        let changed = direct != self.f2 || indirect != self.f1;
+        self.f2 = direct;
+        self.f1 = indirect;
+        Ok(changed)
+    }
+
     pub fn is_phase_sensitive(&self) -> bool {
         !self.magnitude
     }
@@ -723,6 +793,81 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn heteronuclear_display_uses_the_selected_reference_on_either_dimension() {
+        let mut acquired = Parameters::default();
+        for (name, value) in [
+            ("sw", "16000"),
+            ("sw1", "12000"),
+            ("sfrq", "500"),
+            ("dfrq", "125"),
+            ("reffrq", "499"),
+            ("reffrq1", "124"),
+            ("seqfil", "gHSQCAD"),
+        ] {
+            acquired.set(name, value.into());
+        }
+        let mut display = Parameters::default();
+        for (name, value) in [
+            ("axis", "pd"),
+            ("scalesw", "2"),
+            ("downsamp", "4"),
+            ("scalesw1", "0.5"),
+            ("rfl", "1500"),
+            ("rfp", "150"),
+            ("rfl1", "700"),
+            ("rfp1", "50"),
+        ] {
+            display.set(name, value.into());
+        }
+        let relative = |axis: FrequencyAxis, index, expected: f64| {
+            assert!(
+                (axis.at(index) - expected).abs() < 1e-10,
+                "{} != {expected}",
+                axis.at(index)
+            );
+        };
+        relative(
+            FrequencyAxis::new(&acquired, &display, false, 128).unwrap(),
+            0.0,
+            14650.0 / 998.0,
+        );
+        relative(
+            FrequencyAxis::new(&acquired, &display, true, 64).unwrap(),
+            32.0,
+            5350.0 / 248.0,
+        );
+        display.set("axis", "pp".into());
+        relative(
+            FrequencyAxis::new(&acquired, &display, true, 64).unwrap(),
+            32.0,
+            5350.0 / 998.0,
+        );
+        display.set("axis", "1k".into());
+        assert_eq!(
+            FrequencyAxis::new(&acquired, &display, true, 64)
+                .unwrap()
+                .unit(),
+            "kHz"
+        );
+        relative(
+            FrequencyAxis::new(&acquired, &display, false, 128).unwrap(),
+            0.0,
+            14650.0 / 248.0,
+        );
+        relative(
+            FrequencyAxis::new(&acquired, &display, true, 64).unwrap(),
+            32.0,
+            2.675,
+        );
+        display.set_active("scalesw1", false);
+        relative(
+            FrequencyAxis::new(&acquired, &display, true, 64).unwrap(),
+            32.0,
+            5.35,
+        );
+    }
+
+    #[test]
     fn quadrupolar_processing_matches_original_vnmr() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadrupolar");
         for (case, paired) in [("mqmas-shear", true), ("stmas-whole", false)] {
@@ -746,6 +891,7 @@ mod tests {
             sweep: 2000.0,
             divisor: 1.0,
             display_scale: 1.0,
+            unit: "Hz",
         };
         let mut spectrum = Spectrum {
             f1: axis.clone(),

@@ -347,8 +347,27 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
+            "axis" => {
+                ensure!(
+                    value
+                        .text()?
+                        .bytes()
+                        .all(|byte| byte == b' ' || byte.is_ascii_graphic()),
+                    "Use printable VNMR axis codes"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "scalesw" | "scalesw1" | "downsamp" => {
+                ensure!(
+                    value.real()?.is_finite(),
+                    "Expected a finite frequency-axis scale"
+                );
+                self.recipe.insert(name.to_owned(), value);
+                self.recipe_active.insert(name.to_owned(), true);
+            }
             "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1"
-            | "daslp" | "scalesw1" | "rfl1" | "rfp1" | "phfid" | "phfid1" | "lsfrq" | "lsfrq1" => {
+            | "daslp" | "rfl" | "rfp" | "rfl1" | "rfp1" | "phfid" | "phfid1" | "lsfrq"
+            | "lsfrq1" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite processing value"
@@ -555,6 +574,9 @@ impl App {
                                         | "fpmult1"
                                         | "fn"
                                         | "fn1"
+                                        | "scalesw"
+                                        | "scalesw1"
+                                        | "downsamp"
                                 ),
                             "Changing the active state of {key} is pending"
                         );

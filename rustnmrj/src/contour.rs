@@ -44,16 +44,8 @@ impl Contours {
         if maximum == 0.0 || !maximum.is_finite() {
             return result;
         }
-        let x_pos = |x: f64| {
-            result
-                .f2
-                .at(x * (result.f2.count - 1) as f64 / (nx - 1) as f64)
-        };
-        let y_pos = |y: f64| {
-            result
-                .f1
-                .at(y * (result.f1.count - 1) as f64 / (ny - 1) as f64)
-        };
+        let x_index = |x: f64| x * (result.f2.count - 1) as f64 / (nx - 1) as f64;
+        let y_index = |y: f64| y * (result.f1.count - 1) as f64 / (ny - 1) as f64;
         for x in 0..nx - 1 {
             for y in 0..ny - 1 {
                 let corners = [
@@ -87,7 +79,8 @@ impl Contours {
                                 tile[i][index] as f64 * (1.0 - portion)
                                     + tile[j][index] as f64 * portion
                             };
-                            crossings[count] = PlotPoint::new(x_pos(interp(0)), y_pos(interp(1)));
+                            crossings[count] =
+                                PlotPoint::new(x_index(interp(0)), y_index(interp(1)));
                             count += 1;
                         }
                         if count == 4
@@ -108,6 +101,11 @@ impl Contours {
             }
         }
         result
+    }
+
+    pub(crate) fn display_axes(&mut self, spectrum: &Spectrum) {
+        self.f2 = spectrum.f2.clone();
+        self.f1 = spectrum.f1.clone();
     }
 
     pub fn draw(&self, ui: &mut Ui, id: usize, minimum: usize, negative: bool) {
@@ -135,11 +133,10 @@ impl Contours {
             if segment.level < minimum || (!negative && segment.negative) {
                 continue;
             }
-            let [a, b] = segment.ends;
-            let points = [
-                transform.position_from_point(&a),
-                transform.position_from_point(&b),
-            ];
+            let points = segment.ends.map(|point| {
+                let displayed = PlotPoint::new(self.f2.at(point.x), self.f1.at(point.y));
+                transform.position_from_point(&displayed)
+            });
             let color = if segment.negative {
                 Color32::from_rgb(166, 63, 42)
             } else {
