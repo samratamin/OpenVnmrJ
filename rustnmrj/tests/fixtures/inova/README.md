@@ -47,3 +47,10 @@ and third saved values differ from the regular indirect spacing.
 OpenVnmrJ regenerates them from the first value and `sw1`; the native
 test compares all three A-code blocks and the receiver data with the
 original acquisition in simulation.
+
+`COSY-oncarrier.par`, `COSY-offset.par`, `COSY-cpmg.par`, and
+`COSY-rf2-preparation.par` were compiled from the unmodified OpenVnmrJ
+`COSY.c` and `chempack.h`. They cover hard presaturation, frequency and
+power restoration, gradient preparation, and the original CPMG phase
+and loop count. The combined RF2 case also verifies acquisition abort
+and preservation of the completed FID.

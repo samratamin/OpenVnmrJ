@@ -702,8 +702,11 @@ This path covers absolute-value COSY at `phase=1` on the supported two-channel
 INOVA AP-bus configuration. It supports the standard `sspul='y'`
 rectangular z-gradient preparation and the `rfband='cc'` H1 configuration
 with C13 in standby. Saved `array='d2'` uses VNMR's increment rule based
-on the first `d2`, `ni`, and `sw1`. Saturation, WET, CPMG, shaped
-gradients, and multiple arrayed parameters are still pending.
+on the first `d2`, `ni`, and `sw1`. The compiler also supports hard
+presaturation at the saved `satpwr` and `satfrq`, and the even-count CPMG
+train from `cpmgpw`, `cpmglt`, and `cpmgbt`. It checks the active RF
+channel's power limit and the combined scan energy. Shaped presaturation,
+purge, WET, shaped gradients, and multiple arrayed parameters are pending.
 
 
 ### Custom VNMR pulse source and CM MAS

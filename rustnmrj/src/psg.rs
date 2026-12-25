@@ -29,6 +29,12 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
             | "ni"
             | "sw1"
             | "cmult"
+            | "satdly"
+            | "satfrq"
+            | "satpwr"
+            | "cpmgpw"
+            | "cpmglt"
+            | "cpmgbt"
             | "p1"
             | "pw"
             | "rof1"
@@ -38,6 +44,20 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
             | "tpwr"
             | "dpwr"
     )
+}
+
+pub(crate) fn editable_flag(name: &str) -> bool {
+    matches!(name, "satmode" | "cpmgflg")
+}
+
+pub(crate) fn validate_flag(name: &str, value: &str) -> Result<()> {
+    let valid = match name {
+        "satmode" => matches!(value, "y" | "n" | "yy" | "yn" | "ny" | "nn"),
+        "cpmgflg" => matches!(value, "y" | "n"),
+        _ => false,
+    };
+    ensure!(valid, "Invalid VNMR setting {name}='{value}'");
+    Ok(())
 }
 
 pub(crate) struct CompiledPulse {
@@ -57,12 +77,34 @@ struct LockCalibration {
 
 enum Sequence {
     S2pul,
-    Cosy {
-        sw1: f64,
-        multiplier: f64,
-        preparation: Option<SteadyStateGradient>,
-    },
+    Cosy(Cosy),
     Custom(custom::Program),
+}
+
+struct Cosy {
+    sw1: f64,
+    multiplier: f64,
+    preparation: Option<SteadyStateGradient>,
+    saturation: Option<Saturation>,
+    cpmg: Option<Cpmg>,
+}
+
+struct Saturation {
+    duration: f64,
+    power: u16,
+    carrier_offset: f64,
+}
+
+impl Saturation {
+    fn relaxation(&self, d1: f64) -> f64 {
+        (d1 - self.duration).max(0.02)
+    }
+}
+
+struct Cpmg {
+    count: u16,
+    width: f64,
+    half_period: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -81,14 +123,65 @@ impl Sequence {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
             Some("COSY" | "cosy") => {
-                for flag in ["satmode", "wet", "cpmgflg"] {
-                    ensure!(
-                        params
-                            .text(flag)
-                            .is_none_or(|value| value.starts_with(['n', 'N'])),
-                        "Native COSY requires {flag} to be off"
-                    );
-                }
+                ensure!(
+                    params
+                        .text("wet")
+                        .is_none_or(|value| value.starts_with(['n', 'N'])),
+                    "Native INOVA COSY WET suppression is pending"
+                );
+                let saturation = match params
+                    .text("satmode")
+                    .and_then(|mode| mode.as_bytes().first())
+                {
+                    Some(b'y') => {
+                        for flag in ["slpsat", "prgflg"] {
+                            ensure!(
+                                params
+                                    .text(flag)
+                                    .is_none_or(|value| value.starts_with(['n', 'N'])),
+                                "Native INOVA COSY hard presaturation requires {flag} to be off"
+                            );
+                        }
+                        let carrier = bounded(params, "tof", -100_000.0, 100_000.0)?;
+                        let frequency = bounded(params, "satfrq", -100_000.0, 100_000.0)?;
+                        let channel = if params.text("dn") == Some("C13") {
+                            2
+                        } else {
+                            1
+                        };
+                        let power = integer(params, "satpwr", 0, 63)? as u16;
+                        require_channel_power(globals, channel, "satpwr", power)?;
+                        Some(Saturation {
+                            duration: bounded(params, "satdly", MINIMUM_DELAY, 8190.0)?,
+                            power,
+                            carrier_offset: frequency - carrier,
+                        })
+                    }
+                    Some(b'n' | b'N' | b'Y') | None => None,
+                    _ => bail!("Unknown COSY saturation setting"),
+                };
+                let cpmg = match params.text("cpmgflg") {
+                    Some("y" | "Y") => {
+                        // Chempack rounds the requested duration to an even count.
+                        let interval = bounded(params, "cpmglt", 1e-6, 8190.0)?;
+                        let duration = bounded(params, "cpmgbt", 1e-6, 8190.0)?;
+                        let width = bounded(params, "cpmgpw", MINIMUM_DELAY, 1.0)?;
+                        let rof2 = bounded(params, "rof2", 0.0, 1_000_000.0)? * 1e-6;
+                        let half_period = interval - width / 2.0 - rof2;
+                        let count = ((duration / (2.0 * interval)) / 2.0 + 0.5).trunc() * 2.0;
+                        ensure!(
+                            (2.0..=32766.0).contains(&count) && half_period >= MINIMUM_DELAY,
+                            "The COSY CPMG train needs a valid even count and positive pulse spacing"
+                        );
+                        Some(Cpmg {
+                            count: count as u16,
+                            width,
+                            half_period,
+                        })
+                    }
+                    Some("n" | "N") | None => None,
+                    _ => bail!("Unknown COSY CPMG setting"),
+                };
                 ensure!(
                     params.values("phase").is_none_or(|values| values == ["1"]),
                     "Native COSY uses the original absolute-value acquisition mode with phase=1"
@@ -120,11 +213,13 @@ impl Sequence {
                     Some("n" | "N") | None => None,
                     _ => bail!("Unknown COSY steady-state setting"),
                 };
-                Ok(Self::Cosy {
+                Ok(Self::Cosy(Cosy {
                     sw1: bounded(params, "sw1", 1.0, 5_000_000.0)?,
                     multiplier: bounded(params, "cmult", 0.0, 2.0)?,
                     preparation,
-                })
+                    saturation,
+                    cpmg,
+                }))
             }
             Some(name) => Ok(Self::Custom(custom::Program::open(name, runtime)?)),
             None => bail!("The experiment does not specify a pulse sequence"),
@@ -257,7 +352,7 @@ fn array_delays(params: &Parameters, sequence: &Sequence) -> Result<Vec<(f64, f6
     let d1 = bounded(params, "d1", 0.0, 8190.0)?;
     let d2 = bounded(params, "d2", 0.0, 8190.0)?;
     let name = params.text("array").unwrap_or_default().trim();
-    if let Sequence::Cosy { sw1, .. } = sequence {
+    if let Sequence::Cosy(cosy) = sequence {
         ensure!(
             matches!(name, "" | "d2"),
             "Native COSY supports a single explicit d2 axis"
@@ -271,7 +366,7 @@ fn array_delays(params: &Parameters, sequence: &Sequence) -> Result<Vec<(f64, f6
                 "The explicit COSY d2 array must contain one starting value or ni values"
             );
         }
-        let step = 1.0 / sw1;
+        let step = 1.0 / cosy.sw1;
         ensure!(
             d2 + f64::from(increments - 1) * step <= 8190.0,
             "COSY indirect delay exceeds the INOVA timer range"
@@ -546,16 +641,7 @@ impl PsgParameters {
             (observe_channel, "tpwr", observe_power),
             (decoupler_channel, "dpwr", decoupler_power),
         ] {
-            let limit_name = format!("maxattench{channel}");
-            if globals.is_active(&limit_name) {
-                let limit = globals
-                    .number(&limit_name)
-                    .with_context(|| format!("Invalid {limit_name} calibration"))?;
-                ensure!(
-                    limit.is_finite() && f64::from(power) <= limit,
-                    "{name}={power} exceeds the active {limit_name}={limit} limit on physical RF channel {channel}"
-                );
-            }
+            require_channel_power(globals, channel, name, power)?;
         }
         let flags = params.text("dm").unwrap_or("n").to_ascii_lowercase();
         let modulation = params.text("dmm").unwrap_or_default().to_ascii_lowercase();
@@ -672,6 +758,20 @@ impl LockCalibration {
             frequency: (tuning * 16_777_216.0 + 0.5) as u32 / 40,
         })
     }
+}
+
+fn require_channel_power(globals: &Parameters, channel: u16, name: &str, power: u16) -> Result<()> {
+    let limit_name = format!("maxattench{channel}");
+    if globals.is_active(&limit_name) {
+        let limit = globals
+            .number(&limit_name)
+            .with_context(|| format!("Invalid {limit_name} calibration"))?;
+        ensure!(
+            limit.is_finite() && f64::from(power) <= limit,
+            "{name}={power} exceeds the active {limit_name}={limit} limit on physical RF channel {channel}"
+        );
+    }
+    Ok(())
 }
 
 // Apply the INOVA probe model from miscfuncs.c across scans, using the

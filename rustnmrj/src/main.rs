@@ -602,7 +602,12 @@ impl App {
             let folder = instrument::native_acquisition_directory()?;
             let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
                 let changed = self.recipe.keys().find(|name| {
-                    editable(name.as_str()) || console.is_dds() && name.as_str() == "Hseq"
+                    editable(name.as_str())
+                        || if console.is_dds() {
+                            name.as_str() == "Hseq"
+                        } else {
+                            console == ConsoleFamily::Inova && psg::editable_flag(name.as_str())
+                        }
                 });
                 ensure!(
                     changed.is_none(),
@@ -653,6 +658,16 @@ impl App {
                         runtime: self.profile.runtime.clone(),
                         globals: self.profile.vnmr_globals_file()?,
                         edits,
+                        flags: self
+                            .recipe
+                            .iter()
+                            .filter_map(|(key, value)| match value {
+                                Value::Text(text) if psg::editable_flag(key) => {
+                                    Some((key.clone(), text.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect(),
                     }
                 }
             };

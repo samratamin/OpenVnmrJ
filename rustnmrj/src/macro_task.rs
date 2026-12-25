@@ -213,6 +213,22 @@ impl App {
             self.recipe.insert(name.to_owned(), value);
             return Ok(());
         }
+        if self.profile.console == crate::instrument::ConsoleFamily::Inova
+            && crate::psg::editable_flag(name)
+        {
+            let params = self
+                .current_parameters()
+                .context("Open an INOVA COSY experiment first")?;
+            ensure!(
+                matches!(params.text("seqfil"), Some("COSY" | "cosy"))
+                    && params.is_string(name)
+                    && params.values(name).is_some_and(|values| values.len() == 1),
+                "{name} must be a scalar text parameter in the INOVA COSY experiment"
+            );
+            crate::psg::validate_flag(name, value.text()?)?;
+            self.recipe.insert(name.to_owned(), value);
+            return Ok(());
+        }
         let acquisition = match self.profile.console {
             crate::instrument::ConsoleFamily::Inova => crate::psg::editable_parameter(name),
             crate::instrument::ConsoleFamily::Mr | crate::instrument::ConsoleFamily::Ddr => {

@@ -3,7 +3,7 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use super::{
-    CompiledPulse, Decoupling, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence,
+    CompiledPulse, Cosy, Decoupling, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence,
     SteadyStateGradient, check_cw_power, check_probe_power,
 };
 use super::{
@@ -24,6 +24,8 @@ const PAD_DELAY: u16 = 17;
 const SAFEHSL: u16 = 18;
 const APBCOUT: u16 = 30;
 const ACQUIRE: u16 = 40;
+const BEGINHWLOOP: u16 = 42;
+const ENDHWLOOP: u16 = 43;
 const RECEIVERCYCLE: u16 = 44;
 const ENABLEOVRLDERR: u16 = 45;
 const DISABLEOVRLDERR: u16 = 46;
@@ -70,6 +72,8 @@ const LOCKCHECK: u16 = 416;
 const LOCKFREQ_I: u16 = 420;
 const SETVT: u16 = 500;
 const WAIT4VT: u16 = 501;
+// COSY reserves v15 for the Chempack CPMG loop count.
+const CPMG_COUNT: u16 = 35;
 
 #[derive(Clone, Copy)]
 enum Label {
@@ -100,6 +104,10 @@ impl PsgParameters {
         let mut waveforms = Waveforms::new(runtime);
         let mut acodes = Vec::new();
         let mut total_bytes = 0;
+        let cpmg_count = match sequence {
+            Sequence::Cosy(cosy) => cosy.cpmg.as_ref().map(|train| train.count),
+            _ => None,
+        };
         for (index, &(d1, d2)) in delays.iter().enumerate() {
             let power = (self.observe_power >> 9) - 16;
             let mut events = Vec::new();
@@ -111,19 +119,19 @@ impl PsgParameters {
                     )?;
                     (self.pw, None)
                 }
-                Sequence::Cosy {
-                    sw1,
-                    multiplier,
-                    preparation,
-                } => {
-                    let width = self.pw * multiplier;
-                    let pulses: Vec<_> = preparation
+                Sequence::Cosy(cosy) => {
+                    let width = self.pw * cosy.multiplier;
+                    let pulses: Vec<_> = cosy
+                        .preparation
                         .iter()
                         .map(|gradient| (self.pw, d1 + gradient.duration + 2.0 * self.rof1))
                         .chain([(self.pw, 2.0 * self.rof1 + d2), (width, 0.0)])
                         .collect();
                     check_probe_power(power, &pulses)?;
-                    (width, Some((2 * ((d2 * sw1 + 0.5) as u32 % 2)) as u16))
+                    if cosy.saturation.is_some() || cosy.cpmg.is_some() {
+                        self.check_cosy_rf(cosy, power, d1, width)?;
+                    }
+                    (width, Some((2 * ((d2 * cosy.sw1 + 0.5) as u32 % 2)) as u16))
                 }
                 Sequence::Custom(program) => {
                     events = program.events(params, d1, d2, [self.rof1, self.rof2])?;
@@ -142,7 +150,7 @@ impl PsgParameters {
             let first = index == 0;
             let last = index + 1 == delays.len();
             let mut code = Assembler::new(self.observe_on_second);
-            self.initialize_scan_variables(&mut code, index as u32, phase_increment);
+            self.initialize_scan_variables(&mut code, index as u32, phase_increment, cpmg_count);
             if first {
                 self.emit_board_setup(&mut code);
             }
@@ -154,9 +162,7 @@ impl PsgParameters {
             code.mark(Label::PulseSequence);
             match sequence {
                 Sequence::S2pul => self.emit_s2pul(&mut code, &mut waveforms, d1, d2)?,
-                Sequence::Cosy { preparation, .. } => {
-                    self.emit_cosy(&mut code, d1, d2, second_width, *preparation)
-                }
+                Sequence::Cosy(cosy) => self.emit_cosy(&mut code, d1, d2, second_width, cosy),
                 Sequence::Custom(_) => {
                     for event in events {
                         match event {
@@ -236,13 +242,7 @@ impl PsgParameters {
             self.emit_acquire(
                 &mut code,
                 last,
-                matches!(
-                    sequence,
-                    Sequence::Cosy {
-                        preparation: Some(_),
-                        ..
-                    }
-                ),
+                matches!(sequence, Sequence::Cosy(cosy) if cosy.preparation.is_some()),
             );
             let acode = code.finish()?;
             total_bytes += acode.len();
@@ -265,7 +265,7 @@ impl PsgParameters {
         }
         Ok(CompiledPulse {
             acodes,
-            rtpars: self.real_time_table(),
+            rtpars: self.real_time_table(cpmg_count),
             tables: phase_tables(),
             waveform: waveforms.finish(),
         })
@@ -641,14 +641,42 @@ impl PsgParameters {
         Ok(())
     }
 
-    fn emit_cosy(
+    fn check_cosy_rf(
         &self,
-        code: &mut Assembler,
+        cosy: &Cosy,
+        observe_power: u16,
         d1: f64,
-        d2: f64,
-        mixing_pulse: f64,
-        preparation: Option<SteadyStateGradient>,
-    ) {
+        mixing_width: f64,
+    ) -> Result<()> {
+        let watts = |power| 2.0 * 10_f64.powf((f64::from(power) - 47.0) / 10.0);
+        let (saturation_energy, relaxation) = cosy.saturation.as_ref().map_or((0.0, d1), |sat| {
+            (sat.duration * watts(sat.power), sat.relaxation(d1))
+        });
+        let high_power_time = self.pw * if cosy.preparation.is_some() { 2.0 } else { 1.0 }
+            + mixing_width
+            + cosy
+                .cpmg
+                .as_ref()
+                .map_or(0.0, |train| f64::from(train.count) * train.width);
+        let scans =
+            (u64::from(self.transients) + u64::from(self.steady_scans)) * u64::from(self.elements);
+        // Conservatively put all heat input at the end of the scan and
+        // credit cooling only during the RF-free relaxation interval.
+        let ln_decay = -relaxation * std::f64::consts::LN_10 / 10.0;
+        let repeated = if ln_decay == 0.0 {
+            scans as f64
+        } else {
+            (ln_decay * scans as f64).exp_m1() / ln_decay.exp_m1()
+        };
+        let energy = (saturation_energy + high_power_time * watts(observe_power)) * repeated;
+        ensure!(
+            energy <= 15.0,
+            "INOVA COSY presaturation or CPMG exceeds the probe energy limit"
+        );
+        Ok(())
+    }
+
+    fn emit_cosy(&self, code: &mut Assembler, d1: f64, d2: f64, mixing_pulse: f64, cosy: &Cosy) {
         // The VNMR COSY phase cycle uses the current transient index, and
         // v10 adds 180 degrees to the first pulse and receiver on odd t1 steps.
         const OPH: u16 = 6;
@@ -681,15 +709,52 @@ impl PsgParameters {
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
         code.delay(50e-6);
-        if let Some(gradient) = preparation {
+        if let Some(gradient) = cosy.preparation {
             code.z_gradient_pulse(gradient);
             code.hard_pulse(self.pw, 18, self.rof1, self.rof1);
             code.z_gradient_pulse(gradient);
         }
-        code.delay(d1);
+        let (channel, attenuator) = if self.observe_on_second {
+            (2, 0x1b32)
+        } else {
+            (1, 0x1b33)
+        };
+        if let Some(saturation) = &cosy.saturation {
+            code.delay(saturation.relaxation(d1));
+            code.emit(APBCOUT, &[32, 1, attenuator, (saturation.power + 16) << 9]);
+            if saturation.carrier_offset != 0.0 {
+                code.emit(
+                    APBCOUT,
+                    &frequency_words(self.observe_hz + saturation.carrier_offset, channel),
+                );
+            }
+            code.hard_pulse(saturation.duration, V4, self.rof1, self.rof1);
+            if saturation.carrier_offset != 0.0 {
+                code.emit(APBCOUT, &frequency_words(self.observe_hz, channel));
+            }
+            code.emit(APBCOUT, &[32, 1, attenuator, self.observe_power]);
+        } else {
+            code.delay(d1);
+        }
         code.emit(UNMASKHSL, &[0, 2]);
         code.emit(UNMASKHSL, &[0, 64]);
-        code.hard_pulse(self.pw, V1, self.rof1, self.rof1);
+        if let Some(train) = &cosy.cpmg {
+            code.hard_pulse(self.pw, V1, self.rof1, 0.0);
+            code.emit(RT2OP, &[21, V1, V1]);
+            code.emit(RTOP, &[2, V1]);
+            code.emit(APBCOUT, &[32, 1, attenuator, self.observe_power]);
+            let target = code.words.len() + 3;
+            code.emit(BEGINHWLOOP, &[CPMG_COUNT, 0, 0]);
+            code.delay(train.half_period);
+            code.hard_pulse(train.width, V1, self.rof2, self.rof2);
+            code.delay(train.half_period);
+            code.emit(ENDHWLOOP, &[]);
+            let offset = long((code.words.len() - target) as u32);
+            code.words[target..target + 2].copy_from_slice(&offset);
+            code.emit(APBCOUT, &[32, 1, attenuator, self.observe_power]);
+        } else {
+            code.hard_pulse(self.pw, V1, self.rof1, self.rof1);
+        }
         code.delay(d2);
         code.hard_pulse(mixing_pulse, V2, self.rof1, self.rof2);
         code.emit(UNMASKHSL, &[0, 2]);
@@ -870,6 +935,7 @@ impl PsgParameters {
         code: &mut Assembler,
         element: u32,
         phase_increment: Option<u16>,
+        cpmg_count: Option<u16>,
     ) {
         let steady_counter = if self.steady_scans == 0 {
             0
@@ -901,6 +967,9 @@ impl PsgParameters {
         if let Some(phase) = phase_increment {
             registers.push((31, u32::from(phase)));
         }
+        if let Some(count) = cpmg_count {
+            registers.push((CPMG_COUNT, u32::from(count)));
+        }
         let operands: Vec<_> = registers
             .iter()
             .flat_map(|&(register, value)| {
@@ -911,7 +980,7 @@ impl PsgParameters {
         code.emit(RTINIT, &operands);
     }
 
-    fn real_time_table(&self) -> Vec<u8> {
+    fn real_time_table(&self, cpmg_count: Option<u16>) -> Vec<u8> {
         let mut slots = [0_u32; 93];
         let adc_control = if self.sample_bytes == 4 { 160 } else { 176 };
         let maximum_sum = if self.sample_bytes == 4 {
@@ -947,6 +1016,9 @@ impl PsgParameters {
             (67, maximum_sum),
         ] {
             slots[index] = value;
+        }
+        if let Some(count) = cpmg_count {
+            slots[usize::from(CPMG_COUNT) + 2] = u32::from(count);
         }
         slots.into_iter().flat_map(u32::to_be_bytes).collect()
     }

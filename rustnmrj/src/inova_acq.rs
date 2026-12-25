@@ -7,7 +7,7 @@ use super::{
     BROKER_PORT, Channel, FRAME_SIZE, connect_channel, control, i32_at, read_exact_before, upload,
 };
 use crate::{
-    fid::{Parameters, apply_numeric_overrides},
+    fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides},
     instrument::ConsoleFamily,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -58,6 +58,7 @@ pub(crate) enum Source {
         runtime: PathBuf,
         globals: PathBuf,
         edits: BTreeMap<String, f64>,
+        flags: Vec<(String, String)>,
     },
     DdsExperiment(crate::ddr::DdsExperiment),
     Bundle(PathBuf),
@@ -114,6 +115,7 @@ impl Job {
                             runtime,
                             globals,
                             edits,
+                            flags,
                         } => {
                             log(format!("Rust PSG compiling {}", procpar.display()));
                             log(format!(
@@ -121,7 +123,10 @@ impl Job {
                                 runtime.join("conpar").display(),
                                 globals.display()
                             ));
-                            Program::from_experiment(&procpar, &runtime, &globals, edits)
+                            let flags = flags
+                                .iter()
+                                .map(|(name, value)| (name.as_str(), value.as_str()));
+                            Program::from_experiment(&procpar, &runtime, &globals, edits, flags)
                         }
                         Source::DdsExperiment(experiment) => {
                             return crate::ddr::run_dds_experiment(
@@ -207,7 +212,7 @@ pub(crate) fn inspect_experiment(
     } else {
         experiment.to_owned()
     };
-    let program = Program::from_experiment(&procpar, runtime, globals, BTreeMap::new())?;
+    let program = Program::from_experiment(&procpar, runtime, globals, BTreeMap::new(), [])?;
     Ok(format!(
         "Rust PSG compiled {} A-code blocks, {} phase tables, {} samples per FID",
         program.acodes.len(),
@@ -243,11 +248,12 @@ struct Program {
 }
 
 impl Program {
-    fn from_experiment(
+    fn from_experiment<'a>(
         procpar: &Path,
         runtime: &Path,
         globals: &Path,
         mut edits: BTreeMap<String, f64>,
+        flags: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self> {
         let parameters = read_asset(procpar, 8 * 1024 * 1024)?;
         let saved = Parameters::load_bytes(&parameters)?;
@@ -269,7 +275,11 @@ impl Program {
             .into_iter()
             .filter_map(|name| edits.remove(name).map(|value| (name, value)))
             .collect::<Vec<_>>();
-        let parameters = apply_numeric_overrides(parameters, &edits)?;
+        let mut parameters = apply_numeric_overrides(parameters, &edits)?;
+        for (name, value) in flags {
+            crate::psg::validate_flag(name, value)?;
+            parameters = apply_scalar_overrides(parameters, &BTreeMap::new(), Some((name, value)))?;
+        }
         let params = Parameters::load_bytes(&parameters)?;
         let mut dimensions = BTreeMap::new();
         crate::psg::update_sized_parameters(&params, &mut dimensions)?;
@@ -1326,7 +1336,7 @@ mod tests {
         .collect();
         let source = root.join("s2pul.par/procpar");
         let program =
-            Program::from_experiment(&source, &root, &root.join("global"), changes).unwrap();
+            Program::from_experiment(&source, &root, &root.join("global"), changes, []).unwrap();
         let golden = tempfile::tempdir().unwrap();
         fs::write(golden.path().join("procpar"), &program.procpar).unwrap();
         for asset in ["run.Code", "run.RTpars"] {
@@ -1338,7 +1348,7 @@ mod tests {
         )
         .unwrap();
         let expected = Program::open_for(golden.path(), ConsoleFamily::Inova).unwrap();
-        let (_destination, dataset) = acquire_reference(program, expected);
+        let (_destination, dataset) = acquire_reference(program, expected, false);
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
         assert_eq!(dataset.params.number("d1"), Some(1.25));
         assert_eq!(dataset.params.number("pw"), Some(11.11));
@@ -1355,6 +1365,7 @@ mod tests {
             &root,
             &settings,
             BTreeMap::from([("lockpower".into(), 34.0), ("z0".into(), -100.0)]),
+            [],
         )
         .unwrap();
         assert!(program.acodes[0].windows(6).any(|window| {
@@ -1382,17 +1393,26 @@ mod tests {
     #[test]
     fn saved_cosy_compiles_acquires_and_processes_without_a_bundle() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
-        for name in ["COSY.par", "COSY-gradient.par", "COSY-explicit-d2.par"] {
+        for name in [
+            "COSY.par",
+            "COSY-gradient.par",
+            "COSY-explicit-d2.par",
+            "COSY-oncarrier.par",
+            "COSY-offset.par",
+            "COSY-cpmg.par",
+            "COSY-rf2-preparation.par",
+        ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
                 &fixture.join("procpar"),
                 &root,
                 &root.join("global"),
                 BTreeMap::new(),
+                [],
             )
             .unwrap();
             let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
-            let (_destination, dataset) = acquire_reference(program, expected);
+            let (_destination, dataset) = acquire_reference(program, expected, false);
             assert_eq!(dataset.header.trace_count(), 3);
             assert_eq!(dataset.params.number("ni"), Some(3.0));
             for index in 0..3 {
@@ -1413,6 +1433,32 @@ mod tests {
     }
 
     #[test]
+    fn aa_waits_for_inova_during_cosy_with_an_rf_preparation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let fixture = root.join("COSY-rf2-preparation.par");
+        let saved = tempfile::tempdir().unwrap();
+        let source = saved.path().join("procpar");
+        let mut parameters = fs::read(fixture.join("procpar")).unwrap();
+        for flag in ["satmode", "cpmgflg"] {
+            parameters =
+                apply_scalar_overrides(parameters, &BTreeMap::new(), Some((flag, "n"))).unwrap();
+        }
+        fs::write(&source, parameters).unwrap();
+        let program = Program::from_experiment(
+            &source,
+            &root,
+            &root.join("global"),
+            BTreeMap::new(),
+            [("satmode", "yn"), ("cpmgflg", "y")],
+        )
+        .unwrap();
+        let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
+        let (_destination, dataset) = acquire_reference(program, expected, true);
+        assert_eq!(dataset.header.trace_count(), 1);
+        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+    }
+
+    #[test]
     fn saved_custom_and_carbon_experiments_acquire_without_bundles() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         for (name, sequence, nucleus) in [
@@ -1429,10 +1475,11 @@ mod tests {
                 &root,
                 &root.join("global"),
                 BTreeMap::new(),
+                [],
             )
             .unwrap();
             let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
-            let (_destination, dataset) = acquire_reference(program, expected);
+            let (_destination, dataset) = acquire_reference(program, expected, false);
             assert_eq!(dataset.header.trace_count(), 1);
             assert_eq!(dataset.params.text("seqfil"), Some(sequence));
             assert_eq!(dataset.params.text("tn"), Some(nucleus));
@@ -1446,12 +1493,18 @@ mod tests {
         assert!(Program::open_for(&fixture, ConsoleFamily::Inova).is_err());
         let program = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
         let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
-        let (_destination, dataset) = acquire_reference(program, expected);
+        let (_destination, dataset) = acquire_reference(program, expected, false);
         assert_eq!(dataset.header.trace_count(), 1);
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
     }
 
-    fn acquire_reference(program: Program, expected: Program) -> (tempfile::TempDir, Dataset) {
+    fn acquire_reference(
+        program: Program,
+        expected: Program,
+        abort: bool,
+    ) -> (tempfile::TempDir, Dataset) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let in_console = cancel.clone();
         let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = broker.local_addr().unwrap();
         let simulator = thread::spawn(move || {
@@ -1522,7 +1575,14 @@ mod tests {
             let mut acode = vec![0; length];
             for original in expected.acodes {
                 downlink.read_exact(&mut acode).unwrap();
-                assert_eq!(&acode[..original.len()], original);
+                assert_eq!(
+                    acode
+                        .iter()
+                        .zip(&original)
+                        .position(|(actual, expected)| actual != expected),
+                    None,
+                    "Downloaded A-code differs from the original"
+                );
                 assert!(acode[original.len()..].iter().all(|&byte| byte == 0));
             }
             downlink.read_exact(&mut acode).unwrap();
@@ -1548,25 +1608,33 @@ mod tests {
                 }
                 data[..4].copy_from_slice(&(42 + index).to_be_bytes());
                 uplink.write_all(&data).unwrap();
+                if abort {
+                    in_console.store(true, Ordering::Release);
+                    assert_eq!(text(&fixed::<512>(&mut control)), "4\n");
+                    uplink.write_all(b"ENDDAT").unwrap();
+                    let mut terminal = [0; 48];
+                    terminal[36..40].copy_from_slice(&16_u32.to_be_bytes());
+                    uplink.write_all(&terminal).unwrap();
+                    break;
+                }
             }
         });
         let destination = tempfile::tempdir().unwrap();
         let received_status = std::sync::Mutex::new(false);
         let outcome = program
-            .run(
-                address,
-                destination.path(),
-                &AtomicBool::new(false),
-                &|_| {},
-                &|snapshot| {
-                    assert_eq!(snapshot.fid, 1);
-                    assert_eq!(snapshot.transients, 4);
-                    *received_status.lock().unwrap() = true;
-                },
-            )
+            .run(address, destination.path(), &cancel, &|_| {}, &|snapshot| {
+                assert_eq!(snapshot.fid, 1);
+                assert_eq!(snapshot.transients, 4);
+                *received_status.lock().unwrap() = true;
+            })
             .unwrap();
         simulator.join().unwrap();
         assert!(*received_status.lock().unwrap());
+        assert!(
+            outcome
+                .message
+                .contains(if abort { "confirmed abort" } else { "complete" })
+        );
         let dataset = Dataset::open(&outcome.archive.unwrap()).unwrap();
         (destination, dataset)
     }
