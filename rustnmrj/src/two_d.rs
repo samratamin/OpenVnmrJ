@@ -68,6 +68,8 @@ impl FrequencyAxis {
                                     | "gcosy"
                                     | "DQCOSY"
                                     | "dqcosy"
+                                    | "gDQCOSY"
+                                    | "gdqcosy"
                                     | "NOESY"
                                     | "noesy"
                                     | "exsy2d"
@@ -123,7 +125,16 @@ pub(crate) fn transform(
     let magnitude = matches!(
         params.text("seqfil"),
         Some(
-            "COSY" | "cosy" | "gCOSY" | "gcosy" | "HOMO2DJ" | "homo2dj" | "HETERO2DJ" | "hetero2dj"
+            "COSY"
+                | "cosy"
+                | "gCOSY"
+                | "gcosy"
+                | "gDQCOSY"
+                | "gdqcosy"
+                | "HOMO2DJ"
+                | "homo2dj"
+                | "HETERO2DJ"
+                | "hetero2dj"
         )
     ) && array.is_empty()
         && phase.is_none_or(|values| values == ["1"]);

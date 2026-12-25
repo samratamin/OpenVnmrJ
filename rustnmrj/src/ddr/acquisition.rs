@@ -1323,6 +1323,42 @@ mod tests {
             (0, ConsoleFamily::Mr, true, "400mr-hetero2dj.par"),
             (0, ConsoleFamily::Mr, false, "400mr-ghsqcad.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqcad.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepulcpm-0.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepulcpm-0.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepulcpm-1.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepulcpm-1.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepulcpm-2.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepulcpm-2.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-onepulcpm-offset.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-onepulcpm-offset.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxcpm-0.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxcpm-0.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxcpm-1.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxcpm-1.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxcpm-2.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxcpm-2.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-gdqcosy.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-gdqcosy.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-gdqcosy-prep.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-gdqcosy-prep.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-gdqcosy-pfg.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-gdqcosy-pfg.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-gdqcosy-wetc13.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-gdqcosy-wetc13.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hmqc-wetc13.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hmqc-wetc13.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghmbcad.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghmbcad.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-cpinad2d-tppm.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-cpinad2d-tppm.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-cpinad2d-spinal.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-cpinad2d-spinal.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetcorlgcp2d.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hetcorlgcp2d.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetcorlgcp2d-lg-fr.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hetcorlgcp2d-lg-fr.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetcorlgcp2d-lg-to.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hetcorlgcp2d-lg-to.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepulhrr.par"),
             (0, ConsoleFamily::Mr, true, "400mr-tocsy-mlev17c.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ztocsy.par"),
@@ -1349,6 +1385,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostpairtab.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostgates.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostgates.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostpbox.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttabmath.par"),
@@ -1401,6 +1441,15 @@ mod tests {
                         | "400mr-tancpxflip.par"
                         | "400mr-hostloadtable.par"
                         | "400mr-hostpairtab.par"
+                        | "400mr-onepulcpm-0.par"
+                        | "400mr-onepulcpm-1.par"
+                        | "400mr-onepulcpm-2.par"
+                        | "400mr-onepulcpm-offset.par"
+                        | "400mr-tancpxcpm-0.par"
+                        | "400mr-tancpxcpm-1.par"
+                        | "400mr-tancpxcpm-2.par"
+                        | "400mr-hostgates.par"
+                        | "400mr-hostpbox.par"
                 );
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
@@ -1427,6 +1476,8 @@ mod tests {
                     | "400mr-hostspinlock.par"
                     | "400mr-hostrtacq.par"
                     | "400mr-hostwinacq.par"
+                    | "400mr-hostgates.par"
+                    | "400mr-hostpbox.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1439,6 +1490,17 @@ mod tests {
                     "400mr-dqcosy.par" => (1024, 4),
                     "400mr-dqcosy-states.par" => (1024, 8),
                     "400mr-dqcosy-pfg.par"
+                    | "400mr-gdqcosy.par"
+                    | "400mr-gdqcosy-prep.par"
+                    | "400mr-gdqcosy-pfg.par"
+                    | "400mr-gdqcosy-wetc13.par"
+                    | "400mr-hmqc-wetc13.par"
+                    | "400mr-ghmbcad.par"
+                    | "400mr-cpinad2d-tppm.par"
+                    | "400mr-cpinad2d-spinal.par"
+                    | "400mr-hetcorlgcp2d.par"
+                    | "400mr-hetcorlgcp2d-lg-fr.par"
+                    | "400mr-hetcorlgcp2d-lg-to.par"
                     | "400mr-noesy.par"
                     | "400mr-noesy-zq.par"
                     | "400mr-noesy-cpmg.par"
@@ -1717,9 +1779,17 @@ mod tests {
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
                                 assert_eq!(chunks.len(), expected.len());
                                 for ((node, name), bytes) in &expected {
-                                    assert_eq!(
-                                        chunks[&(node.clone(), format!("{}{name}", cmd.msgstr))],
-                                        *bytes
+                                    let actual =
+                                        &chunks[&(node.clone(), format!("{}{name}", cmd.msgstr))];
+                                    let mismatch = actual
+                                        .iter()
+                                        .zip(bytes)
+                                        .position(|(actual, expected)| actual != expected);
+                                    assert!(
+                                        mismatch.is_none() && actual.len() == bytes.len(),
+                                        "{fixture_name} {node} {name} first differing byte {mismatch:?}, original length {}, Rust length {}",
+                                        bytes.len(),
+                                        actual.len()
                                     );
                                 }
                                 running = true;

@@ -25,7 +25,14 @@ pub(super) struct Hetcor {
     pub(super) evolution: u64,
     pub(super) tilt: u64,
     pub(super) quadrature: bool,
+    pub(super) refocused: Option<Refocused>,
     pub(super) fslg: Arc<Fslg>,
+}
+
+pub(super) struct Refocused {
+    pub(super) half: u64,
+    pub(super) carbon_pulse: u64,
+    pub(super) tppi: u32,
 }
 
 impl Fslg {
@@ -123,12 +130,38 @@ impl Fslg {
 }
 
 impl Hetcor {
-    pub(super) fn prepare(&self, scan: &Onepul, contact: &Contact, fifo: &mut Fifo, node: &str) {
-        table(fifo, 5, &[0, 1, 2, 3]);
-        fifo.code.extend([TASSIGN, 5, CTSS, PHASE_OPH]);
-        binary_table(fifo, 3, 4, 0b1010);
+    pub(super) fn contact_tables(&self) -> [u32; 2] {
+        if self.refocused.is_some() {
+            [5, 6]
+        } else {
+            [3, 4]
+        }
+    }
+
+    pub(super) fn extra_ticks(&self) -> u64 {
+        self.evolution
+            + if self.refocused.is_some() {
+                3 * self.tilt
+            } else {
+                0
+            }
+    }
+
+    fn tilt_start(&self, scan: &Onepul, contact: &Contact, fifo: &mut Fifo, node: &str) {
+        let [observe, _] = self.contact_tables();
+        let (receiver, displacement) = self
+            .refocused
+            .as_ref()
+            .map_or((5, 0), |scan| (7, scan.tppi));
+        table(
+            fifo,
+            receiver,
+            &[0, 1, 2, 3].map(|phase| (phase + displacement) % 4),
+        );
+        fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
+        binary_table(fifo, observe, 4, 0b1010);
         if node == "rf1" {
-            observe_phase(fifo, 3);
+            observe_phase(fifo, observe);
         }
         binary_table(fifo, 0, 4, 0b1111);
         match node {
@@ -157,6 +190,14 @@ impl Hetcor {
         }
         fifo.flush();
         binary_table(fifo, 1, 4, 0);
+    }
+
+    pub(super) fn prepare(&self, scan: &Onepul, contact: &Contact, fifo: &mut Fifo, node: &str) {
+        self.tilt_start(scan, contact, fifo, node);
+        if let Some(refocused) = &self.refocused {
+            self.prepare_refocused(scan, contact, fifo, node, refocused);
+            return;
+        }
         if node == "rf2" {
             observe_phase(fifo, 1);
             self.fslg.start(fifo, PATTERN, scan.scans);
@@ -184,6 +225,70 @@ impl Hetcor {
             } else {
                 &[0, 0, 2, 2]
             },
+        );
+    }
+
+    fn prepare_refocused(
+        &self,
+        scan: &Onepul,
+        contact: &Contact,
+        fifo: &mut Fifo,
+        node: &str,
+        refocused: &Refocused,
+    ) {
+        // The refocusing pulse splits the indirect interval while RF2 plays one continuous FSLG period.
+        match node {
+            "rf2" => {
+                observe_phase(fifo, 1);
+                self.fslg.start(fifo, PATTERN, scan.scans);
+                stop_program(fifo, PATTERN, ramp::STEP_TICKS, self.evolution);
+                fifo.pending.push(0x1c00_0000 | contact.excitation_power);
+            }
+            "rf1" => {
+                fifo.delay(refocused.half);
+                fifo.pending.push(0x0803_9039);
+                fifo.phase(super::PHASE_ZERO);
+                scan.hard_pulse(fifo, refocused.carbon_pulse, 0x0800_9000);
+                observe_phase(fifo, 5);
+                fifo.delay(refocused.half);
+            }
+            "lock1" => {}
+            _ => {
+                fifo.delay(refocused.half);
+                fifo.delay(refocused.carbon_pulse);
+                fifo.delay(refocused.half);
+            }
+        }
+
+        let displacement = refocused.tppi + if self.quadrature { 3 } else { 0 };
+        for (index, width) in [(2, self.tilt), (3, contact.proton_width), (4, self.tilt)] {
+            if node == "rf2" {
+                fifo.pending.push(0x0803_8038);
+            }
+            fifo.flush();
+            match index {
+                2 => table(fifo, index, &[3; 4]),
+                3 => binary_table(fifo, index, 4, 0b1111),
+                _ => table(
+                    fifo,
+                    index,
+                    &[1, 1, 3, 3].map(|phase| (phase + displacement) % 4),
+                ),
+            }
+            match node {
+                "rf2" => {
+                    observe_phase(fifo, index);
+                    scan.hard_pulse(fifo, width, 0x0800_8000);
+                }
+                "lock1" => {}
+                _ => fifo.delay(width),
+            }
+        }
+        fifo.flush();
+        table(
+            fifo,
+            6,
+            &[0, 0, 2, 2].map(|phase| (phase + displacement) % 4),
         );
     }
 

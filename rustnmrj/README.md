@@ -165,11 +165,12 @@ in the new acquisition's parameter copy.
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.
 - Stock H1 `COSY` and gradient-selected `gCOSY` support absolute-value
-  acquisition at `phase=1`. `DQCOSY` and `NOESY` support paired `phase=1,2`
+  acquisition at `phase=1`. `DQCOSY`, `gDQCOSY`, and `NOESY` support paired `phase=1,2`
   with `array='phase'`. NOESY uses the saved mixing delay, rectangular
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.
   Those 2D programs also support the Chempack CPMG preparation block.
+  `gDQCOSY` uses the saved encode/decode gradients and both stabilization delays.
   `ROESY` supports States-TPPI, CW, TROESY and DANTE spin locks, and the
   rectangular gradient z-filter with shaped flipback. The compiler
   limits the spin-lock window to 10% of the combined spin-lock and
@@ -184,13 +185,15 @@ in the new acquisition's parameter copy.
   `gHSQCAD` uses the site adiabatic waveform pair, saved transfer power,
   and the optional multiplicity-editing waveform.
   `gHMBC` supports the saved J filter, S6 composite pulse, paired phases,
-  gradient selection, and status-C acquisition decoupling.
+  gradient selection, and status-C acquisition decoupling. `gHMBCAD`
+  also uses the saved adiabatic waveforms and their coarse and fine RF settings.
   The correlation sequences, NOESY, ROESY, TOCSY, and zTOCSY support
-  four-pulse WET solvent suppression with `c13wet='n'`. NOESY uses the
+  four-pulse WET solvent suppression. With `c13wet='y'`, RF2 uses the
+  saved C13 carrier, power, and waveform during each selective RF1 pulse.
+  NOESY uses the
   saved relaxation and mixing placement flags for WET and hard
-  presaturation. Shaped presaturation,
-  WET-time C13 irradiation, and shaped or rotor-synchronized gradients
-  remain pending.
+  presaturation. Shaped presaturation and shaped or rotor-synchronized
+  gradients remain pending.
   `HOMO2DJ` and `HETERO2DJ` use absolute-value acquisition. The latter
   uses the saved RF1 refocusing shape and a centered carbon pulse.
   After `ft2d` or `wft2d`, use `rotate` (45° by default) and `foldj`
@@ -238,7 +241,13 @@ in the new acquisition's parameter copy.
   Its PSG calls go through Rust validation and firmware record generation.
   `rotorsync` uses the console rotor-trigger opcode with bounded runtime
   counts, the saved `srate`, and a MAS spinner configured in VNMR globals.
-  RF and gradients must be off during the wait.
+  RF and gradients must be off during the wait. `rcvron` and `rcvroff`
+  switch the receiver and observe amplifier. `sp1on` through `sp6on`
+  and their off commands control the RF spare lines. `statusdelay`
+  applies the saved status transition and then waits for the requested delay.
+  `Pbox_psg.h` loads saved RF and DEC waveform headers through `getRsh`
+  and `getDsh`, with Pbox shaped-pulse and DEC playback helpers using
+  the saved waveforms and calibration.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences
@@ -254,7 +263,12 @@ in the new acquisition's parameter copy.
   carbon and proton CP inversion recovery respectively. `satrec1d` uses
   the saved on-resonance saturation train and recovery delay array.
   `hetcortancp2d` uses the saved proton FSLG settings, States phases,
-  and H-to-C contact. `onepult1rho` uses the saved `tlock` value or array,
+  and H-to-C contact. `hetcorlgcp2d` adds the carbon refocusing pulse
+  within proton FSLG evolution and supports saved contact offsets.
+  `cpinad2d` uses the saved refocused carbon pulse pairs and
+  TPPM or SPINAL during mixing and acquisition.
+  `onepulcpm` and `tancpxcpm` support off, CW, and cosine
+  phase-modulated proton decoupling. `onepult1rho` uses the saved `tlock` value or array,
   with TPPM or SPINAL during the spin lock and acquisition. `tancpxt1rho`
   applies a carbon spin lock and proton CW after CP. `tancpht1rho` applies
   a proton spin lock before CP. Both use the saved `tlock` value or array.

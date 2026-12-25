@@ -1,3 +1,4 @@
+use super::solids::Onepul;
 // Generate the resident A-code records from the VNMR parameter trees.
 // No compiler executable or previously compiled acquisition runs here.
 use super::{
@@ -135,7 +136,7 @@ impl Program {
             if let Some(solid) = &elements[0].solid {
                 solid.preparation_patterns(node, &mut records);
                 if node == "rf2" {
-                    records.push(solid.pattern());
+                    records.extend(solid.pattern());
                 }
             }
             let mut active = 2;
@@ -148,7 +149,9 @@ impl Program {
                 if element.activates_gradient() {
                     active |= 0x200;
                 }
-                if element.solid.is_some() || element.uses_decoupler() {
+                if element.solid.as_ref().is_some_and(Onepul::uses_decoupler)
+                    || element.uses_decoupler()
+                {
                     active |= 4;
                 }
                 let words = scan_words(
@@ -494,11 +497,12 @@ impl Timeline<'_> {
                     } else {
                         0x0803_e03e
                     };
+                    let blank = self.rf_gates[channel][1] & 0x0002_0000;
                     let idle = if channel == 0 {
-                        0x0802_f000
+                        0x0800_f000
                     } else {
-                        0x0802_e000
-                    };
+                        0x0800_e000
+                    } | blank;
                     waveform.stop(fifo, ticks, gate, idle);
                 }
                 _ if self.node == "lock1" || self.running.is_some() => {
@@ -580,6 +584,27 @@ impl Timeline<'_> {
             }
             Event::DecFinePower(bits) if self.channel == Some(1) => {
                 fifo.pending.push(0x1c00_0000 | bits)
+            }
+            Event::ReceiverGate { on, ticks } => {
+                match self.node {
+                    "rf1" if on => {
+                        fifo.pending.extend([0x0802_f000, 0x0801_9000]);
+                        self.rf_gates[0][1] = 0x0802_9000;
+                    }
+                    "rf1" => {
+                        fifo.pending.extend([0x0801_9019, 0x0802_9029]);
+                        self.rf_gates[0][1] = 0x0800_9000;
+                    }
+                    "ddr1" if !on => fifo.pending.push(0x0800_8000),
+                    _ => {}
+                }
+                fifo.delay(ticks);
+                if on && self.node == "ddr1" {
+                    fifo.pending.push(0x0800_8008);
+                }
+            }
+            Event::SpareLine { channel, mask, on } if self.channel == Some(channel) => {
+                emit_phase_code(fifo, &[0xacd0_0137, mask << 3 | if on { mask } else { 0 }]);
             }
             Event::AmplifierBlank { channel, blank } if self.channel == Some(channel) => {
                 let gate = match (channel, blank) {

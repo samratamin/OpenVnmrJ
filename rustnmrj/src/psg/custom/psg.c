@@ -1,7 +1,8 @@
-#include "standard.h"
+#include "Pbox_psg.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
+HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double *values);
 HOST("number") double psg_number(const char *name, int required);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("table") void psg_table(codeint table, int count, const int *values);
@@ -21,6 +22,8 @@ HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
+HOST("receiver_gate") void psg_receiver_gate(int on);
+HOST("spare_line") void psg_spare_line(int line, int on);
 HOST("startacq") void psg_startacq(double delay);
 HOST("acquire") void psg_acquire(double points, double dwell);
 HOST("endacq") void psg_endacq(void);
@@ -124,6 +127,11 @@ void xmtroff(void) { psg_transmit_gate(0, 0); }
 void decon(void) { psg_transmit_gate(1, 1); }
 void decoff(void) { psg_transmit_gate(1, 0); }
 void status(int block) { psg_status(block); }
+void statusdelay(int block, double seconds) { status(block); delay(seconds); }
+void rcvron(void) { psg_receiver_gate(1); }
+void rcvroff(void) { psg_receiver_gate(0); }
+void splineon(int line) { psg_spare_line(line, 1); }
+void splineoff(int line) { psg_spare_line(line, 0); }
 void startacq(double delay) { psg_startacq(delay); }
 void acquire(double points, double dwell) { psg_acquire(points, dwell); }
 void endacq(void) { psg_endacq(); }
@@ -205,4 +213,119 @@ void rustnmrj_sequence(void)
     getstr("dmm", dmm);
     getstr("satmode", satmode);
     pulsesequence();
+}
+
+void fixname(char *name)
+{
+    char *dot = 0;
+    char *end = name;
+    for (; *end; end++) {
+        if (*end == '.') dot = end;
+    }
+    if (!dot) return;
+    int length = end - dot;
+    if ((length == 3 && dot[1] == 'R' && dot[2] == 'F') ||
+        (length == 4 && dot[1] == 'D' && dot[2] == 'E' && dot[3] == 'C') ||
+        (length == 4 && dot[1] == 'G' && dot[2] == 'R' && dot[3] == 'D'))
+        *dot = '\0';
+}
+
+static shape read_saved_shape(const char *name, int decoupling)
+{
+    shape result = {0};
+    int index = 0;
+    for (; name[index] && index < MAXSTR - 1; index++) result.name[index] = name[index];
+    if (name[index]) abort_message("Pbox shape name exceeds MAXSTR");
+    fixname(result.name);
+    double values[7] = {0};
+    result.ok = psg_pbox_header(result.name, decoupling, values);
+    result.pw = values[0];
+    result.pwr = values[1];
+    result.pwrf = values[2];
+    result.dres = values[3];
+    result.dmf = values[4];
+    result.dcyc = values[5];
+    result.B1max = values[6];
+    return result;
+}
+
+shape getRsh(const char *name) { return read_saved_shape(name, 0); }
+shape getDsh(const char *name) { return read_saved_shape(name, 1); }
+
+shape getRshape(const char *parameter)
+{
+    char name[MAXSTR];
+    getstr(parameter, name);
+    return getRsh(name);
+}
+
+shape getDshape(const char *parameter)
+{
+    char name[MAXSTR];
+    getstr(parameter, name);
+    return getDsh(name);
+}
+
+static void pbox_power(shape *waveform, int channel)
+{
+    if (!waveform->ok) abort_message("Pbox requires a calibrated waveform in shapelib");
+    psg_coarse_power(channel, waveform->pwr);
+    if (waveform->pwrf) psg_fine_power(channel, waveform->pwrf);
+}
+
+void pbox_pulse(shape *pulse, codeint phase, double before, double after)
+{
+    pbox_power(pulse, 0);
+    shaped_pulse(pulse->name, pulse->pw, phase, before, after);
+}
+
+void pbox_decpulse(shape *pulse, codeint phase, double before, double after)
+{
+    pbox_power(pulse, 1);
+    decshaped_pulse(pulse->name, pulse->pw, phase, before, after);
+}
+
+void pbox_simpulse(shape *observe, shape *decouple, codeint first, codeint second,
+                   double before, double after)
+{
+    pbox_power(observe, 0);
+    pbox_power(decouple, 1);
+    simshaped_pulse(observe->name, decouple->name, observe->pw, decouple->pw,
+                    first, second, before, after);
+}
+
+static void pbox_program(shape *waveform, int channel)
+{
+    pbox_power(waveform, channel);
+    if (waveform->dmf <= 0.0) abort_message("Pbox decoupling needs positive dmf");
+    psg_transmit_gate(channel, 1);
+    psg_program_start(channel, waveform->name, 1.0 / waveform->dmf, waveform->dres);
+}
+
+void pbox_xmtron(shape *waveform) { pbox_program(waveform, 0); }
+void pbox_decon(shape *waveform) { pbox_program(waveform, 1); }
+void pbox_xmtroff(void) { obsprgoff(); xmtroff(); }
+void pbox_decoff(void) { decoff(); decprgoff(); }
+
+static void pbox_spin(shape *waveform, int channel, double duration, codeint phase)
+{
+    if (!waveform->ok || !(duration >= 0.0) || !(waveform->pw > 0.0))
+        abort_message("Pbox spin lock needs valid calibration and duration");
+    double cycles = 0.5 + duration / waveform->pw;
+    if (cycles > 32768.0) abort_message("Pbox spin-lock cycle count exceeds 32768");
+    if ((int)cycles == 0) return;
+    pbox_power(waveform, channel);
+    if (waveform->dmf <= 0.0) abort_message("Pbox spin lock needs positive dmf");
+    psg_spinlock(channel, waveform->name, 1.0 / waveform->dmf, waveform->dres,
+                 phase, (int)cycles);
+}
+
+void pbox_spinlock(shape *waveform, double duration, codeint phase)
+{
+    pbox_spin(waveform, 0, duration, phase);
+}
+
+void pbox_decspinlock(shape *waveform, double duration, codeint phase)
+{
+    pbox_spin(waveform, 1, duration, phase);
 }

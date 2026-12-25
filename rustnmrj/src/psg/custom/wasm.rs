@@ -1,4 +1,6 @@
 use super::{Event, validate_time};
+#[path = "pbox.rs"]
+mod pbox;
 #[path = "tables.rs"]
 mod tables;
 use crate::fid::Parameters;
@@ -17,6 +19,7 @@ use wasmi::{
 };
 
 const HEADER: &str = include_str!("standard.h");
+const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const RUNTIME: &str = include_str!("psg.c");
 const TEXT_BYTES: usize = 256;
 const MAX_MODULE: u64 = 1024 * 1024;
@@ -88,6 +91,7 @@ impl Compiler {
         let workspace = tempfile::Builder::new().prefix("rustnmrj-psg-").tempdir()?;
         let work = workspace.path();
         fs::write(work.join("standard.h"), HEADER)?;
+        fs::write(work.join("Pbox_psg.h"), PBOX_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
         let log = work.join("compile.log");
@@ -214,7 +218,10 @@ impl Program {
         let mut linker = Linker::new(engine);
         linker.func_wrap("psg", "number", number)?;
         linker.func_wrap("psg", "text", string)?;
+        linker.func_wrap("psg", "pbox_header", pbox_header)?;
         linker.func_wrap("psg", "status", status)?;
+        linker.func_wrap("psg", "receiver_gate", receiver_gate)?;
+        linker.func_wrap("psg", "spare_line", spare_line)?;
         linker.func_wrap("psg", "startacq", startacq)?;
         linker.func_wrap("psg", "acquire", acquire)?;
         linker.func_wrap("psg", "endacq", endacq)?;
@@ -581,6 +588,30 @@ fn read_string(caller: &Caller<'_, State<'_>>, ptr: i32) -> Result<String, Error
         .map_err(|_| Error::new("C PSG string is not valid UTF-8"))
 }
 
+fn pbox_header(
+    mut caller: Caller<'_, State<'_>>,
+    name: i32,
+    decoupling: i32,
+    destination: i32,
+) -> Result<i32, Error> {
+    let name = read_string(&caller, name)?;
+    let (count, values) = pbox::load(caller.data().runtime, &name, decoupling != 0)
+        .map_err(|error| Error::new(format!("{error:#}")))?;
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    let bytes = values.map(f64::to_le_bytes);
+    memory
+        .write(
+            &mut caller,
+            destination as u32 as usize,
+            bytes.as_flattened(),
+        )
+        .map_err(|error| Error::new(error.to_string()))?;
+    Ok(count)
+}
+
 fn number(caller: Caller<'_, State<'_>>, ptr: i32, required: i32) -> Result<f64, Error> {
     let name = read_string(&caller, ptr)?;
     let state = caller.data();
@@ -636,6 +667,22 @@ fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {
     state.status = Some(block);
     state.emit(Event::Status {
         acquire: block == 2,
+    })
+}
+
+fn receiver_gate(mut caller: Caller<'_, State<'_>>, on: i32) -> Result<(), Error> {
+    caller.data_mut().emit(Event::ReceiverGate(on != 0))
+}
+
+fn spare_line(mut caller: Caller<'_, State<'_>>, line: i32, on: i32) -> Result<(), Error> {
+    if !(1..=6).contains(&line) {
+        return Err(Error::new("400-MR has six RF spare lines"));
+    }
+    let index = (line - 1) as u32;
+    caller.data_mut().emit(Event::SpareLine {
+        channel: (index / 3) as usize,
+        line: index % 3,
+        on: on != 0,
     })
 }
 

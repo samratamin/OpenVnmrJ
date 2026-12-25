@@ -205,7 +205,7 @@ fn delay(seconds: f64) -> Event {
     Event::Delay(delay_ticks(seconds))
 }
 
-fn refocus(
+pub(super) fn refocus(
     scan: &Heteronuclear,
     runtime: &Path,
     patterns: &mut Patterns,

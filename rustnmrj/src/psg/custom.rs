@@ -116,6 +116,12 @@ pub(crate) enum Event {
         register: u32,
         maximum: u32,
     },
+    ReceiverGate(bool),
+    SpareLine {
+        channel: usize,
+        line: u32,
+        on: bool,
+    },
     StartAcquisition(f64),
     Acquire {
         points: f64,
@@ -903,6 +909,8 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::GradientLevel(_)
             | Event::DecouplerFinePower(_)
             | Event::CoarsePower { .. }
+            | Event::ReceiverGate(_)
+            | Event::SpareLine { .. }
             | Event::PulsePair { .. }
             | Event::Pulse { channel: 1.., .. }
             | Event::Pulse { table: Some(_), .. }

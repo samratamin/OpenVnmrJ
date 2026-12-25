@@ -1,11 +1,11 @@
 // Long-range gHMBC transfer, low-pass J filter and S6 refocusing.
 use super::{
-    Event, Gradient, Heteronuclear, PHASE_OPH, PHASE_ZERO, RT2OP, RT3OP, append_phase_tables,
-    delay_ticks,
+    Event, Gradient, Heteronuclear, PHASE_OPH, PHASE_ZERO, Patterns, RT2OP, RT3OP,
+    append_phase_tables, delay_ticks, hsqcad,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
-use std::f64::consts::PI;
+use std::{f64::consts::PI, path::Path};
 
 pub(super) struct Hmbc {
     transfer: f64,
@@ -14,6 +14,7 @@ pub(super) struct Hmbc {
     j_filter: Option<Filter>,
     refocusing_width: f64,
     refocusing_power: f64,
+    reference_shape: Option<String>,
 }
 
 struct Filter {
@@ -22,7 +23,7 @@ struct Filter {
 }
 
 impl Hmbc {
-    pub(super) fn read(params: &Parameters) -> Result<Self> {
+    pub(super) fn read(params: &Parameters, adiabatic: bool) -> Result<Self> {
         let bounded = |name, lo, hi| -> Result<f64> {
             let value = params
                 .number(name)
@@ -66,10 +67,19 @@ impl Hmbc {
         } else {
             None
         };
-        let refocusing_width = if params.is_pulse("pwxS6") {
-            bounded("pwxS6", 1.2, 26.0)? * 1e-6
+        let (name, lower, upper, power, reference_shape) = if adiabatic {
+            let name = params
+                .text("pwx180ad")
+                .filter(|shape| !shape.is_empty())
+                .context("Missing 400-MR gHMBCAD pwx180ad")?;
+            ("pwx180", 1.0, 100_000.0, "pwxlvl180", Some(name.to_owned()))
         } else {
-            bounded("pwxS6", 1.2e-6, 26e-6)?
+            ("pwxS6", 1.2, 26.0, "pwxlvlS6", None)
+        };
+        let refocusing_width = if params.is_pulse(name) {
+            bounded(name, lower, upper)? * 1e-6
+        } else {
+            bounded(name, lower * 1e-6, upper * 1e-6)?
         };
         Ok(Self {
             transfer: 0.5 / bounded("jnxh", 0.1, 500.0)?,
@@ -80,7 +90,8 @@ impl Hmbc {
             ],
             j_filter,
             refocusing_width,
-            refocusing_power: bounded("pwxlvlS6", -16.0, 63.0)?,
+            refocusing_power: bounded(power, -16.0, 63.0)?,
+            reference_shape,
         })
     }
 
@@ -88,8 +99,9 @@ impl Hmbc {
         &self,
         scan: &Heteronuclear,
         events: &mut Vec<Event>,
-        d2: f64,
-        quadrature: bool,
+        runtime: &Path,
+        patterns: &mut Patterns,
+        (d2, quadrature): (f64, bool),
     ) -> Result<()> {
         let delay = |seconds| Event::Delay(delay_ticks(seconds));
         let dec = |width, phase, pre, post| scan.pair([0.0, width], [PHASE_ZERO, phase], pre, post);
@@ -113,7 +125,17 @@ impl Hmbc {
             rf2_power(self.refocusing_power),
         ]);
         let [before, after] = self.gradients[usize::from(quadrature)];
-        let s6 = |timeline: &mut Vec<Event>| -> Result<()> {
+        let mut refocus = |timeline: &mut Vec<Event>| -> Result<()> {
+            if let Some(name) = &self.reference_shape {
+                timeline.push(hsqcad::refocus(
+                    scan,
+                    runtime,
+                    patterns,
+                    name,
+                    self.refocusing_width,
+                )?);
+                return Ok(());
+            }
             for (index, degrees) in [158.0, 171.2, 342.8, 145.5, 81.2, 85.3]
                 .into_iter()
                 .enumerate()
@@ -129,13 +151,13 @@ impl Hmbc {
             }
             Ok(())
         };
-        s6(events)?;
+        refocus(events)?;
         events.extend([
             delay(2.0 * scan.observe_width + 4.0 * scan.rof1 + 4.0 * scan.decoupler_width / PI),
             Event::Gradient(before),
             delay(self.settle),
         ]);
-        s6(events)?;
+        refocus(events)?;
         events.extend([
             Event::Gradient(after),
             rf2_power(scan.power[1]),
@@ -145,30 +167,31 @@ impl Hmbc {
         ]);
         Ok(())
     }
-}
 
-pub(super) fn phase_code(tppi: u32) -> Vec<u32> {
-    let mut code = Vec::new();
-    for (source, target) in [(2, 46), (PHASE_ZERO, 47), (PHASE_ZERO, 48)] {
-        code.extend([RT2OP, 20, source, target]);
-    }
-    append_phase_tables(
-        &mut code,
-        &[
+    pub(super) fn phase_code(&self, tppi: u32) -> Vec<u32> {
+        let mut code = Vec::new();
+        for (source, target) in [(2, 46), (PHASE_ZERO, 47), (PHASE_ZERO, 48)] {
+            code.extend([RT2OP, 20, source, target]);
+        }
+        let mut tables: [(u32, u32, &[u32]); 6] = [
             (0, 30, &[0]),
             (1, 31, &[0]),
             (3, 33, &[0]),
             (4, 34, &[0, 0, 2, 2]),
             (2, 32, &[0, 2]),
             (5, PHASE_OPH, &[0, 2, 2, 0]),
-        ],
-    );
-    for purge in [47, 48] {
-        code.extend([RT3OP, 30, PHASE_OPH, purge, PHASE_OPH]);
+        ];
+        if self.reference_shape.is_some() {
+            tables[2..=4].rotate_right(1);
+        }
+        append_phase_tables(&mut code, &tables);
+        for purge in [47, 48] {
+            code.extend([RT3OP, 30, PHASE_OPH, purge, PHASE_OPH]);
+        }
+        code.extend([0xacd0_0067, tppi, 39]);
+        for phase in [32, PHASE_OPH] {
+            code.extend([RT3OP, 30, phase, 39, phase]);
+        }
+        code
     }
-    code.extend([0xacd0_0067, tppi, 39]);
-    for phase in [32, PHASE_OPH] {
-        code.extend([RT3OP, 30, phase, 39, phase]);
-    }
-    code
 }

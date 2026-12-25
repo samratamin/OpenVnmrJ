@@ -22,6 +22,7 @@ pub(super) enum Correlation {
     Hmqc,
     Ghmqc,
     Ghmbc,
+    Ghmbcad,
 }
 
 impl Correlation {
@@ -33,6 +34,7 @@ impl Correlation {
             Self::Hmqc => "HMQC",
             Self::Ghmqc => "gHMQC",
             Self::Ghmbc => "gHMBC",
+            Self::Ghmbcad => "gHMBCAD",
         }
     }
 }
@@ -78,6 +80,7 @@ impl Heteronuclear {
     pub(super) fn read(params: &Parameters, kind: Correlation) -> Result<Self> {
         let label = kind.label();
         let adiabatic = matches!(kind, Correlation::Ghsqcad);
+        let adiabatic_long_range = matches!(kind, Correlation::Ghmbcad);
         let selected = matches!(
             kind,
             Correlation::Ghsqc | Correlation::Ghsqcad | Correlation::Ghmqc
@@ -85,6 +88,7 @@ impl Heteronuclear {
         let multiple = matches!(kind, Correlation::Hmqc | Correlation::Ghmqc);
         ensure!(
             adiabatic
+                || adiabatic_long_range
                 || params
                     .text("satmode")
                     .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
@@ -115,8 +119,8 @@ impl Heteronuclear {
             Gradient::rectangular(level, seconds)?
                 .with_context(|| format!("400-MR {label} gradient must last at least 2.4 µs"))
         };
-        let hmbc = matches!(kind, Correlation::Ghmbc)
-            .then(|| hmbc::Hmbc::read(params))
+        let hmbc = matches!(kind, Correlation::Ghmbc | Correlation::Ghmbcad)
+            .then(|| hmbc::Hmbc::read(params, adiabatic_long_range))
             .transpose()?;
         let tau = if hmbc.is_some() {
             0.0
@@ -209,7 +213,7 @@ impl Heteronuclear {
             adiabatic: adiabatic
                 .then(|| hsqcad::Adiabatic::read(params, mult > 0.5))
                 .transpose()?,
-            saturation: if adiabatic {
+            saturation: if adiabatic || adiabatic_long_range {
                 Presaturation::read(params)?
             } else {
                 None
@@ -346,7 +350,7 @@ impl Heteronuclear {
             ));
         }
         if let Some(hmbc) = &self.hmbc {
-            hmbc.append(self, &mut events, d2, quadrature)?;
+            hmbc.append(self, &mut events, runtime, patterns, (d2, quadrature))?;
         } else if let Some(adiabatic) = &self.adiabatic {
             adiabatic.append(self, &mut events, runtime, patterns, (d2, quadrature))?;
         } else if self.multiple {
@@ -361,8 +365,8 @@ impl Heteronuclear {
         );
         let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
         let selected = self.selection.is_some();
-        let (tppi_register, phase_code) = if self.hmbc.is_some() {
-            (39, hmbc::phase_code(tppi))
+        let (tppi_register, phase_code) = if let Some(hmbc) = &self.hmbc {
+            (39, hmbc.phase_code(tppi))
         } else if self.multiple {
             hmqc::phase_code(tppi, quadrature, selected)
         } else {

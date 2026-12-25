@@ -19,7 +19,14 @@ pub(super) struct Ramp {
 }
 
 impl Ramp {
-    pub fn build(observe: bool, mean: f64, width: f64, slope: f64, ticks: u32) -> Result<Self> {
+    pub fn build(
+        observe: bool,
+        mean: f64,
+        width: f64,
+        slope: f64,
+        offset: f64,
+        ticks: u32,
+    ) -> Result<Self> {
         let peak = mean + width.abs();
         ensure!(
             mean >= width.abs()
@@ -35,17 +42,29 @@ impl Ramp {
             scale * (mean - slope * (angle * (1.0 - 2.0 * elapsed / duration)).tan())
         };
         let mut words = Vec::new();
+        let increment = if offset.abs() > 1.0 {
+            360.0 * offset * TICK
+        } else {
+            0.0
+        };
         let mut elapsed = 0.0;
+        let mut phase = 0.0;
+        let mut previous_phase = 0.0;
         let mut previous = amplitude(0.0);
         let mut previous_bits = None;
+        let mut previous_phase_bits = None;
         let mut segment_steps = 0;
         for step in 1..=ticks / STEP_TICKS {
+            let mut delta = 0.0;
             for _ in 0..STEP_TICKS {
                 elapsed += TICK;
+                delta += increment;
             }
+            phase += delta;
             segment_steps += 1;
             let next = amplitude(elapsed);
             if (next - previous).abs() < AMP_CHANGE
+                && (phase - previous_phase).abs() < 360.0 / 8192.0
                 && segment_steps < MAX_SEGMENT_STEPS
                 && step != ticks / STEP_TICKS
             {
@@ -54,16 +73,26 @@ impl Ramp {
             let midpoint = ((next + previous) / 2.0).clamp(0.0, 1023.0);
             let snapped = (midpoint * 64.0 + 0.5 + 1e-14).floor() / 64.0;
             let bits = ((snapped * (4095.0 / 1023.0)) * (65535.0 / 4095.0)) as u32;
-            match previous_bits {
-                None => words.extend([AMPLITUDE | bits, LATCH | PHASE]),
-                Some(value) if bits != value => words.push(LATCH | AMPLITUDE | bits),
-                Some(_) => words.push(LATCH | PHASE),
+            let phase_bits = (((phase + previous_phase) / 2.0).rem_euclid(360.0) * 65536.0 / 360.0
+                + 0.5
+                + 1e-14)
+                .floor() as u32
+                & 0xffff;
+            let start = words.len();
+            if previous_bits != Some(bits) {
+                words.push(AMPLITUDE | bits);
             }
+            if words.len() == start || previous_phase_bits != Some(phase_bits) {
+                words.push(PHASE | phase_bits);
+            }
+            *words.last_mut().unwrap() |= LATCH;
+            previous_phase_bits = Some(phase_bits);
             if segment_steps > 1 {
                 words.push(REPEAT | ((segment_steps - 1) << 16));
             }
             previous_bits = Some(bits);
             previous = next;
+            previous_phase = phase;
             segment_steps = 0;
         }
         Ok(Self {

@@ -6,6 +6,8 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
+#[path = "solids/cpm.rs"]
+mod cpm;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
 #[path = "solids/spin.rs"]
@@ -19,6 +21,8 @@ mod exsy;
 #[path = "solids/hetcor.rs"]
 mod hetcor;
 pub(super) use hetcor::Fslg;
+#[path = "solids/inad.rs"]
+mod inad;
 #[path = "solids/inversion.rs"]
 mod inversion;
 #[path = "solids/ramp.rs"]
@@ -46,7 +50,18 @@ const TICKS_2US: u64 = 160;
 const DEC_STATES: u32 = 64;
 
 pub(super) const PARAMETERS: &[&str] = &[
+    "decmode",
+    "aHcpm",
+    "pwHcpm",
+    "phHcpm",
+    "ofHcpm",
+    "qHcpm",
     "Hseq",
+    "aXinad",
+    "pw1Xinad",
+    "pw2Xinad",
+    "t1Xinad",
+    "t2Xinad",
     "aHtppm",
     "pwHtppm",
     "phHtppm",
@@ -71,6 +86,8 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aHhx",
     "aXhx",
     "dHX",
+    "ofHX",
+    "pwHtilt",
     "bHX",
     "aXecho",
     "pwXecho",
@@ -108,6 +125,7 @@ pub(super) struct Onepul {
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
     hetcor: Option<hetcor::Hetcor>,
+    inad: Option<inad::Inad>,
     relaxation: Option<relaxation::Relaxation>,
     inversion: Option<inversion::Inversion>,
     toss: Option<toss::Toss>,
@@ -119,6 +137,7 @@ pub(super) struct Onepul {
 enum AcquisitionDecoupling {
     PhaseModulated(Decoupler),
     Fslg(Fslg),
+    Cpm(cpm::Cpm),
 }
 
 enum ContactLock {
@@ -200,10 +219,16 @@ impl Onepul {
         params: &Parameters,
         evolution: f64,
         maximum: f64,
+        increment: u32,
         quadrature: bool,
         fslg: Option<Arc<Fslg>>,
     ) -> Result<Self> {
-        Self::read_for_scan(params, Some((evolution, maximum, quadrature)), None, fslg)
+        Self::read_for_scan(
+            params,
+            Some((evolution, maximum, increment, quadrature)),
+            None,
+            fslg,
+        )
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
@@ -212,7 +237,7 @@ impl Onepul {
 
     fn read_for_scan(
         params: &Parameters,
-        indirect: Option<(f64, f64, bool)>,
+        indirect: Option<(f64, f64, u32, bool)>,
         relaxation: Option<f64>,
         fslg: Option<Arc<Fslg>>,
     ) -> Result<Self> {
@@ -248,6 +273,8 @@ impl Onepul {
         let sequence = params.text("seqfil");
         let decoupling = if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
+        } else if matches!(sequence, Some("onepulcpm" | "tancpxcpm")) {
+            AcquisitionDecoupling::Cpm(cpm::Cpm::read(params)?)
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
@@ -255,10 +282,13 @@ impl Onepul {
             sequence,
             Some(
                 "tancpx"
+                    | "tancpxcpm"
                     | "tancpxecho"
                     | "tancpxhahnecho"
                     | "wisetancp2d"
                     | "hetcortancp2d"
+                    | "hetcorlgcp2d"
+                    | "cpinad2d"
                     | "tancpxt1"
                     | "tancpht1"
                     | "tancpxt1rho"
@@ -279,7 +309,14 @@ impl Onepul {
         let acquisition_delay = microseconds("ad", 2.05, 1000.0)?;
         let acquisition = bounded("at", 1e-6, (TIMER_LIMIT - 1) as f64 / super::CLOCK)?;
         // The stock solidspack sequence calls abort_dutycycle(d,10.0).
-        let mut tx = observe_width + receiver_delay + acquisition_delay + acquisition;
+        let sampling = receiver_delay + acquisition_delay + acquisition;
+        let mut off = d1 + 4e-6;
+        let mut tx = observe_width;
+        if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
+            off += sampling;
+        } else {
+            tx += sampling;
+        }
         let echo = if matches!(
             sequence,
             Some("hahnecho1d" | "ssecho1d" | "tancpxecho" | "tancpxhahnecho")
@@ -314,29 +351,38 @@ impl Onepul {
                 _ => anyhow::bail!("400-MR tancpx chHX must be fr or to"),
             };
             ensure!(
-                matches!(shape, "c" | "l" | "t")
-                    && params
-                        .number("ofHX")
-                        .is_some_and(|offset| offset.abs() < 1.0),
-                "400-MR tancpx supports on-resonance constant, linear, and tangent contact"
+                matches!(shape, "c" | "l" | "t"),
+                "400-MR contact shape must be c, l, or t"
             );
+            let offset = bounded("ofHX", -50_000.0, 50_000.0)?;
             let duration = seconds("tHX", 0.2e-6, 0.05)?;
             let proton_width = seconds("pwH90", 0.05e-6, 100e-6)?;
             tx += proton_width + duration;
             let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
             let ticks = delay_ticks((duration / step + 0.5).floor() * step);
-            let ramp = if shape == "c" {
+            let ramp = if shape == "c" && offset.abs() < 1.0 {
                 None
             } else {
                 let channel = if observe_ramp { "aXhx" } else { "aHhx" };
                 let mean = bounded(channel, 0.01, 4095.0)?;
-                let width = bounded("dHX", -4095.0, 4095.0)?;
-                let slope = if shape == "l" {
+                let width = if shape == "c" {
+                    0.0
+                } else {
+                    bounded("dHX", -4095.0, 4095.0)?
+                };
+                let slope = if shape != "t" {
                     1e12
                 } else {
                     bounded("bHX", 1e-6, 1e6)?
                 };
-                Some(Ramp::build(observe_ramp, mean, width, slope, ticks as u32)?)
+                Some(Ramp::build(
+                    observe_ramp,
+                    mean,
+                    width,
+                    slope,
+                    offset,
+                    ticks as u32,
+                )?)
             };
             Some(Contact {
                 proton_width: delay_ticks(proton_width),
@@ -358,25 +404,47 @@ impl Onepul {
         } else {
             None
         };
-        let mut off = d1 + 4e-6;
         let mut exsy = None;
         let mut wise = None;
         let mut hetcor = None;
-        if let Some((evolution, maximum, quadrature)) = indirect {
+        let mut inad = None;
+        if let Some((evolution, maximum, increment, quadrature)) = indirect {
             if let Some(fslg) = fslg {
                 let tilt = seconds("pwHtilt", 0.05e-6, 100e-6)?;
-                let width = seconds("pwH90", 0.05e-6, 100e-6)?;
-                ensure!(
-                    width - tilt >= 0.05e-6,
-                    "400-MR HETCOR pwH90 must exceed pwHtilt by at least four ticks"
-                );
-                tx += tilt + maximum;
+                let (evolution, refocused) = if sequence == Some("hetcorlgcp2d") {
+                    let carbon = seconds("pwX90", 0.05e-6, 50e-6)?;
+                    let half = delay_ticks((evolution / 2.0 - carbon).max(0.0));
+                    let carbon_pulse = delay_ticks(2.0 * carbon);
+                    tx += 3.0 * tilt + maximum.max(2.0 * carbon);
+                    (
+                        2 * half + carbon_pulse,
+                        Some(hetcor::Refocused {
+                            half,
+                            carbon_pulse,
+                            tppi: 2 * (increment % 2),
+                        }),
+                    )
+                } else {
+                    let width = seconds("pwH90", 0.05e-6, 100e-6)?;
+                    ensure!(
+                        width - tilt >= 0.05e-6,
+                        "400-MR HETCOR pwH90 must exceed pwHtilt by at least four ticks"
+                    );
+                    tx += tilt + maximum;
+                    (delay_ticks(evolution), None)
+                };
                 hetcor = Some(hetcor::Hetcor {
-                    evolution: delay_ticks(evolution),
+                    evolution,
                     tilt: delay_ticks(tilt),
                     quadrature,
+                    refocused,
                     fslg,
                 });
+            } else if sequence == Some("cpinad2d") {
+                let (experiment, rf_window) =
+                    inad::Inad::read(params, evolution, maximum, increment, quadrature)?;
+                tx += rf_window;
+                inad = Some(experiment);
             } else if sequence == Some("wisetancp2d") {
                 let mixing = seconds("tHmix", 0.0, 600.0)?;
                 tx += 2.0 * seconds("pwH90", 0.05e-6, 100e-6)?;
@@ -541,6 +609,7 @@ impl Onepul {
             exsy,
             wise,
             hetcor,
+            inad,
             relaxation: cp_relaxation,
             inversion,
             toss,
@@ -548,6 +617,11 @@ impl Onepul {
             depth,
             quadrupole_echo,
         })
+    }
+
+    pub fn uses_decoupler(&self) -> bool {
+        self.contact.is_some()
+            || !matches!(self.decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
     }
 
     pub fn seconds(&self) -> f64 {
@@ -562,7 +636,8 @@ impl Onepul {
             + self.spin.as_ref().map_or(0, spin::Spin::ticks)
             + self.contact_lock.as_ref().map_or(0, ContactLock::ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
-            + self.hetcor.as_ref().map_or(0, |scan| scan.evolution)
+            + self.hetcor.as_ref().map_or(0, hetcor::Hetcor::extra_ticks)
+            + self.inad.as_ref().map_or(0, inad::Inad::ticks)
             + self.echo.as_ref().map_or(0, Echo::ticks)
             + self
                 .contact
@@ -593,11 +668,20 @@ impl Onepul {
             / super::CLOCK
     }
 
-    pub fn pattern(&self) -> Record {
+    pub fn initial_phase(&self) -> Vec<(usize, u32)> {
+        self.inad
+            .as_ref()
+            .map(inad::Inad::initial_phase)
+            .into_iter()
+            .collect()
+    }
+
+    pub fn pattern(&self) -> Option<Record> {
         let id = self.decoupler_pattern_id();
         match &self.decoupling {
-            AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.record(id),
-            AcquisitionDecoupling::Fslg(fslg) => fslg.record(id),
+            AcquisitionDecoupling::PhaseModulated(decoupler) => Some(decoupler.record(id)),
+            AcquisitionDecoupling::Fslg(fslg) => Some(fslg.record(id)),
+            AcquisitionDecoupling::Cpm(cpm) => cpm.record(id),
         }
     }
 
@@ -626,6 +710,11 @@ impl Onepul {
         {
             records.push(ramp.record(self.contact_pattern_id()));
         }
+        if node == "rf2"
+            && let Some(inad) = &self.inad
+        {
+            records.push(inad.decoupling.record(self.decoupler_pattern_id() - 1));
+        }
     }
 
     fn contact_pattern_id(&self) -> u32 {
@@ -641,7 +730,7 @@ impl Onepul {
             matches!(inversion.preparation, inversion::Preparation::Saturation(_))
         });
         1 + u32::from(ramp || saturation || matches!(self.spin, Some(spin::Spin::Lock { .. })))
-            + u32::from(self.hetcor.is_some())
+            + u32::from(self.hetcor.is_some() || self.inad.is_some())
     }
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
@@ -761,7 +850,7 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(hetcor) = &self.hetcor {
                 hetcor.prepare(self, contact, &mut fifo, node);
-                self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
+                self.finish_contact(&mut fifo, node, contact, hetcor.contact_tables(), receive)?;
             } else if let Some(wise) = &self.wise {
                 wise.prepare(self, &mut fifo, node, contact);
                 self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
@@ -780,14 +869,20 @@ impl Onepul {
             fifo.code.extend([TASSIGN, 2, CTSS, PHASE_OPH]);
             table(&mut fifo, 0, &[1, 2, 3, 0]);
         } else {
-            table(&mut fifo, 1, &[0, 2, 1, 3]);
-            fifo.code.extend([TASSIGN, 1, CTSS, PHASE_OPH]);
+            let receiver_table = if matches!(self.decoupling, AcquisitionDecoupling::Cpm(_)) {
+                2
+            } else {
+                1
+            };
+            table(&mut fifo, receiver_table, &[0, 2, 1, 3]);
+            fifo.code.extend([TASSIGN, receiver_table, CTSS, PHASE_OPH]);
             table(&mut fifo, 0, &[0, 2, 1, 3]);
         }
         match node {
             "rf1" => self.observe(&mut fifo),
             "rf2" => self.decouple(&mut fifo),
             "lock1" => {
+                self.prepare_cpm(&mut fifo, node, 1);
                 if let Some(echo) = &self.echo {
                     echo_table(&mut fifo, 1, echo);
                 }
@@ -797,6 +892,7 @@ impl Onepul {
                 fifo.delay(TICKS_2US);
                 fifo.delay(TICKS_2US);
                 fifo.delay(self.observe_width);
+                self.prepare_cpm(&mut fifo, node, 1);
                 if let Some(echo) = &self.echo {
                     echo_table(&mut fifo, 1, echo);
                     fifo.delay(echo.before);
@@ -824,35 +920,43 @@ impl Onepul {
         contact: &Contact,
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<()> {
-        let receiver_table = if self.relaxation.is_some() {
-            table(fifo, 5, &[0, 2, 2, 0, 1, 3, 3, 1]);
-            5
-        } else if self.toss.is_some() {
-            table(fifo, 5, &[0, 2, 1, 3]);
-            5
-        } else if self.flipback.is_some() {
-            table(fifo, 4, &[0, 2, 1, 3]);
-            4
-        } else if self.echo.is_some() {
-            let phases: &[u32] = if self.contact_trigger {
-                &[2, 0, 1, 3, 0, 2, 3, 1]
-            } else {
-                &[0, 2, 1, 3]
-            };
-            table(fifo, 4, phases);
-            4
+        let (count, proton_bits, excite): (u32, u32, &[u32]) = if let Some(inad) = &self.inad {
+            inad.receiver(fifo, node == "rf1");
+            (4, 0, &[1, 3, 1, 3])
         } else {
-            table(fifo, 3, &[0, 2, 1, 3]);
-            3
-        };
-        fifo.code.extend([TASSIGN, receiver_table, CTSS, PHASE_OPH]);
-        let (count, observe_bits, proton_bits, excite): (u32, u32, u32, &[u32]) =
-            if self.relaxation.is_some() {
-                (8, 0b1111_0000, 0b1111_1111, &[0, 2, 2, 0, 0, 2, 2, 0])
+            let receiver_table = if self.relaxation.is_some() {
+                table(fifo, 5, &[0, 2, 2, 0, 1, 3, 3, 1]);
+                5
+            } else if self.toss.is_some() {
+                table(fifo, 5, &[0, 2, 1, 3]);
+                5
+            } else if self.flipback.is_some()
+                || matches!(self.decoupling, AcquisitionDecoupling::Cpm(_))
+            {
+                table(fifo, 4, &[0, 2, 1, 3]);
+                4
+            } else if self.echo.is_some() {
+                let phases: &[u32] = if self.contact_trigger {
+                    &[2, 0, 1, 3, 0, 2, 3, 1]
+                } else {
+                    &[0, 2, 1, 3]
+                };
+                table(fifo, 4, phases);
+                4
             } else {
-                (4, 0b1100, 0b1111, &[0, 2, 0, 2])
+                table(fifo, 3, &[0, 2, 1, 3]);
+                3
             };
-        binary_table(fifo, 1, count, observe_bits);
+            fifo.code.extend([TASSIGN, receiver_table, CTSS, PHASE_OPH]);
+            let (count, observe_bits, proton_bits, excite): (u32, u32, u32, &[u32]) =
+                if self.relaxation.is_some() {
+                    (8, 0b1111_0000, 0b1111_1111, &[0, 2, 2, 0, 0, 2, 2, 0])
+                } else {
+                    (4, 0b1100, 0b1111, &[0, 2, 0, 2])
+                };
+            binary_table(fifo, 1, count, observe_bits);
+            (count, proton_bits, excite)
+        };
         if node == "rf1" {
             observe_phase(fifo, 1);
         }
@@ -944,6 +1048,10 @@ impl Onepul {
             "lock1" => {}
             _ => fifo.delay(contact.ticks),
         }
+        if let Some(inad) = &self.inad {
+            inad.play(self, fifo, node, self.decoupler_pattern_id() - 1);
+        }
+        self.prepare_cpm(fifo, node, 3);
         if let Some(flipback) = &self.flipback {
             if node == "rf2" {
                 self.start_decoupling(fifo);
@@ -1119,6 +1227,7 @@ impl Onepul {
         fifo.pending.push(0x0803_9039);
         observe_phase(fifo, 0);
         self.hard_pulse(fifo, self.observe_width, 0x0800_9000);
+        self.prepare_cpm(fifo, "rf1", 1);
         if let Some(echo) = &self.echo {
             self.observe_echo(fifo, echo, 1);
         }
@@ -1161,10 +1270,21 @@ impl Onepul {
         if self.echo.is_none() {
             fifo.delay(self.observe_width);
         }
+        self.prepare_cpm(fifo, "rf2", 1);
         self.program_decoupler(fifo);
     }
 
+    fn prepare_cpm(&self, fifo: &mut Fifo, node: &str, table: u32) {
+        if let AcquisitionDecoupling::Cpm(cpm) = &self.decoupling {
+            cpm.prepare(fifo, node, table);
+        }
+    }
+
     fn program_decoupler(&self, fifo: &mut Fifo) {
+        if let AcquisitionDecoupling::Cpm(cpm) = &self.decoupling {
+            cpm.play(fifo, self, self.decoupler_pattern_id());
+            return;
+        }
         self.start_decoupling(fifo);
         let echo_ticks = if let Some(echo) = &self.echo {
             echo_table(fifo, if self.contact.is_some() { 3 } else { 1 }, echo);
@@ -1186,6 +1306,7 @@ impl Onepul {
                 decoupler.start(fifo, id, self.scans)
             }
             AcquisitionDecoupling::Fslg(fslg) => fslg.start(fifo, id, self.scans),
+            AcquisitionDecoupling::Cpm(_) => unreachable!("CPM has its own acquisition path"),
         }
     }
 
@@ -1196,6 +1317,7 @@ impl Onepul {
             AcquisitionDecoupling::Fslg(_) => {
                 decoupling::stop_program(fifo, id, ramp::STEP_TICKS, ticks)
             }
+            AcquisitionDecoupling::Cpm(_) => unreachable!("CPM has its own acquisition path"),
         }
     }
 

@@ -175,6 +175,8 @@ impl PsgParameters {
                             | custom::Event::LoopBegin { .. }
                             | custom::Event::LoopEnd
                             | custom::Event::RotorSync { .. }
+                            | custom::Event::ReceiverGate(_)
+                            | custom::Event::SpareLine { .. }
                             | custom::Event::StartAcquisition(_)
                             | custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition

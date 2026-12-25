@@ -8,6 +8,9 @@ use std::{path::Path, sync::Arc};
 #[path = "cpmg.rs"]
 mod cpmg;
 use cpmg::Cpmg;
+#[path = "gdqcosy.rs"]
+mod gdqcosy;
+use gdqcosy::Gdqc;
 #[path = "heteronuclear.rs"]
 mod heteronuclear;
 use heteronuclear::{Correlation, Heteronuclear};
@@ -33,6 +36,7 @@ use wet::Wet4;
 pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
+    Gdqc(Gdqc),
     JResolved(JResolved),
     Onepul,
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
@@ -158,6 +162,15 @@ pub(super) enum Event {
         cycles: u32,
     },
     AcquisitionProgram(Decoupling),
+    ReceiverGate {
+        on: bool,
+        ticks: u64,
+    },
+    SpareLine {
+        channel: usize,
+        mask: u32,
+        on: bool,
+    },
     StartAcquisition(u64),
     Acquire(u64),
     EndAcquisition,
@@ -464,7 +477,8 @@ impl Event {
             Self::RotorSync {
                 estimated_ticks, ..
             } => estimated_ticks,
-            Self::EndAcquisition => 0,
+            Self::ReceiverGate { ticks, .. } => ticks,
+            Self::EndAcquisition | Self::SpareLine { .. } => 0,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
             | Self::AcquisitionProgram(_)
@@ -505,6 +519,8 @@ impl Event {
                 | Self::CarrierOffset { .. }
                 | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
+                | Self::ReceiverGate { .. }
+                | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
                 | Self::Acquire(_)
                 | Self::EndAcquisition
@@ -532,16 +548,17 @@ impl Sequence {
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
+            Some("gDQCOSY" | "gdqcosy") => Ok(Self::Gdqc(Gdqc::read(params)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
-                "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
-                | "tancpxhahnecho" | "tancpxflip" | "tancpxfslg" | "onepultoss" | "tancpxtoss"
-                | "onepulHrr" | "onepulhrr",
+                "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
+                | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxfslg"
+                | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
             ) => Ok(Self::Onepul),
-            Some("exsy2d" | "wisetancp2d") => {
+            Some("exsy2d" | "wisetancp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
-            Some("hetcortancp2d") => Ok(Self::SolidIndirect(
+            Some("hetcortancp2d" | "hetcorlgcp2d") => Ok(Self::SolidIndirect(
                 Indirect::saved(params, true)?,
                 Some(Arc::new(solids::Fslg::read(params)?)),
             )),
@@ -608,6 +625,10 @@ impl Sequence {
                 params,
                 Correlation::Hmqc,
             )?)),
+            Some("gHMBCAD" | "ghmbcad") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Ghmbcad,
+            )?)),
             Some("gHMBC" | "ghmbc") => Ok(Self::Heteronuclear(Heteronuclear::read(
                 params,
                 Correlation::Ghmbc,
@@ -643,6 +664,7 @@ impl Sequence {
     pub fn count(&self) -> u32 {
         let increments = match self {
             Self::Cosy(cosy) => cosy.increments,
+            Self::Gdqc(gdqc) => gdqc.plan.increments,
             Self::JResolved(resolved) => resolved.plan.increments,
             Self::Custom(Custom {
                 indirect: Some(plan),
@@ -662,6 +684,7 @@ impl Sequence {
     pub fn phases(&self) -> u32 {
         match self {
             Self::Cosy(cosy) => cosy.phases,
+            Self::Gdqc(gdqc) => gdqc.plan.phases,
             Self::Custom(Custom {
                 indirect: Some(plan),
                 ..
@@ -777,6 +800,13 @@ impl Sequence {
                     elements.push(resolved.element(params, scan, runtime, patterns, index)?);
                 }
             }
+            Self::Gdqc(gdqc) => {
+                for index in 0..gdqc.plan.increments {
+                    for phase in 0..gdqc.plan.phases {
+                        elements.push(gdqc.element(scan, runtime, patterns, index, phase == 1)?);
+                    }
+                }
+            }
             Self::Cosy(cosy) => {
                 let pulse_seconds = params.number("pw").context("Missing COSY pulse width")? * 1e-6;
                 let second_width = delay_ticks(pulse_seconds * cosy.multiplier);
@@ -817,17 +847,19 @@ impl Sequence {
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
                     for phase in 1..=plan.phases {
+                        let solid = Onepul::read_indirect(
+                            params,
+                            evolution,
+                            maximum,
+                            index,
+                            phase == 2,
+                            fslg.clone(),
+                        )?;
                         elements.push(Element {
                             events: Vec::new(),
                             phase_code: Vec::new(),
-                            initial_phase: Vec::new(),
-                            solid: Some(Onepul::read_indirect(
-                                params,
-                                evolution,
-                                maximum,
-                                phase == 2,
-                                fslg.clone(),
-                            )?),
+                            initial_phase: solid.initial_phase(),
+                            solid: Some(solid),
                         });
                     }
                 }
@@ -980,6 +1012,8 @@ impl Custom {
         let mut programmed = [false; 2];
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
+        let mut receiver_on = false;
+        let mut spare_lines = [0; 2];
         let saved_offsets = ["tof", "dof"].map(|name| params.number(name).unwrap_or_default());
         let mut offsets = saved_offsets;
         let mut acquisition = ExplicitAcquisition::default();
@@ -1017,6 +1051,45 @@ impl Custom {
                 );
             }
             match event {
+                custom::Event::ReceiverGate(on) => {
+                    ensure!(
+                        !programmed[0]
+                            && !transmit[0]
+                            && loops.is_empty()
+                            && conditionals.is_empty(),
+                        "400-MR receiver switching requires idle RF1 outside loops and conditionals"
+                    );
+                    let ticks = if on {
+                        let recovery = params.number("rof3").unwrap_or(2e-6);
+                        let seconds = if params.is_pulse("rof3") {
+                            recovery * 1e-6
+                        } else {
+                            recovery
+                        };
+                        ensure!(
+                            (0.05e-6..=1e-3).contains(&seconds),
+                            "400-MR receiver rof3 is outside 0.05–1000 µs"
+                        );
+                        delay_ticks(seconds)
+                    } else {
+                        0
+                    };
+                    receiver_on = on;
+                    events.push(Event::ReceiverGate { on, ticks });
+                }
+                custom::Event::SpareLine { channel, line, on } => {
+                    ensure!(
+                        !programmed[channel] && loops.is_empty() && conditionals.is_empty(),
+                        "400-MR spare-line switching requires an available RF controller outside loops and conditionals"
+                    );
+                    let mask = 1 << line;
+                    if on {
+                        spare_lines[channel] |= mask;
+                    } else {
+                        spare_lines[channel] &= !mask;
+                    }
+                    events.push(Event::SpareLine { channel, mask, on });
+                }
                 custom::Event::Status { acquire } => {
                     ensure!(
                         !acquire || offsets == saved_offsets,
@@ -1221,6 +1294,10 @@ impl Custom {
                     resolution,
                 } => {
                     ensure!(
+                        channel != 0 || !receiver_on,
+                        "Use rcvroff before programmed RF1"
+                    );
+                    ensure!(
                         !programmed[channel],
                         "400-MR RF{} already has a decoupling program",
                         channel + 1
@@ -1237,6 +1314,10 @@ impl Custom {
                     phase,
                     cycles,
                 } => {
+                    ensure!(
+                        channel != 0 || !receiver_on,
+                        "Use rcvroff before an RF1 spin lock"
+                    );
                     if !programmed[channel] {
                         let waveform = patterns.decoupling(channel, runtime, &name, time_base)?;
                         transmit[channel] = false;
@@ -1285,6 +1366,10 @@ impl Custom {
                     events.push(Event::AmplifierBlank { channel, blank });
                 }
                 custom::Event::TransmitGate { channel, on } => {
+                    ensure!(
+                        !on || channel != 0 || !receiver_on,
+                        "Use rcvroff before enabling RF1"
+                    );
                     // genTxGateOnOff does not change a controller reserved by progDecOn.
                     if !programmed[channel] {
                         transmit[channel] = on;
@@ -1332,6 +1417,10 @@ impl Custom {
                             .zip(&tables)
                             .all(|(&width, table)| table.is_none() || delay_ticks(width) > 0),
                         "A table-phased simultaneous pulse must last at least four ticks"
+                    );
+                    ensure!(
+                        !receiver_on || widths[0] == 0.0,
+                        "Use rcvroff before pulsing RF1"
                     );
                     if widths
                         .iter()
@@ -1384,6 +1473,10 @@ impl Custom {
                         continue;
                     }
                     ensure!(
+                        channel != 0 || !receiver_on,
+                        "Use rcvroff before pulsing RF1"
+                    );
+                    ensure!(
                         !programmed[channel],
                         "Cannot pulse RF{} during its programmed decoupling",
                         channel + 1
@@ -1422,6 +1515,10 @@ impl Custom {
         if acquisition.active {
             events.push(acquisition.finish(params)?);
         }
+        ensure!(
+            spare_lines == [0; 2],
+            "Clear the 400-MR RF spare lines before the end of the scan"
+        );
         ensure!(
             !programmed[0] && programmed[1] == acquisition_program && !transmit.contains(&true),
             "Custom 400-MR PSG must turn off programmed decoupling and transmit gates before acquisition"
@@ -1665,7 +1762,14 @@ fn cosy_phase_code(
     for (src, dst) in [(CT, V17), (PHASE_ZERO, V18), (PHASE_ZERO, V19)] {
         code.extend([RT2OP, ASSIGN, src, dst]);
     }
-    let tables: &[(u32, u32, &[u32])] = if double_quantum {
+    let tables: &[(u32, u32, &[u32])] = if double_quantum && gradient_selected {
+        &[
+            (0, V1, &[0, 2, 0, 2, 1, 3, 1, 3]),
+            (1, V2, &[1, 1, 3, 3, 2, 2, 0, 0]),
+            (5, V6, &[0]),
+            (2, PHASE_OPH, &[0, 2, 0, 2, 1, 3, 1, 3]),
+        ]
+    } else if double_quantum {
         &[
             (0, V1, &[0, 0, 0, 0, 1, 1, 1, 1]),
             (1, V2, &[1, 1, 1, 1, 0, 0, 0, 0, 3, 3, 3, 3, 2, 2, 2, 2]),
@@ -1710,7 +1814,7 @@ fn cosy_phase_code(
     }
     code.extend([RTINIT, tppi, V10]);
     let correction = if gradient_selected {
-        [V1, PHASE_OPH, V4]
+        [V1, PHASE_OPH, if double_quantum { V6 } else { V4 }]
     } else {
         [V1, if double_quantum { V6 } else { V4 }, PHASE_OPH]
     };

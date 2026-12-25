@@ -81,6 +81,23 @@ void xmtroff(void);
 void decon(void);
 void decoff(void);
 void status(int block);
+void statusdelay(int block, double seconds);
+void rcvron(void);
+void rcvroff(void);
+void splineon(int line);
+void splineoff(int line);
+#define sp1on() splineon(1)
+#define sp2on() splineon(2)
+#define sp3on() splineon(3)
+#define sp4on() splineon(4)
+#define sp5on() splineon(5)
+#define sp6on() splineon(6)
+#define sp1off() splineoff(1)
+#define sp2off() splineoff(2)
+#define sp3off() splineoff(3)
+#define sp4off() splineoff(4)
+#define sp5off() splineoff(5)
+#define sp6off() splineoff(6)
 void startacq(double delay);
 void acquire(double points, double dwell);
 void endacq(void);

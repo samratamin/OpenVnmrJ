@@ -182,3 +182,21 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-homo2dj.par` and `400mr-hetero2dj.par` compare three magnitude-mode
   J-resolved increments. HETERO2DJ covers the centered two-channel
   refocusing waveform and the saved power restoration before acquisition.
+- `400mr-onepulcpm-{0,1,2}.par` and `400mr-tancpxcpm-{0,1,2}.par`
+  compare decoupling off, CW, and cosine phase modulation. The offset case
+  verifies the phase accumulator and waveform segment repeats.
+- The three `400mr-hetcorlgcp2d*.par` fixtures verify the refocused
+  FSLG interval, States-TPPI cycling, and both RF directions for
+  offset CP, including shaped and constant contact.
+- The `400mr-gdqcosy*.par` fixtures verify gradient-selected
+  double-quantum evolution, CPMG and both steady-state preparations.
+  `400mr-gdqcosy-wetc13.par` and `400mr-hmqc-wetc13.par` compare C13
+  WET blanking, programmable decoupling, carrier, and power restoration.
+- `400mr-hostgates.par` verifies custom C PSG receiver switching,
+  RF spare-line control, a table-phased pulse, and `statusdelay`.
+- `400mr-ghmbcad.par` verifies the adiabatic carbon pulse pair, saved
+  RF settings, and gradient selection in six paired HMBC elements.
+- `400mr-cpinad2d-{tppm,spinal}.par` verify six elements of refocused
+  solid-state INADEQUATE, including the mixing and acquisition RF patterns.
+- `400mr-hostpbox.par` verifies saved Pbox headers, single and simultaneous
+  shaped pulses, and programmed DEC playback from a custom C sequence.

@@ -14,16 +14,23 @@ pub(super) struct Wet4 {
     coarse: f64,
     fine: f64,
     restore_fine: f64,
+    decoupling: Option<WetDecoupling>,
+}
+
+struct WetDecoupling {
+    shape: String,
+    time_base: [f64; 2],
+    offset: f64,
+    power: f64,
+    restore_offset: f64,
+    restore_power: f64,
 }
 
 impl Wet4 {
     pub fn read(params: &Parameters) -> Result<Self> {
         ensure!(
-            params.text("tn") == Some("H1")
-                && params
-                    .text("c13wet")
-                    .is_none_or(|flag| flag.eq_ignore_ascii_case("n")),
-            "400-MR WET supports H1 solvent suppression with c13wet off"
+            params.text("tn") == Some("H1"),
+            "400-MR WET requires H1 observe"
         );
         let bounded = |name, min, max| -> Result<f64> {
             let value = params
@@ -50,6 +57,34 @@ impl Wet4 {
         } else {
             bounded("pwwet", 1e-6, 1.0)?
         };
+        let decoupling = match params
+            .text("c13wet")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("n") => None,
+            Some("y") => {
+                ensure!(
+                    params.text("dn") == Some("C13"),
+                    "400-MR c13wet requires C13 on RF2"
+                );
+                Some(WetDecoupling {
+                    shape: params
+                        .text("dseqwet")
+                        .context("Missing WET dseqwet")?
+                        .to_owned(),
+                    time_base: [
+                        1.0 / bounded("dmfwet", 1.0, 1_000_000.0)?,
+                        bounded("dreswet", 1.0, 360.0)?,
+                    ],
+                    offset: bounded("dofwet", -200_000.0, 200_000.0)?,
+                    power: bounded("dpwrwet", -16.0, 63.0)?,
+                    restore_offset: params.number("dof").unwrap_or(0.0),
+                    restore_power: bounded("dpwr", -16.0, 63.0)?,
+                })
+            }
+            _ => anyhow::bail!("Use c13wet='y' or 'n' for 400-MR WET"),
+        };
         Ok(Self {
             shape: params
                 .text("wetshape")
@@ -62,6 +97,7 @@ impl Wet4 {
             gradient_level: bounded("gzlvlw", -2047.5, 2047.5)?,
             coarse,
             fine,
+            decoupling,
             restore_fine: params
                 .number("tpwrf")
                 .or_else(|| params.number("tpwrm"))
@@ -81,6 +117,21 @@ impl Wet4 {
         observe_power: f64,
     ) -> Result<()> {
         let amplitude_word = |power| (power * (65535.0 / 4095.0)) as u32;
+        let waveform = if let Some(decoupling) = &self.decoupling {
+            events.extend([
+                Event::CarrierOffset {
+                    channel: 1,
+                    offset: decoupling.offset,
+                },
+                Event::CoarsePower {
+                    channel: 1,
+                    power: decoupling.power,
+                },
+            ]);
+            Some(patterns.decoupling(1, runtime, &decoupling.shape, decoupling.time_base)?)
+        } else {
+            None
+        };
         events.push(Event::CoarsePower {
             channel: 0,
             power: self.coarse,
@@ -91,23 +142,62 @@ impl Wet4 {
                 .enumerate()
         {
             let shape = patterns.playback(0, runtime, &self.shape, self.width)?;
-            events.extend([
-                Event::FinePower(amplitude_word(amplitude * self.fine)),
-                Event::Pulse {
-                    channel: 0,
-                    width: shape.ticks,
-                    before: delay_ticks(20e-6),
-                    after: delay_ticks(10e-6),
-                    phase: PHASE_ZERO + u32::from(index > 0),
-                    table: None,
-                    shape: Some(shape),
-                },
-            ]);
+            events.push(Event::FinePower(amplitude_word(amplitude * self.fine)));
+            if let Some(waveform) = waveform {
+                events.extend([
+                    Event::AmplifierBlank {
+                        channel: 1,
+                        blank: false,
+                    },
+                    Event::TransmitGate {
+                        channel: 1,
+                        on: true,
+                    },
+                    Event::ProgramStart {
+                        channel: 1,
+                        waveform,
+                    },
+                ]);
+            }
+            events.push(Event::Pulse {
+                channel: 0,
+                width: shape.ticks,
+                before: delay_ticks(20e-6),
+                after: delay_ticks(10e-6),
+                phase: PHASE_ZERO + u32::from(index > 0),
+                table: None,
+                shape: Some(shape),
+            });
+            if waveform.is_some() {
+                events.extend([
+                    Event::ProgramStop(1),
+                    Event::TransmitGate {
+                        channel: 1,
+                        on: false,
+                    },
+                    Event::AmplifierBlank {
+                        channel: 1,
+                        blank: true,
+                    },
+                ]);
+            }
             events.extend(
                 Gradient::rectangular(self.gradient_level / divisor, self.gradient_time)?
                     .map(Event::Gradient),
             );
             events.push(Event::Delay(delay_ticks(self.settle)));
+        }
+        if let Some(decoupling) = &self.decoupling {
+            events.extend([
+                Event::CarrierOffset {
+                    channel: 1,
+                    offset: decoupling.restore_offset,
+                },
+                Event::CoarsePower {
+                    channel: 1,
+                    power: decoupling.restore_power,
+                },
+            ]);
         }
         events.extend([
             Event::CoarsePower {

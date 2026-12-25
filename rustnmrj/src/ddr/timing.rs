@@ -276,7 +276,7 @@ impl Program {
             .context("Missing 400-MR observe scan code")?;
         let [waveforms, _] = patterns.into_records();
         observe.splice(start..start, waveforms);
-        if let Some(solid) = &elements[0].solid {
+        if let Some(pattern) = elements[0].solid.as_ref().and_then(solids::Onepul::pattern) {
             let decoupler = program
                 .controllers
                 .get_mut("rf2")
@@ -285,7 +285,7 @@ impl Program {
                 .iter()
                 .position(|record| (record.kind, record.number) == (2, 1))
                 .context("Missing 400-MR decoupler scan code")?;
-            decoupler.insert(start, solid.pattern());
+            decoupler.insert(start, pattern);
         }
         program.procpar = bytes;
         program.elements = count;
@@ -900,6 +900,11 @@ mod tests {
             "psglib/hostprog2d.c",
             "psglib/hostloadtable.c",
             "psglib/hostpairtab.c",
+            "psglib/hostgates.c",
+            "psglib/hostpbox.c",
+            "shapelib/MRSaved.RF",
+            "shapelib/MRCarbon.RF",
+            "shapelib/MRSavedDec.DEC",
             "tablib/MRReadback",
             "psglib/hostspinlock.c",
             "psglib/hostrtacq.c",
@@ -928,6 +933,24 @@ mod tests {
             "400mr-ghsqcad-edit.par",
             "400mr-homo2dj.par",
             "400mr-hetero2dj.par",
+            "400mr-onepulcpm-0.par",
+            "400mr-onepulcpm-1.par",
+            "400mr-onepulcpm-2.par",
+            "400mr-tancpxcpm-0.par",
+            "400mr-tancpxcpm-1.par",
+            "400mr-tancpxcpm-2.par",
+            "400mr-gdqcosy.par",
+            "400mr-gdqcosy-prep.par",
+            "400mr-gdqcosy-wetc13.par",
+            "400mr-hmqc-wetc13.par",
+            "400mr-gdqcosy-pfg.par",
+            "400mr-ghmbcad.par",
+            "400mr-cpinad2d-tppm.par",
+            "400mr-cpinad2d-spinal.par",
+            "400mr-hetcorlgcp2d.par",
+            "400mr-hetcorlgcp2d-lg-fr.par",
+            "400mr-hetcorlgcp2d-lg-to.par",
+            "400mr-onepulcpm-offset.par",
             "400mr-hmqc.par",
             "400mr-hmqc-bird.par",
             "400mr-hmqc-wet.par",
@@ -996,6 +1019,8 @@ mod tests {
                     "400mr-hosttable.par",
                     "400mr-hostloadtable.par",
                     "400mr-hostpairtab.par",
+                    "400mr-hostgates.par",
+                    "400mr-hostpbox.par",
                     "400mr-hosttabmath.par",
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
@@ -1028,7 +1053,11 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{case}: {error:#}"));
             let original = Program::open(&folder).unwrap();
             for (node, records) in original.controllers {
-                assert_eq!(records.len(), native.controllers[&node].len());
+                assert_eq!(
+                    records.len(),
+                    native.controllers[&node].len(),
+                    "{case} {node} record count"
+                );
                 for (expected, actual) in records.iter().zip(&native.controllers[&node]) {
                     let prefix = format!("{case} {node} {}:{}", expected.kind, expected.number);
                     let mut expected_bytes = expected.bytes.clone();
@@ -1071,6 +1100,21 @@ mod tests {
                 "presaturation satpwr",
             ),
             ("400mr-hetcor.par", "aHfslg", 4096.0, "HETCOR aHfslg"),
+            ("400mr-onepulcpm-2.par", "aHcpm", 4096.0, "solids aHcpm"),
+            (
+                "400mr-tancpxcpm-2.par",
+                "decmode",
+                1.5,
+                "decmode must be a whole number",
+            ),
+            (
+                "400mr-hetcorlgcp2d-lg-fr.par",
+                "ofHX",
+                50_001.0,
+                "solids ofHX",
+            ),
+            ("400mr-gdqcosy.par", "gstab2", -0.1, "gDQCOSY gstab2"),
+            ("400mr-gdqcosy-wetc13.par", "dpwrwet", 64.0, "WET dpwrwet"),
             ("400mr-onepulhrr.par", "aHrr", 4096.0, "solids aHrr"),
             ("400mr-onepult1rho.par", "aXlock", 4096.0, "solids aXlock"),
             ("400mr-tancpxt1rho.par", "aXlock", 4096.0, "solids aXlock"),
@@ -1388,6 +1432,53 @@ mod tests {
             .err()
             .expect("invalid conditional must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_receiver_and_spare_lines_require_safe_rf_transitions() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostgates.c",
+        ] {
+            let destination = site.path().join(file);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), destination).unwrap();
+        }
+        let source = site.path().join("psglib/hostgates.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (old, new, diagnostic) in [
+            ("    sp1off();", "", "Clear the 400-MR RF spare lines"),
+            (
+                "    rcvroff();",
+                "    rcvron();",
+                "Use rcvroff before pulsing RF1",
+            ),
+            (
+                "    sp1on();",
+                "    splineon(7);",
+                "400-MR has six RF spare lines",
+            ),
+        ] {
+            let edited = original.replacen(old, new, 1);
+            assert_ne!(edited, original);
+            std::fs::write(&source, edited).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostgates.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid receiver or spare-line commands must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
         }
     }
 
