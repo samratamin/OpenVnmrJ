@@ -250,3 +250,8 @@ capacity reply and requires the host to retry the query before download.
   constant-amplitude phase ramps on both RF channels, including zero
   offsets and a zero first contact time. They use six FIDs and check
   the saved indirect timing and abort.
+- `400mr-grad_rec.par`, `400mr-grad_profile.par`, and
+  `400mr-onepulhspl.par` compare recovery, echo with a held acquisition
+  gradient, and homospoil. The companion cases verify signed gradient
+  amplitudes and CW or off decoupling. The fixtures use the original
+  low-power PFG and a 512-point FID.

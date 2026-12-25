@@ -833,7 +833,7 @@ fn emit_phase_code(fifo: &mut Fifo, words: &[u32]) {
     fifo.code.extend_from_slice(words);
 }
 
-fn set_gradient(fifo: &mut Fifo, amplitude: u32) {
+pub(super) fn set_gradient(fifo: &mut Fifo, amplitude: u32) {
     const Z_SCALE: u32 = 0x1c00_4000;
     const SET_Z: u32 = 0xacd0_0156;
     const Z_AMPLITUDE: u32 = 0x1000_0000;

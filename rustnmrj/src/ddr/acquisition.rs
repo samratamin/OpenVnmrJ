@@ -109,6 +109,12 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-grad_rec.par", 1),
+    ("400mr-grad_rec-off.par", 1),
+    ("400mr-grad_profile.par", 1),
+    ("400mr-grad_profile-cw.par", 1),
+    ("400mr-onepulhspl.par", 1),
+    ("400mr-onepulhspl-cw.par", 1),
     ("400mr-lgcp2d.par", 6),
     ("400mr-lgcp2d-zero.par", 6),
     ("400mr-wiselgcp2d.par", 6),
@@ -1529,9 +1535,20 @@ mod tests {
                 (0, ConsoleFamily::Mr, true, case),
             ]
         });
+        let selection = std::env::var("RUSTNMRJ_DDS_CASE").ok();
+        let selection = selection.as_ref().map(|selection| {
+            selection
+                .strip_suffix(":abort")
+                .map_or((selection.as_str(), false), |name| (name, true))
+        });
+        let mut tested = 0;
         for (domain, family, abort, fixture_name) in
             fixtures.into_iter().chain(solids).chain(with_c)
         {
+            if selection.is_some_and(|case| case != (fixture_name, abort)) {
+                continue;
+            }
+            tested += 1;
             let solid_elements = SOLIDS_FIXTURES
                 .iter()
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
@@ -1679,6 +1696,12 @@ mod tests {
                     | "400mr-onepult1rho.par"
                     | "400mr-tancpxt1rho.par"
                     | "400mr-tancpht1rho.par" => (1024, 3),
+                    "400mr-grad_rec.par"
+                    | "400mr-grad_rec-off.par"
+                    | "400mr-grad_profile.par"
+                    | "400mr-grad_profile-cw.par"
+                    | "400mr-onepulhspl.par"
+                    | "400mr-onepulhspl-cw.par" => (512, 1),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, solid_elements.unwrap_or(1) as i32),
                 };
@@ -2165,6 +2188,7 @@ mod tests {
                 assert!(spectrum.f2.count >= 64);
             }
         }
+        assert!(tested > 0, "No DDS simulator case matched {selection:?}");
     }
 
     #[test]

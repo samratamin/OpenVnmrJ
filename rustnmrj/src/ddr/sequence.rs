@@ -369,7 +369,7 @@ pub(super) struct Gradient {
 }
 
 impl Gradient {
-    fn rectangular(amplitude: f64, duration: f64) -> Result<Option<Self>> {
+    pub(super) fn rectangular(amplitude: f64, duration: f64) -> Result<Option<Self>> {
         ensure!(
             (0.0..=1.0).contains(&duration),
             "Invalid 400-MR z-gradient duration {duration}"
@@ -383,7 +383,7 @@ impl Gradient {
         }))
     }
 
-    fn encode(amplitude: f64) -> Result<u32> {
+    pub(super) fn encode(amplitude: f64) -> Result<u32> {
         ensure!(
             (-2047.5..=2047.5).contains(&amplitude),
             "400-MR low-power PFG amplitude {amplitude} exceeds ±2047 DAC"
@@ -422,11 +422,12 @@ impl Element {
     }
 
     pub fn activates_gradient(&self) -> bool {
-        Event::any(&self.events, &|event| match event {
-            Event::Gradient(gradient) => gradient.amplitude != 0,
-            Event::GradientLevel(amplitude) => *amplitude != 0,
-            _ => false,
-        })
+        self.solid.as_ref().is_some_and(Onepul::activates_gradient)
+            || Event::any(&self.events, &|event| match event {
+                Event::Gradient(gradient) => gradient.amplitude != 0,
+                Event::GradientLevel(amplitude) => *amplitude != 0,
+                _ => false,
+            })
     }
 
     pub fn has_explicit_acquisition(&self) -> bool {
@@ -442,9 +443,10 @@ impl Element {
     }
 
     pub fn uses_gradient(&self) -> bool {
-        Event::any(&self.events, &|event| {
-            matches!(event, Event::Gradient(_) | Event::GradientLevel(_))
-        })
+        self.solid.as_ref().is_some_and(Onepul::uses_gradient)
+            || Event::any(&self.events, &|event| {
+                matches!(event, Event::Gradient(_) | Event::GradientLevel(_))
+            })
     }
 }
 
@@ -579,6 +581,7 @@ impl Sequence {
                 | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp"
                 | "rotorsynctest",
             ) => Ok(Self::Onepul),
+            Some(name) if solids::is_gradient_experiment(name) => Ok(Self::Onepul),
             Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
                 None,

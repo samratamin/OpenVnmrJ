@@ -311,6 +311,9 @@ in the new acquisition's parameter copy.
   inputs with transmit gates off. `trapdor1d`
   uses the saved RF2 irradiation window and supports the original carbon
   observe mapping and H1 observe with a quadrupolar nucleus on RF2.
+  `grad_rec`, `grad_profile`, and `onepulhspl` use the saved z-gradient
+  level, recovery, and acquisition timings with the calibrated low-power
+  PFG. The gradient profile checks the original 10 ms acquisition limit.
   RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected
   by the saved `Hseq`. Use `wft2da` for paired quadrature or
   `wft2d(1,0,0,1)` with a saved `phase=0` whole echo. The `mqf1shear`,

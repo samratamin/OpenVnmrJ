@@ -17,6 +17,13 @@ mod cpmg;
 pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
+#[path = "solids/gradients.rs"]
+mod gradients;
+
+pub(super) fn is_gradient_experiment(name: &str) -> bool {
+    gradients::NAMES.contains(&name)
+}
+
 #[path = "solids/spin.rs"]
 mod spin;
 use decoupling::Decoupler;
@@ -250,6 +257,7 @@ pub(super) struct Onepul {
     diagnostic: Option<diagnostics::Diagnostic>,
     lg_tilt: Option<u64>,
     lg_evolution: Option<lgcp::Evolution>,
+    gradient: Option<gradients::Experiment>,
 }
 
 enum AcquisitionDecoupling {
@@ -435,7 +443,7 @@ impl Onepul {
                 && !params.is_active("rof3"),
             "400-MR solids requires a supported observe nucleus, proton decoupling, and standard receiver gating"
         );
-        let bounded = |name, min, max| -> Result<f64> {
+        let bounded = |name: &str, min, max| -> Result<f64> {
             let number = params
                 .number(name)
                 .with_context(|| format!("Missing solids parameter {name}"))?;
@@ -445,10 +453,11 @@ impl Onepul {
             );
             Ok(number)
         };
-        let microseconds = |name, min, max| bounded(name, min, max).map(|value| value * 1e-6);
-        let power =
-            |name| bounded(name, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
-        let seconds = |name, min, max| {
+        let microseconds = |name: &str, min, max| bounded(name, min, max).map(|value| value * 1e-6);
+        let power = |name: &str| {
+            bounded(name, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32)
+        };
+        let seconds = |name: &str, min, max| {
             if params.is_pulse(name) {
                 microseconds(name, min * 1e6, max * 1e6)
             } else {
@@ -457,9 +466,14 @@ impl Onepul {
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
+        let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
-        } else if quadrupolar_sequence || cpmg_sequence || sequence == Some("spsmall") {
+        } else if quadrupolar_sequence
+            || cpmg_sequence
+            || sequence == Some("spsmall")
+            || gradient_name.is_some()
+        {
             qmas::decoupling(params)?
         } else if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
@@ -529,6 +543,21 @@ impl Onepul {
                 tx += sampling;
             }
         }
+        let gradient = gradient_name
+            .map(|name| {
+                let (gradient, active, idle) = gradients::Experiment::read(
+                    name,
+                    bounded,
+                    seconds,
+                    power,
+                    receiver_delay + acquisition_delay + acquisition,
+                    !matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)),
+                )?;
+                tx += active;
+                off += idle;
+                Ok::<_, anyhow::Error>(gradient)
+            })
+            .transpose()?;
         let quadrupolar = if quadrupolar_sequence {
             let (evolution, maximum, _, quadrature) = indirect.unwrap_or((0.0, 0.0, 0, false));
             let enabled = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
@@ -932,7 +961,18 @@ impl Onepul {
             diagnostic,
             lg_tilt,
             lg_evolution,
+            gradient,
         })
+    }
+
+    pub fn uses_gradient(&self) -> bool {
+        self.gradient.is_some()
+    }
+
+    pub fn activates_gradient(&self) -> bool {
+        self.gradient
+            .as_ref()
+            .is_some_and(gradients::Experiment::activates_gradient)
     }
 
     pub fn uses_decoupler(&self) -> bool {
@@ -962,6 +1002,10 @@ impl Onepul {
             + trigger_time
             + self.observe_width
             + self.lg_tilt.unwrap_or(0)
+            + self
+                .gradient
+                .as_ref()
+                .map_or(0, gradients::Experiment::ticks)
             + self.lg_evolution.as_ref().map_or(0, lgcp::Evolution::ticks)
             + self.diagnostic.as_ref().map_or(0, |diagnostic| {
                 diagnostic.estimated_ticks(self.observe_width)
@@ -1111,7 +1155,8 @@ impl Onepul {
             self.cpmg.is_none()
                 && self.diagnostic.is_none()
                 && self.lg_tilt.is_none()
-                && self.lg_evolution.is_none(),
+                && self.lg_evolution.is_none()
+                && self.gradient.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1174,6 +1219,11 @@ impl Onepul {
         if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(experiment) = &self.gradient {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(experiment) = &self.lg_evolution {
             experiment.emit(self, &mut fifo, node, receive)?;
@@ -1688,12 +1738,17 @@ impl Onepul {
     }
 
     fn observe_acquire(&self, fifo: &mut Fifo) {
+        self.observe_sampling(fifo);
+        fifo.pending.push(0x0802_9029);
+    }
+
+    fn observe_sampling(&self, fifo: &mut Fifo) {
         fifo.pending.push(0x0802_f000);
         fifo.delay(self.receiver_delay);
         fifo.pending.extend([0x0802_f000, 0x0801_0000]);
         fifo.delay(self.acquisition_delay);
         fifo.delay(self.acquisition);
-        fifo.pending.extend([0x0801_0010, 0x0802_9029]);
+        fifo.pending.push(0x0801_0010);
     }
 
     fn hard_pulse(&self, fifo: &mut Fifo, width: u64, blank: u32) {

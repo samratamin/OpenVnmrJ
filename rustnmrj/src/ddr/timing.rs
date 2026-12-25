@@ -118,6 +118,10 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "pwHspinal"
                 | "phHspinal"
                 | "phfX90"
+                | "gaZgrad"
+                | "gpwZgrad"
+                | "gtZgrad"
+                | "t1Gz"
                 | "periods"
                 | "xperiods"
         )
@@ -1246,6 +1250,14 @@ mod tests {
             ),
             ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
             ("400mr-lgcp.par", "pwHtilt", 101.0, "solids pwHtilt"),
+            (
+                "400mr-grad_profile.par",
+                "sw",
+                20_000.0,
+                "gradient during acquisition",
+            ),
+            ("400mr-grad_rec.par", "gaZgrad", 3000.0, "solids gaZgrad"),
+            ("400mr-onepulhspl.par", "gzlvl1", -3000.0, "solids gzlvl1"),
             ("400mr-lgcp2d.par", "ofHlg", 200_001.0, "lgcp2d ofHlg"),
             ("400mr-lgcp2d.par", "sw1", 10.0, "lgcp2d contact waveform"),
             ("400mr-wiselgcp2d.par", "aXtppm", 4096.0, "WISE aXtppm"),
