@@ -48,6 +48,7 @@ HOST("acquire") void psg_acquire(double points, double dwell);
 HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
 HOST("fine_power") void psg_fine_power(int channel, double amplitude);
+HOST("variable_fine_power") void psg_variable_fine_power(int channel, int register_number);
 HOST("coarse_power") void psg_coarse_power(int channel, double power);
 HOST("carrier_offset") void psg_carrier_offset(int channel, double offset);
 HOST("amplifier_blank") void psg_amplifier_blank(int channel, int blank);
@@ -469,6 +470,11 @@ void delay(double seconds) { psg_delay(seconds); }
 void hsdelay(double seconds) { delay(seconds); }
 void obspwrf(double amplitude) { psg_fine_power(0, amplitude); }
 void decpwrf(double amplitude) { psg_fine_power(1, amplitude); }
+void vobspwrf(codeint amplitude) { psg_variable_fine_power(0, amplitude); }
+void vdecpwrf(codeint amplitude) { psg_variable_fine_power(1, amplitude); }
+/* The 400-MR keeps its factory increment when NVPSG sets these values. */
+void vobspwrfstepsize(double step) { (void)step; }
+void vdecpwrfstepsize(double step) { (void)step; }
 void obspower(double power) { psg_coarse_power(0, power); }
 void decpower(double power) { psg_coarse_power(1, power); }
 void obsoffset(double offset) { psg_carrier_offset(0, offset); }

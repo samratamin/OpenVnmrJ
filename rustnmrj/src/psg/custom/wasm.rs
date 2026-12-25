@@ -279,6 +279,7 @@ impl Program {
         linker.func_wrap("psg", "table_element", table_element)?;
         linker.func_wrap("psg", "delay", delay)?;
         linker.func_wrap("psg", "fine_power", fine_power)?;
+        linker.func_wrap("psg", "variable_fine_power", variable_fine_power)?;
         linker.func_wrap("psg", "coarse_power", coarse_power)?;
         linker.func_wrap("psg", "carrier_offset", carrier_offset)?;
         linker.func_wrap("psg", "amplifier_blank", amplifier_blank)?;
@@ -328,6 +329,8 @@ struct ActiveLoop {
     may_skip: bool,
     initialized: BTreeSet<i32>,
     protected: BTreeSet<i32>,
+    fine_power_reads: BTreeSet<i32>,
+    table_writes: BTreeSet<i32>,
 }
 
 struct State<'a> {
@@ -551,10 +554,11 @@ fn table_element(
     table.index = index as u32;
     let mut words = table.write(name, scope);
     words.extend([TASSIGN, name, index as u32, destination as u32]);
-    if state.hardware_loops.is_empty() {
-        let lo = table.phases.iter().copied().min().unwrap_or_default();
-        let hi = table.phases.iter().copied().max().unwrap_or_default();
-        state.registers.insert(destination, Bounds(lo, hi));
+    let lo = table.phases.iter().copied().min().unwrap_or_default();
+    let hi = table.phases.iter().copied().max().unwrap_or_default();
+    state.registers.insert(destination, Bounds(lo, hi));
+    for frame in &mut state.hardware_loops {
+        frame.table_writes.insert(destination);
     }
     state.receiver_modified |= destination == 13;
     state.active_phases.insert(destination);
@@ -563,6 +567,15 @@ fn table_element(
 
 impl State<'_> {
     fn check_loop_write(&self, register: i32) -> Result<(), Error> {
+        if self
+            .hardware_loops
+            .iter()
+            .any(|frame| frame.fine_power_reads.contains(&register))
+        {
+            return Err(Error::new(
+                "400-MR C PSG cannot change a fine-power register after using it in its hardware loop",
+            ));
+        }
         if self.hardware_loops.iter().any(|frame| {
             register == frame.count
                 || register == frame.counter
@@ -828,6 +841,8 @@ fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Re
         may_skip: repetitions[0] == 0,
         initialized: state.active_phases.clone(),
         protected: BTreeSet::new(),
+        fine_power_reads: BTreeSet::new(),
+        table_writes: BTreeSet::new(),
     });
     state.active_phases.insert(counter);
     state
@@ -851,6 +866,11 @@ fn loop_end(mut caller: Caller<'_, State<'_>>, counter: i32) -> Result<(), Error
         return Err(Error::new("Mismatched C PSG hardware loop end"));
     };
     state.registers.remove(&counter);
+    // Bounds derived from a table load inside the loop describe that load.
+    // The runtime loop may skip it or update its destination again.
+    for register in frame.table_writes {
+        state.registers.remove(&register);
+    }
     if frame.may_skip {
         state
             .active_phases
@@ -1127,6 +1147,28 @@ fn fine_power(
         _ => return Err(Error::new("Invalid 400-MR RF channel")),
     };
     caller.data_mut().emit(event)
+}
+
+fn variable_fine_power(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    register: i32,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    let state = caller.data_mut();
+    let Bounds(minimum, maximum) = state.bounds(register);
+    if minimum < 0 || maximum > 4095 {
+        return Err(Error::new(
+            "400-MR real-time fine power requires a proven register range of 0–4095",
+        ));
+    }
+    for frame in &mut state.hardware_loops {
+        frame.fine_power_reads.insert(register);
+    }
+    state.emit(Event::VariableFinePower {
+        channel,
+        register: register as u32,
+    })
 }
 
 fn coarse_power(mut caller: Caller<'_, State<'_>>, channel: i32, power: f64) -> Result<(), Error> {

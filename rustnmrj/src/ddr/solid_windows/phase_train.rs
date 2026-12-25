@@ -796,7 +796,10 @@ impl WindowedPhaseTrain {
             fine_phase(step_phase),
         ]);
         if sam {
-            steps_body.push(Event::VariableFinePower(amplitude_register));
+            steps_body.push(Event::VariableFinePower {
+                channel: 0,
+                register: amplitude_register,
+            });
         }
         steps_body.push(Event::Delay(self.step));
         cycle.extend([

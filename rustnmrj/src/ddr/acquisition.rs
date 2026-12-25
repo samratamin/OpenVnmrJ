@@ -1599,6 +1599,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostvdelay.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostnestedacq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostnestedacq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostvartxpower.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostvartxpower.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdecshape.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthwloop.par"),
@@ -1644,6 +1646,7 @@ mod tests {
                         "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
+                            | "400mr-hostvartxpower.par"
                             | "400mr-tancpxtoss.par"
                             | "400mr-hostphases.par"
                             | "400mr-hoststep.par"
@@ -1727,6 +1730,7 @@ mod tests {
                     | "400mr-hostvdelay.par"
                     | "400mr-hostrepeatacq.par"
                     | "400mr-hostnestedacq.par"
+                    | "400mr-hostvartxpower.par"
                     | "400mr-hostrepeatacq-off.par"
                     | "400mr-hostdseq-spinal.par"
                     | "400mr-hostdseq-cw.par"

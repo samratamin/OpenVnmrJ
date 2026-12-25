@@ -317,3 +317,5 @@ capacity reply and requires the host to retry the query before download.
 - The C7 INADEQUATE windowed PMLG cases compare three waveform
   downloads and all six controller timelines, including zero initial
   evolution and compensation for a negative C7 offset.
+- `400mr-hostvartxpower.par` compares loop-controlled fine-power
+  registers on both RF channels and the 400-MR factory step coefficient.

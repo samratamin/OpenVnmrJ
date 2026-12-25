@@ -93,6 +93,10 @@ pub(crate) enum Event {
     Delay(f64),
     ObserveFinePower(f64),
     DecouplerFinePower(f64),
+    VariableFinePower {
+        channel: usize,
+        register: u32,
+    },
     CoarsePower {
         channel: usize,
         power: f64,
@@ -961,6 +965,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::TransmitGate { .. }
             | Event::GradientLevel(_)
             | Event::DecouplerFinePower(_)
+            | Event::VariableFinePower { .. }
             | Event::CoarsePower { .. }
             | Event::ReceiverGate(_)
             | Event::SpareLine { .. }

@@ -970,6 +970,7 @@ mod tests {
             "psglib/hostdseq.c",
             "psglib/hostrepeatacq.c",
             "psglib/hostnestedacq.c",
+            "psglib/hostvartxpower.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1102,6 +1103,7 @@ mod tests {
                     "400mr-hostrepeatacq.par",
                     "400mr-hostrepeatacq-off.par",
                     "400mr-hostnestedacq.par",
+                    "400mr-hostvartxpower.par",
                     "400mr-hostdseq-spinal.par",
                     "400mr-hostdseq-cw.par",
                     "400mr-hostdseq-off.par",
@@ -1283,6 +1285,56 @@ mod tests {
             )
             .err()
             .expect("invalid acquisition loop must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_real_time_rf_power_requires_bounded_values_on_every_iteration() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostvartxpower.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostvartxpower.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (find, replace, expected) in [
+            (
+                "1460, 1800",
+                "4096, 1800",
+                "proven register range of 0–4095",
+            ),
+            ("370, 480", "-1, 480", "proven register range of 0–4095"),
+            (
+                "vdecpwrf(v4);",
+                "vdecpwrf(v4); incr(v4);",
+                "cannot change a fine-power register after using it",
+            ),
+            (
+                "endloop(v2);",
+                "endloop(v2); vobspwrf(v3);",
+                "proven register range of 0–4095",
+            ),
+        ] {
+            std::fs::write(&source, original.replace(find, replace)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostvartxpower.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("unsafe real-time fine power must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }

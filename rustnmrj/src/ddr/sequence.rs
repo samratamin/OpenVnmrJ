@@ -175,7 +175,10 @@ pub(super) enum Event {
         phase: u32,
     },
     FinePower(u32),
-    VariableFinePower(u32),
+    VariableFinePower {
+        channel: usize,
+        register: u32,
+    },
     DecFinePower(u32),
     CoarsePower {
         channel: usize,
@@ -439,6 +442,7 @@ impl Element {
                     Event::Spinlock { channel: 1, .. }
                         | Event::CarrierOffset { channel: 1, .. }
                         | Event::AmplifierBlank { channel: 1, .. }
+                        | Event::VariableFinePower { channel: 1, .. }
                 )
             })
     }
@@ -537,7 +541,7 @@ impl Event {
             | Self::AmplifierBlank { .. } => 0,
             Self::CarrierOffset { .. } => super::startup::OFFSET_TICKS,
             Self::FinePower(_)
-            | Self::VariableFinePower(_)
+            | Self::VariableFinePower { .. }
             | Self::DecFinePower(_)
             | Self::PhaseCode(_)
             | Self::GradientLevel(_) => 0,
@@ -574,7 +578,7 @@ impl Event {
                 | Self::WindowPulse { .. }
                 | Self::VariableDelay { .. }
                 | Self::ExternalGate(_)
-                | Self::VariableFinePower(_)
+                | Self::VariableFinePower { .. }
                 | Self::ReceiverGate { .. }
                 | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
@@ -1233,6 +1237,7 @@ impl Custom {
                             custom::Event::Pulse { channel: 0, .. }
                                 | custom::Event::SetPhase { channel: 0, .. }
                                 | custom::Event::ObserveFinePower(_)
+                                | custom::Event::VariableFinePower { channel: 0, .. }
                                 | custom::Event::CoarsePower { channel: 0, .. }
                         ),
                     "400-MR explicit acquisition requires rcvroff before RF1 operations between receiver windows"
@@ -1758,6 +1763,14 @@ impl Custom {
                         acquisition.between_windows = true;
                     }
                     events.push(Event::Delay(ticks));
+                }
+                custom::Event::VariableFinePower { channel, register } => {
+                    ensure!(
+                        !programmed[channel],
+                        "400-MR real-time fine power requires RF{} outside programmable decoupling",
+                        channel + 1
+                    );
+                    events.push(Event::VariableFinePower { channel, register });
                 }
                 custom::Event::ObserveFinePower(value) if !programmed[0] => {
                     events.push(Event::FinePower(nf(value)?))
