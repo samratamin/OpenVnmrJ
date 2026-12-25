@@ -1611,6 +1611,63 @@ mod tests {
         assert!(dataset.is_none());
     }
 
+    #[test]
+    fn mercury_cosy_compiles_acquires_and_aborts_without_a_bundle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury/native");
+        for (name, abort) in [
+            ("cosy-indirect.par", false),
+            ("cosy-explicit.par", true),
+            ("cosy-carbon.par", false),
+        ] {
+            let fixture = root.join(name);
+            let program = Program::from_experiment(
+                ConsoleFamily::Mercury,
+                &fixture.join("procpar"),
+                &root,
+                &root.join("global"),
+                BTreeMap::new(),
+                [],
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+            assert_eq!(
+                program.acodes.len(),
+                expected.acodes.len(),
+                "{name}: FID count"
+            );
+            assert_eq!(program.rtpars, expected.rtpars, "{name}: RTparams");
+            assert_eq!(program.tables, expected.tables, "{name}: phase tables");
+            for (element, (native, original)) in
+                program.acodes.iter().zip(&expected.acodes).enumerate()
+            {
+                if let Some(offset) = native.iter().zip(original).position(|(a, b)| a != b) {
+                    let start = offset.saturating_sub(8) & !1;
+                    let end = (offset + 9).min(native.len()).min(original.len());
+                    panic!(
+                        "{name} FID {}: A-code byte {offset}, native {:02x?}, original {:02x?}",
+                        element + 1,
+                        &native[start..end],
+                        &original[start..end]
+                    );
+                }
+                assert_eq!(native.len(), original.len(), "{name}: A-code length");
+            }
+            let (_destination, dataset) = acquire_reference(program, expected, abort);
+            let dataset = dataset.unwrap();
+            assert_eq!(dataset.header.trace_count(), if abort { 1 } else { 3 });
+            assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+            if !abort {
+                let spectrum = crate::two_d::transform(
+                    &dataset,
+                    &dataset.params,
+                    &crate::two_d::Options::default(),
+                )
+                .unwrap();
+                assert!(spectrum.f1.count >= 3);
+            }
+        }
+    }
+
     fn acquire_reference(
         program: Program,
         expected: Program,

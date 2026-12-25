@@ -22,3 +22,10 @@ synthesizers, including a two-pulse experiment with fine-power calibration.
 The precision fixture retains the saved `dp='n'`. The original KPSG still
 requests 32-bit samples, and the workstation archives the Mercury FID
 with its actual `dp='y'` layout.
+
+The `cosy-*.par` captures were compiled with the original `src/kpsglib/COSY.c`.
+They exercise a three-point indirect dimension, the saved COSY-45, COSY-90,
+and COSY-135 pulse multipliers, high and low observation bands, the initial
+TPPI phase, and firmware lock interlocks across FIDs. The simulator compares
+all program blocks and tables, processes a complete archive, and preserves
+the first FID when the original firmware abort is acknowledged.

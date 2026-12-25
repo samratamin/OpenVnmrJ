@@ -586,9 +586,13 @@ the transfer is still in progress. Complete COSY and DQCOSY runs test native
 The Mercury-VX / Mercuryplus profile uses the original firmware TCP broker.
 Set **VNMR installation** to the site directory containing `conpar` and
 **VNMR globals** to the site's `global` file. Use **Test console heartbeat**
-to verify the broker connection. Open a calibrated `s2pul` and enter `go`
-for the verified 300 MHz, two-channel analog site with a single receiver.
-It supports H1 observation or direct C13 excitation with H1 in standby.
+to verify the broker connection. Open a calibrated `s2pul` or absolute-value
+`COSY` and enter `go` on the supported 300 MHz, two-channel analog site with a
+single receiver. Both sequences support H1 and direct C13 excitation. COSY
+reconstructs the saved `d2` axis from its first delay, `ni`, and `sw1`, and
+applies the original TPPI phase on each increment. The native COSY path
+supports the normal two-pulse experiment. Its optional preparation and
+solvent suppression are still pending.
 Mercury archives the 32-bit samples selected by its firmware. The compiler uses
 the saved RF power, carrier and pulse timings, receiver gain, and lock
 settings. Use `aa` to abort.

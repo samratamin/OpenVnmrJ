@@ -6,7 +6,7 @@
 
 use super::{CompiledPulse, bounded, integer, require_channel_power};
 use crate::fid::Parameters;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 const APBCOUT: u16 = 30;
 const AP_EVENT: u16 = 450;
@@ -25,8 +25,84 @@ const LOW_GATE: u16 = 0x10;
 const SET_PHASE: u16 = 51;
 const ZERO: u16 = 18;
 const RECEIVER_PHASE: u16 = 6;
+const V1: u16 = 22;
+const V2: u16 = 23;
+const V4: u16 = 25;
+const V10: u16 = 31;
+
+#[derive(Clone, Copy)]
+enum Sequence {
+    S2pul,
+    Cosy {
+        multiplier: f64,
+        sw1: f64,
+        increments: u16,
+    },
+}
+
+impl Sequence {
+    fn read(params: &Parameters) -> Result<Self> {
+        let array = params.text("array").unwrap_or_default().trim();
+        match params.text("seqfil") {
+            Some("s2pul") => {
+                ensure!(
+                    array.is_empty()
+                        && ["ni", "arraydim", "acqcycles"]
+                            .iter()
+                            .all(|name| params.number(name).unwrap_or(1.0) <= 1.0),
+                    "Mercury s2pul requires one FID"
+                );
+                Ok(Self::S2pul)
+            }
+            Some("COSY" | "cosy") => {
+                let increments = super::indirect_points(params)? as u16;
+                ensure!(
+                    matches!(array, "" | "d2")
+                        && params
+                            .values("d2")
+                            .is_some_and(|values| values.len() == 1
+                                || values.len() == usize::from(increments)),
+                    "Mercury COSY requires a single d2 axis"
+                );
+                ensure!(
+                    params.number("phase").unwrap_or(1.0) == 1.0,
+                    "Mercury COSY requires absolute-value phase=1"
+                );
+                for name in ["sspul", "satmode", "wet"] {
+                    ensure!(
+                        params.text(name).is_none_or(|flags| flags
+                            .bytes()
+                            .all(|flag| matches!(flag, b'n' | b'N'))),
+                        "Native Mercury COSY requires {name} off"
+                    );
+                }
+                Ok(Self::Cosy {
+                    multiplier: bounded(params, "cmult", 0.01, 2.0)?,
+                    sw1: bounded(params, "sw1", 1.0, 100_000.0)?,
+                    increments,
+                })
+            }
+            _ => bail!("Native Mercury PSG supports s2pul and absolute-value COSY"),
+        }
+    }
+
+    fn tppi_phase(self, d2: f64) -> u16 {
+        match self {
+            Self::S2pul => 0,
+            Self::Cosy { sw1, .. } => (2 * (((d2 * sw1 + 0.5) as u32) % 2)) as u16,
+        }
+    }
+
+    fn elements(self) -> u16 {
+        match self {
+            Self::S2pul => 1,
+            Self::Cosy { increments, .. } => increments,
+        }
+    }
+}
 
 struct Scan {
+    sequence: Sequence,
     points: u32,
     transients: u32,
     block: u16,
@@ -70,6 +146,7 @@ pub(super) fn compile(
 
 impl Scan {
     fn read(params: &Parameters, system: &Parameters, globals: &Parameters) -> Result<Self> {
+        let sequence = Sequence::read(params)?;
         for (name, value) in [
             ("rftype", "cc"),
             ("amptype", "aa"),
@@ -78,7 +155,7 @@ impl Scan {
         ] {
             ensure!(
                 system.text(name) == Some(value),
-                "Mercury native s2pul needs {name}='{value}'"
+                "Mercury native PSG needs {name}='{value}'"
             );
         }
         for (name, value) in [
@@ -90,7 +167,7 @@ impl Scan {
         ] {
             ensure!(
                 system.number(name) == Some(value),
-                "Mercury native s2pul needs {name}={value}"
+                "Mercury native PSG needs {name}={value}"
             );
         }
         ensure!(
@@ -102,10 +179,9 @@ impl Scan {
                     .is_some_and(|values| values == ["0", "0"])
                 && system.number("numrcvrs").unwrap_or(1.0) == 1.0
                 && globals.text("homdec").or_else(|| system.text("homdec")) == Some("y"),
-            "Mercury native s2pul requires the validated Mercury analog attenuators and single receiver"
+            "Mercury native PSG requires the validated Mercury analog attenuators and single receiver"
         );
         for (name, value) in [
-            ("seqfil", "s2pul"),
             ("dmm", "c"),
             ("dp", "y"),
             ("cp", "y"),
@@ -114,14 +190,14 @@ impl Scan {
         ] {
             ensure!(
                 params.text(name) == Some(value),
-                "Mercury native s2pul needs {name}='{value}'"
+                "Mercury native PSG needs {name}='{value}'"
             );
         }
         let observe_low = match (params.text("tn"), params.text("dn"), params.text("rfband")) {
             (Some("H1"), Some("H1" | "C13"), Some("hh")) => false,
             (Some("C13"), Some("H1"), Some("lh")) => true,
             _ => {
-                anyhow::bail!("Mercury s2pul requires H1 observe or C13 observe with H1 in standby")
+                anyhow::bail!("Mercury PSG requires H1 observe or C13 observe with H1 in standby")
             }
         };
         for name in ["dm", "hs", "alock", "wshim", "load"] {
@@ -129,29 +205,20 @@ impl Scan {
                 params
                     .text(name)
                     .is_none_or(|value| value.bytes().all(|flag| matches!(flag, b'n' | b'N'))),
-                "Mercury native s2pul requires {name} off"
+                "Mercury native PSG requires {name} off"
             );
         }
         ensure!(
-            [
-                "ni",
-                "ni2",
-                "ni3",
-                "nf",
-                "oversamp",
-                "arraydim",
-                "acqcycles"
-            ]
-            .iter()
-            .all(|name| params.number(name).unwrap_or(1.0) <= 1.0)
-                && params.text("array").is_none_or(str::is_empty)
+            ["ni2", "ni3", "nf", "oversamp"]
+                .iter()
+                .all(|name| params.number(name).unwrap_or(1.0) <= 1.0)
                 && params.number("ss").unwrap_or(0.0) == 0.0
                 && !params.is_active("spin")
                 && !params.is_active("temp")
                 && !globals.is_active("loc")
                 && globals.text("dsp").is_none_or(|setting| setting == "n")
                 && globals.text("auto").is_none_or(|setting| setting == "n"),
-            "Mercury native s2pul requires one FID with manual sample handling"
+            "Mercury native PSG requires single-receiver runs with manual sample handling"
         );
         let interlocks = params.text("interLocks").unwrap_or_default().as_bytes();
         let interlock = |index| match interlocks.get(index).map(u8::to_ascii_lowercase) {
@@ -197,11 +264,28 @@ impl Scan {
         }
         let d1 = bounded(params, "d1", 0.0, 16.0)?;
         let d2 = bounded(params, "d2", 0.0, 16.0)?;
-        let p1 = bounded(params, "p1", 0.0, 100.0)? * 1e-6;
         let pw = bounded(params, "pw", 0.3, 100.0)? * 1e-6;
+        let p1 = match sequence {
+            Sequence::S2pul => bounded(params, "p1", 0.0, 100.0)? * 1e-6,
+            Sequence::Cosy {
+                multiplier,
+                sw1,
+                increments,
+            } => {
+                ensure!(
+                    d2 + f64::from(increments - 1) / sw1 <= 16.0,
+                    "Mercury COSY indirect delay exceeds the timer range"
+                );
+                ensure!(
+                    pw * multiplier <= 100e-6,
+                    "Mercury COSY mixing pulse exceeds the calibrated width"
+                );
+                pw * multiplier
+            }
+        };
         ensure!(
             d1 + d2 >= 9.0 * (p1 + pw),
-            "Mercury s2pul exceeds 10% transmit duty cycle"
+            "Mercury PSG exceeds 10% transmit duty cycle"
         );
         let duration = |name| bounded(params, name, 0.0, 16.0);
         let fine = |name, fallback| {
@@ -214,14 +298,28 @@ impl Scan {
             }
             .map(|power| power as u16)
         };
+        let transients = integer(params, "nt", 1, i32::MAX as u32)?;
+        let block = if params.is_active("bs") {
+            integer(params, "bs", 0, 32767)? as u16
+        } else {
+            0
+        };
+        let uploads = if block == 0 {
+            1
+        } else {
+            transients.div_ceil(u32::from(block))
+        };
+        ensure!(
+            uploads
+                .checked_mul(u32::from(sequence.elements()))
+                .is_some_and(|buffers| buffers < u32::MAX),
+            "Mercury acquisition exceeds the firmware buffer count"
+        );
         Ok(Self {
+            sequence,
             points,
-            transients: integer(params, "nt", 1, i32::MAX as u32)?,
-            block: if params.is_active("bs") {
-                integer(params, "bs", 0, 32767)? as u16
-            } else {
-                0
-            },
+            transients,
+            block,
             gain: integer(params, "gain", 0, 60)? as u16,
             autogain,
             lock_interlock: interlock(0)?,
@@ -265,67 +363,18 @@ impl Scan {
     }
 
     fn emit(&self) -> CompiledPulse {
-        let mut code = Code::new();
-        let high_tuning = self.initialize(&mut code);
-        let dwell = ((1.0 / self.sw) * 10_000_000.0 - 2.0).round() as u16;
-        code.emit(201, &[20, 18, 56]);
-        code.emit(300, &[48, 18, 10, 19, 59, 18, 56, 127]);
-        code.emit(301, &[48, 41, 19, 59, 18, 49, 18]);
-        code.acquire(256, dwell);
-        code.emit(302, &[18, 10, 19, 59, 18, 56]);
-        code.emit(307, &[]);
-        code.emit(309, &[]);
-        let fid_start = code.address();
-        code.emit(300, &[0, 9, 10, 1, 2, 7, 8, 58]);
-        code.emit(201, &[20, 2, 59]);
-        let transient = code.address();
-        code.emit(221, &[43, 19, 0, 7]);
-        code.emit(201, &[22, 3, RECEIVER_PHASE]);
-        code.emit(301, &[0, 41, 1, 2, 7, 49, 4]);
-        code.emit(221, &[7, 18, 0, 23]);
-        code.emit(221, &[73, 18, 0, 17]);
-        code.emit(202, &[34, 2, 7, 56]);
-        code.emit(224, &[56, 18, 0, 5]);
-        code.emit(83, &[49]);
-        code.ap(&clear_dds());
-        code.ap(&rf_mode(
-            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
-        ));
-        code.ap(&self.modulator());
-        code.ap(&rf_mode(
-            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
-        ));
-        code.delay(2e-6);
-        code.transmit_off();
-        code.delay(self.d1);
-        code.transmit_off();
-        code.pulse(self.p1, ZERO, self.rof1, self.rof2, self.observe_low);
-        code.delay(self.d2);
-        code.transmit_off();
-        code.pulse(
-            self.pw,
-            RECEIVER_PHASE,
-            self.rof1,
-            self.rof2,
-            self.observe_low,
-        );
-        code.ap(&rf_mode(self.transmitter_mode()));
-        code.receiver_on();
-        code.emit(SET_PHASE, &[1 + u16::from(self.observe_low), 0, 3, ZERO]);
-        code.delay(self.alfa + 1.0 / (2.0 * self.fb));
-        code.receiver_on();
-        code.emit(44, &[RECEIVER_PHASE, 49]);
-        code.acquire(self.points, dwell);
-        code.emit(302, &[9, 10, 1, 2, 7, 8]);
-        code.emit(200, &[2, 3]);
-        code.emit(202, &[34, 3, 1, 3]);
-        code.emit(231, &[2, 1, 0, transient]);
-        code.emit(200, &[2, 4]);
-        code.emit(304, &[57, 45]);
-        code.emit(232, &[57, 18, 0, fid_start]);
-        code.emit(306, &[101]);
-        code.emit(303, &[53, 8, 1, 2]);
-        code.patch_fid_start(fid_start);
+        let count = self.sequence.elements();
+        let mut acodes = Vec::with_capacity(usize::from(count));
+        let mut d2 = self.d2;
+        let mut high_tuning = 0;
+        for element in 1..=count {
+            let (code, tuning) = self.emit_element(element, d2);
+            acodes.push(code);
+            high_tuning = tuning;
+            if let Sequence::Cosy { sw1, .. } = self.sequence {
+                d2 += 1.0 / sw1;
+            }
+        }
         let mut phase_tables = [(0x60, 0x20, 0x40, HIGH_RF), (0x0c, 0x04, 0x08, LOW_RF)];
         if self.observe_low {
             phase_tables.swap(0, 1);
@@ -354,33 +403,132 @@ impl Scan {
             })
             .collect();
         CompiledPulse {
-            acodes: vec![code.words.into_iter().flat_map(u16::to_be_bytes).collect()],
+            acodes,
             rtpars: self.real_time_table(),
             tables,
             waveform: None,
         }
     }
 
-    fn initialize(&self, code: &mut Code) -> u32 {
+    fn emit_element(&self, element: u16, d2: f64) -> (Vec<u8>, u32) {
+        let mut code = Code::new();
+        let high_tuning = self.initialize(&mut code, element, d2);
+        let dwell = ((1.0 / self.sw) * 10_000_000.0 - 2.0).round() as u16;
+        if element == 1 {
+            code.emit(201, &[20, 18, 56]);
+            code.emit(300, &[48, 18, 10, 19, 59, 18, 56, 127]);
+            code.emit(301, &[48, 41, 19, 59, 18, 49, 18]);
+            code.acquire(256, dwell);
+            code.emit(302, &[18, 10, 19, 59, 18, 56]);
+            code.emit(307, &[]);
+            code.emit(309, &[]);
+        }
+        let fid_start = code.address();
+        code.emit(300, &[0, 9, 10, 1, 2, 7, 8, 58]);
+        code.emit(201, &[20, 2, 59]);
+        let transient = code.address();
+        code.emit(221, &[43, 19, 0, 7]);
+        code.emit(201, &[22, 3, RECEIVER_PHASE]);
+        code.emit(301, &[0, 41, 1, 2, 7, 49, 4]);
+        code.emit(221, &[7, 18, 0, 23]);
+        code.emit(221, &[73, 18, 0, 17]);
+        code.emit(202, &[34, 2, 7, 56]);
+        code.emit(224, &[56, 18, 0, 5]);
+        code.emit(83, &[49]);
+        code.ap(&clear_dds());
+        code.ap(&rf_mode(
+            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
+        ));
+        if let Sequence::Cosy { .. } = self.sequence {
+            code.phase_table(&[0, 0, 1, 1, 2, 2, 3, 3], V1);
+            code.phase_table(&[0, 1, 3, 0, 2, 3, 1, 2], V2);
+            code.phase_table(&[0, 2, 1, 3, 2, 0, 3, 1], RECEIVER_PHASE);
+            code.emit(202, &[30, V1, V10, V1]);
+            code.emit(202, &[30, RECEIVER_PHASE, V10, RECEIVER_PHASE]);
+            code.emit(201, &[20, V1, V4]);
+        }
+        code.ap(&self.modulator());
+        code.ap(&rf_mode(
+            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
+        ));
+        code.delay(2e-6);
+        code.transmit_off();
+        match self.sequence {
+            Sequence::S2pul => {
+                code.delay(self.d1);
+                code.transmit_off();
+                code.pulse(self.p1, ZERO, self.rof1, self.rof2, self.observe_low);
+                code.delay(d2);
+                code.transmit_off();
+                code.pulse(
+                    self.pw,
+                    RECEIVER_PHASE,
+                    self.rof1,
+                    self.rof2,
+                    self.observe_low,
+                );
+            }
+            Sequence::Cosy { .. } => {
+                code.delay(50e-6);
+                code.delay(self.d1);
+                code.transmit_off();
+                code.pulse(self.pw, V1, self.rof1, self.rof1, self.observe_low);
+                code.delay(d2);
+                code.pulse(self.p1, V2, self.rof1, self.rof2, self.observe_low);
+                code.transmit_off();
+            }
+        }
+        code.ap(&rf_mode(self.transmitter_mode()));
+        code.receiver_on();
+        code.emit(SET_PHASE, &[1 + u16::from(self.observe_low), 0, 3, ZERO]);
+        code.delay(self.alfa + 1.0 / (2.0 * self.fb));
+        code.receiver_on();
+        code.emit(44, &[RECEIVER_PHASE, 49]);
+        code.acquire(self.points, dwell);
+        code.emit(302, &[9, 10, 1, 2, 7, 8]);
+        code.emit(200, &[2, 3]);
+        code.emit(202, &[34, 3, 1, 3]);
+        code.emit(231, &[2, 1, 0, transient]);
+        code.emit(200, &[2, 4]);
+        code.emit(304, &[57, 45]);
+        code.emit(232, &[57, 18, 0, fid_start]);
+        if element == self.sequence.elements() {
+            code.emit(306, &[101]);
+        }
+        code.emit(303, &[53, 8, 1, 2]);
+        code.patch_fid_start(fid_start);
+        (
+            code.words.into_iter().flat_map(u16::to_be_bytes).collect(),
+            high_tuning,
+        )
+    }
+
+    fn initialize(&self, code: &mut Code, element: u16, d2: f64) -> u32 {
+        let first = element == 1;
         let nt = split(self.transients);
         let mut rtinit = vec![
-            0, 0, 54, 0, 0, 55, 0, 1, 4, 0, 0, 2, 0, 0, 9, 0, 0, 3, 0, 0, 15, nt[0], nt[1], 1,
+            0, 0, 54, 0, 0, 55, 0, element, 4, 0, 0, 2, 0, 0, 9, 0, 0, 3, 0, 0, 15, nt[0], nt[1], 1,
         ];
-        if self.autogain.is_none() {
+        if !first || self.autogain.is_none() {
             rtinit.extend([0, self.gain, 47]);
         }
         rtinit.extend([0, 0, 8, 0, 0, 5]);
+        if matches!(self.sequence, Sequence::Cosy { .. }) {
+            rtinit.extend([0, self.sequence.tppi_phase(d2), V10]);
+        }
         code.emit(203, &rtinit);
-        let skip_init = code.address();
-        code.emit(232, &[60, 18, 0, 0]);
-        code.emit(93, &[1, 0]);
-        code.emit(91, &[0, 0]);
-        code.emit(90, &[41, 0, 46, 0]);
-        code.emit(92, &[0, 51, 9]);
-        code.emit(405, &[self.lock_power]);
-        code.emit(406, &[self.lock_gain]);
-        code.emit(414, &[9, self.z0 as u16]);
-        code.words[usize::from(skip_init) + 5] = code.address();
+        if first {
+            let skip_init = code.address();
+            code.emit(232, &[60, 18, 0, 0]);
+            code.emit(93, &[1, 0]);
+            code.emit(91, &[0, 0]);
+            code.emit(90, &[41, 0, 46, 0]);
+            code.emit(92, &[0, 51, 9]);
+            code.emit(405, &[self.lock_power]);
+            code.emit(406, &[self.lock_gain]);
+            code.emit(414, &[9, self.z0 as u16]);
+            code.words[usize::from(skip_init) + 5] = code.address();
+        }
 
         let filter = if self.fb > 3570.0 {
             137.5 - 262_500.0 / self.fb
@@ -417,30 +565,38 @@ impl Scan {
         code.emit(11, &[0, 0]);
         code.emit(18, &[0, 0]);
         code.emit(70, &[0x0a28, if self.observe_low { 0 } else { 0x11 }, 47]);
-        code.emit(500, &[0, 440, 30000, self.vt_cutoff, self.vt_interlock]);
-        code.delay(self.relay_delay);
-        if self.pad >= 1e-7 {
-            let mut pad = vec![2, AP_EVENT];
-            let delay = timer(self.pad);
-            pad.push(delay.len() as u16);
-            pad.extend(delay);
-            code.emit(17, &pad);
+        if first {
+            code.emit(500, &[0, 440, 30000, self.vt_cutoff, self.vt_interlock]);
         }
-        code.defer_fid_start(413, &[2, 0, 1, 0, 0, 1, 0, 41, 68, 48], 4);
-        if let Some([maximum, minimum, step]) = self.autogain {
-            code.defer_fid_start(
-                76,
-                &[1, 0, 41, 0xa28, 0, 47, maximum, minimum, step, 16, 0],
-                10,
-            );
+        code.delay(self.relay_delay);
+        if first {
+            if self.pad >= 1e-7 {
+                let mut pad = vec![2, AP_EVENT];
+                let delay = timer(self.pad);
+                pad.push(delay.len() as u16);
+                pad.extend(delay);
+                code.emit(17, &pad);
+            }
+            code.defer_fid_start(413, &[2, 0, 1, 0, 0, 1, 0, 41, 68, 48], 4);
+            if let Some([maximum, minimum, step]) = self.autogain {
+                code.defer_fid_start(
+                    76,
+                    &[1, 0, 41, 0xa28, 0, 47, maximum, minimum, step, 16, 0],
+                    10,
+                );
+            }
+        } else {
+            code.defer_fid_start(413, &[2, 0, 0, 0, 0, 1, 0, 41, 68, 48], 4);
         }
         if let Some(lock) = self.lock_interlock {
             code.emit(416, &[lock]);
         }
-        code.defer_fid_start(232, &[60, 18, 0, 0], 3);
-        code.emit(201, &[20, 19, 60]);
-        code.receiver_on();
-        code.receiver_on();
+        if first {
+            code.defer_fid_start(232, &[60, 18, 0, 0], 3);
+            code.emit(201, &[20, 19, 60]);
+            code.receiver_on();
+            code.receiver_on();
+        }
         high_tuning
     }
 
@@ -464,11 +620,13 @@ impl Scan {
 
     fn real_time_table(&self) -> Vec<u8> {
         let mut slots = [0_u32; 76];
-        let buffers = if self.block == 0 {
-            2
+        let blocks = if self.block == 0 {
+            1
         } else {
-            self.transients.div_ceil(u32::from(self.block)) + 1
+            self.transients.div_ceil(u32::from(self.block))
         };
+        let elements = u32::from(self.sequence.elements());
+        let buffers = blocks * elements + 1;
         for (index, value) in [
             (0, 74),
             (1, 0x00aa_aaaa),
@@ -479,8 +637,12 @@ impl Scan {
             (21, 1),
             (22, 2),
             (23, 3),
+            (
+                usize::from(V10) + 2,
+                u32::from(self.sequence.tppi_phase(self.d2)),
+            ),
             (43, 4),
-            (44, 1),
+            (44, elements),
             (46, 58),
             (48, buffers),
             (49, u32::from(self.gain)),
@@ -572,6 +734,14 @@ impl Code {
         self.emit(UNMASK_HSL, &[0, gate]);
         self.delay(after);
         self.receiver_on();
+    }
+
+    fn phase_table(&mut self, phases: &[u16; 8], target: u16) {
+        let location = self.address() + 2;
+        let mut operands = vec![8, 0, 1, 0];
+        operands.extend(phases);
+        self.emit(114, &operands);
+        self.emit(115, &[location, 2, target]);
     }
 
     fn acquire(&mut self, points: u32, dwell: u16) {
