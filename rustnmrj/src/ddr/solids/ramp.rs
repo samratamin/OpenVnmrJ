@@ -10,12 +10,12 @@ const LATCH: u32 = 0x8000_0000;
 const AMPLITUDE: u32 = 0x1800_0000;
 const PHASE: u32 = 0x1000_0000;
 const REPEAT: u32 = 0x9200_0000;
-pub(super) const STEP_TICKS: u32 = 16;
+pub(in super::super) const STEP_TICKS: u32 = 16;
 pub(super) const TICK: f64 = 12.5e-9;
 const MAX_SEGMENT_STEPS: u32 = 5;
 const AMP_CHANGE: f64 = 0.87 * 1023.0 / 1024.0;
 
-pub(super) struct Ramp {
+pub(in super::super) struct Ramp {
     pub observe: bool,
     pub fine: u32,
     duration: u32,
@@ -105,6 +105,10 @@ impl Ramp {
             duration: ticks,
             words,
         })
+    }
+
+    pub fn into_waveform(self) -> (u32, u32, Vec<u32>) {
+        (STEP_TICKS, self.duration / STEP_TICKS, self.words)
     }
 
     pub fn record(&self, id: u32) -> Record {

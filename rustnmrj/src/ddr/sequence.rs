@@ -1117,6 +1117,7 @@ impl Custom {
         let mut conditionals: Vec<ConditionalFrame> = Vec::new();
         let mut programmed = [false; 2];
         let mut solid_dseq = [None; 2];
+        let mut contact_ticks = 0;
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
         let mut receiver_on = false;
@@ -1161,6 +1162,7 @@ impl Custom {
                         custom::Event::Status { .. }
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
+                            | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
                             | custom::Event::SolidDseqStop(_)
                             | custom::Event::RotorSync { .. }
@@ -1514,6 +1516,47 @@ impl Custom {
                     programmed[channel] = false;
                     transmit[channel] = false;
                 }
+                custom::Event::Contact {
+                    programmed: shaped,
+                    channel,
+                    name,
+                    mean,
+                    span,
+                    slope,
+                    offset,
+                    duration,
+                } => {
+                    ensure!(
+                        !programmed.iter().any(|&active| active)
+                            && transmit == [true, true]
+                            && !receiver_on
+                            && !acquisition.active
+                            && loops.is_empty()
+                            && conditionals.is_empty(),
+                        "400-MR custom CP requires two enabled transmitters and a closed receiver outside runtime branches and loops"
+                    );
+                    let ticks = delay_ticks(duration) as u32;
+                    contact_ticks += u64::from(ticks);
+                    if !shaped {
+                        continue;
+                    }
+                    let ramp =
+                        solids::ramp::Ramp::build(channel == 0, mean, span, slope, offset, ticks)?;
+                    let (state_ticks, states, words) = ramp.into_waveform();
+                    ensure!(
+                        states != 0 && ticks.is_multiple_of(state_ticks),
+                        "Invalid 400-MR CP timebase"
+                    );
+                    let waveform = patterns.generated_decoupling(
+                        channel,
+                        format!("\0contact/{name}"),
+                        state_ticks,
+                        states,
+                        words,
+                    )?;
+                    programmed[channel] = true;
+                    events.push(Event::ProgramStart { channel, waveform });
+                }
                 custom::Event::ProgramStart {
                     channel,
                     name,
@@ -1781,11 +1824,16 @@ impl Custom {
             "Custom 400-MR rgradient must return to zero before receiver acquisition"
         );
         ensure!(
-            Event::any(&events, &|event| matches!(
-                event,
-                Event::Pulse { channel: 0, .. }
-            ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
-                || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())),
+            contact_ticks <= Event::total_ticks(&events) / 10,
+            "400-MR custom CP exceeds the 10% duty limit before other RF pulses"
+        );
+        ensure!(
+            contact_ticks > 0
+                || Event::any(&events, &|event| matches!(
+                    event,
+                    Event::Pulse { channel: 0, .. }
+                ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
+                    || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())),
             "400-MR custom sequence needs an observe pulse"
         );
         ensure!(

@@ -89,6 +89,17 @@ impl Patterns {
             settings.increment,
         )
         .into_waveform();
+        self.generated_decoupling(channel, name, state_ticks, states, words)
+    }
+
+    pub fn generated_decoupling(
+        &mut self,
+        channel: usize,
+        name: String,
+        state_ticks: u32,
+        states: u32,
+        words: Vec<u32>,
+    ) -> Result<Decoupling> {
         let words_per_state = words.len() as u32 / states;
         let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
         let patterns = &mut self.0[channel];

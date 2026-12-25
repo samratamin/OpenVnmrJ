@@ -9,5 +9,6 @@
 #include "soliddutycycle.h"
 #include "soliddseq.h"
 #include "solidelements.h"
+#include "solidcontact.h"
 
 #endif

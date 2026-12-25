@@ -275,3 +275,5 @@ capacity reply and requires the host to retry the query before download.
   PMLG, and rotor-timed PIPS waveforms, including acquisition with PIPS off.
 - `400mr-hostelements.par` verifies dynamic Solidspack phase tables,
   real-time variables, fine phase, and all six custom States elements.
+- The three `400mr-hostcontact` cases compare constant CP, an offset
+  RF1 tangent ramp, and a descending RF2 linear ramp from custom C.

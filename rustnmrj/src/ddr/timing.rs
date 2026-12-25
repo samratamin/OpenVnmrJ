@@ -949,6 +949,7 @@ mod tests {
             "psglib/hostduplex.c",
             "psglib/hostduplex2d.c",
             "psglib/hostelements.c",
+            "psglib/hostcontact.c",
             "psglib/hostgradient2d.c",
             "psglib/hostdecshape.c",
             "psglib/hosthwloop.c",
@@ -1111,6 +1112,9 @@ mod tests {
                     "400mr-hostduplex.par",
                     "400mr-hostduplex2d.par",
                     "400mr-hostelements.par",
+                    "400mr-hostcontact-constant.par",
+                    "400mr-hostcontact-observe.par",
+                    "400mr-hostcontact-proton.par",
                     "400mr-hostgradient2d.par",
                     "400mr-hostdecshape.par",
                     "400mr-hosthwloop.par",
@@ -1155,6 +1159,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_contact_rejects_overpower_and_excessive_duty() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        let input = std::fs::read(fixture("400mr-hostcontact-observe.par/procpar")).unwrap();
+        let procpar = site.path().join("procpar");
+        for (name, value, expected) in [
+            ("dHX", 4095.0, "fine power is outside"),
+            ("d1", 0.0001, "custom CP exceeds the 10% duty limit"),
+        ] {
+            let mut changes = BTreeMap::from([(name.to_owned(), value)]);
+            if name == "d1" {
+                changes.extend([("tHX".to_owned(), 4000.0)]);
+            }
+            std::fs::write(
+                &procpar,
+                apply_numeric_overrides(input.clone(), &changes).unwrap(),
+            )
+            .unwrap();
+            let error = Program::from_mr_site(
+                &procpar,
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("unsafe cross-polarization should fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

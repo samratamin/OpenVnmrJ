@@ -69,7 +69,7 @@ pub(super) fn whole_echo(name: &str) -> bool {
     qmas::supports_whole_echo(name)
 }
 #[path = "solids/ramp.rs"]
-mod ramp;
+pub(super) mod ramp;
 #[path = "solids/recoupling.rs"]
 mod recoupling;
 #[path = "solids/relaxation.rs"]

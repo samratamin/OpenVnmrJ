@@ -6,6 +6,7 @@
 #include "soliddutycycle.h"
 #include "soliddseq.h"
 #include "solidelements.h"
+#include "solidcontact.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
@@ -31,6 +32,8 @@ HOST("program_start") void psg_program_start(int channel, const char *name,
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
                                     double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
+HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
+                                          double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
                                            double power, double width, double phase, double increment);
 HOST("solid_dseq_off") void psg_solid_dseq_off(int channel);
@@ -234,6 +237,114 @@ static int text_equal(const char *first, const char *second)
         ++second;
     }
     return *first == *second;
+}
+
+/* Solidspack uses uppercase channel letters and lowercase descriptions. */
+static void contact_parameter(char name[MAXSTR], const char *prefix, const char *suffix, int channel)
+{
+    unsigned length = 0;
+    for (const char *part = prefix; *part; ++part)
+        name[length++] = *part;
+    if (channel)
+        name[length++] = suffix[channel - 1];
+    name[length++] = channel ? suffix[0] + ('a' - 'A') : suffix[0];
+    name[length++] = channel ? suffix[1] + ('a' - 'A') : suffix[1];
+    for (const char *part = suffix + 2; *part; ++part)
+        name[length++] = *part;
+    name[length] = 0;
+}
+
+CP getcp(const char *name, double phase, double residual, int record, int calculate)
+{
+    CP contact = {0};
+    char parameter[MAXSTR];
+    unsigned length = 0;
+    for (; length + 1 < sizeof(contact.seqName) && name[length]; ++length) {
+        char value = name[length];
+        int valid = length < 2 ? value >= 'A' && value <= 'Z' :
+            (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9');
+        if (!valid)
+            psg_abort("400-MR CP needs two channel letters followed by an optional lower-case suffix");
+        contact.seqName[length] = value;
+    }
+    if (length < 2 || name[length])
+        psg_abort("Invalid Solidspack CP parameter suffix");
+    if (phase != 0.0 || residual != 0.0 || record < 0 || record > 63 || calculate != 1)
+        psg_abort("400-MR CP requires zero initial phase and enabled waveform calculation");
+
+#define NUMBER(member, prefix, channel) \
+    contact_parameter(parameter, prefix, name, channel); contact.member = getval(parameter)
+#define TEXT(member, prefix) \
+    contact_parameter(parameter, prefix, name, 0); getstr(parameter, contact.member)
+    TEXT(ch, "ch");
+    TEXT(sh, "sh");
+    TEXT(fr, "fr");
+    TEXT(to, "to");
+    NUMBER(a1, "a", 1);
+    NUMBER(a2, "a", 2);
+    NUMBER(d, "d", 0);
+    NUMBER(b, "b", 0);
+    NUMBER(t, "t", 0);
+    NUMBER(of, "of", 0);
+#undef TEXT
+#undef NUMBER
+    if (text_equal(contact.sh, "c")) {
+        contact.b = 1e12;
+        contact.d = 0.0;
+    } else if (text_equal(contact.sh, "l")) {
+        contact.b = 1e12;
+    } else if (!text_equal(contact.sh, "t")) {
+        psg_abort("400-MR CP shape must be c, l, or t");
+    }
+    if (!__builtin_isfinite(contact.t) || contact.t < 0.2e-6 || contact.t > 0.1)
+        psg_abort("400-MR CP duration must be between 0.2 microseconds and 100 milliseconds");
+    contact.t = roundoff(contact.t, 16 * 12.5e-9);
+    contact.n = (int)(contact.t / 12.5e-9 + 0.5);
+    contact.n90 = 16;
+    return contact;
+}
+
+static int cp_channel(const char *channel)
+{
+    if (text_equal(channel, "obs")) return 0;
+    if (text_equal(channel, "dec")) return 1;
+    psg_abort("400-MR CP requires RF1 obs and RF2 dec");
+    return 0;
+}
+
+void _cp_(CP contact, codeint from_phase, codeint to_phase)
+{
+    if (contact.preset1 || contact.preset2 || contact.preset3)
+        psg_abort("400-MR CP needs the standard transmitter gate presets");
+    int from = cp_channel(contact.fr);
+    int to = cp_channel(contact.to);
+    if (from == to)
+        psg_abort("400-MR CP requires two distinct RF channels");
+    int ramp_from = text_equal(contact.ch, "fr");
+    if (!ramp_from && !text_equal(contact.ch, "to"))
+        psg_abort("400-MR CP ramp direction must be fr or to");
+    int ramp = ramp_from ? from : to;
+    int fixed = ramp_from ? to : from;
+    double ramp_level = ramp_from ? contact.a1 : contact.a2;
+    double fixed_level = ramp_from ? contact.a2 : contact.a1;
+    int programmed = !text_equal(contact.sh, "c") || __builtin_fabs(contact.of) >= 1.0;
+
+    psg_amplifier_blank(fixed, 0);
+    psg_set_phase(fixed, ramp_from ? to_phase : from_phase, 0);
+    psg_transmit_gate(fixed, 1);
+    psg_amplifier_blank(ramp, 0);
+    psg_set_phase(ramp, ramp_from ? from_phase : to_phase, 0);
+    psg_transmit_gate(ramp, 1);
+    psg_fine_power(ramp, ramp_level + __builtin_fabs(contact.d));
+    psg_fine_power(fixed, fixed_level);
+    psg_contact(ramp, contact.seqName, programmed, ramp_level, contact.d, contact.b, contact.of, contact.t);
+    delay(contact.t);
+    if (programmed)
+        psg_program_stop(ramp);
+    psg_transmit_gate(ramp, 0);
+    psg_amplifier_blank(ramp, 0);
+    psg_transmit_gate(fixed, 0);
+    psg_amplifier_blank(fixed, 0);
 }
 
 static DSEQ_RF *solid_dseq_rf(DSEQ *sequence)

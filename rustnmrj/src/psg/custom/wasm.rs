@@ -21,6 +21,7 @@ use wasmi::{
 const HEADER: &str = include_str!("standard.h");
 const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const SOLID_HEADER: &str = include_str!("solidstandard.h");
+const CONTACT_HEADER: &str = include_str!("solidcontact.h");
 const DSEQ_HEADER: &str = include_str!("soliddseq.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
 const ELEMENTS_HEADER: &str = include_str!("solidelements.h");
@@ -100,6 +101,7 @@ impl Compiler {
         fs::write(work.join("soliddseq.h"), DSEQ_HEADER)?;
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("solidelements.h"), ELEMENTS_HEADER)?;
+        fs::write(work.join("solidcontact.h"), CONTACT_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
         let log = work.join("compile.log");
@@ -263,6 +265,7 @@ impl Program {
         linker.func_wrap("psg", "xgate", xgate)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
+        linker.func_wrap("psg", "contact", contact)?;
         linker.func_wrap("psg", "solid_dseq_on", solid_dseq_on)?;
         linker.func_wrap("psg", "solid_dseq_off", solid_dseq_off)?;
         linker.func_wrap("psg", "spinlock", spinlock)?;
@@ -964,6 +967,36 @@ fn program_stop(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), E
     caller
         .data_mut()
         .emit(Event::ProgramStop(checked_channel(channel)?))
+}
+
+fn contact(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    name: i32,
+    programmed: i32,
+    mean: f64,
+    span: f64,
+    slope: f64,
+    offset: f64,
+    duration: f64,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    let name = read_string(&caller, name)?;
+    if !(0.2e-6..=0.1).contains(&duration) || !(-50_000.0..=50_000.0).contains(&offset) {
+        return Err(Error::new(
+            "400-MR custom CP ramp duration or offset is outside its supported range",
+        ));
+    }
+    caller.data_mut().emit(Event::Contact {
+        programmed: programmed != 0,
+        channel,
+        name,
+        mean,
+        span,
+        slope,
+        offset,
+        duration,
+    })
 }
 
 fn solid_dseq_on(
