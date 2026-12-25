@@ -57,6 +57,10 @@ pub(super) const PARAMETERS: &[&str] = &[
     "ofHcpm",
     "qHcpm",
     "Hseq",
+    "aXhxedit",
+    "aHhxedit",
+    "t1HXedit",
+    "t2HXedit",
     "aXinad",
     "pw1Xinad",
     "pw2Xinad",
@@ -121,6 +125,7 @@ pub(super) struct Onepul {
     echo: Option<Echo>,
     contact: Option<Contact>,
     contact_lock: Option<ContactLock>,
+    contact_edit: Option<ContactEdit>,
     flipback: Option<Flipback>,
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
@@ -138,6 +143,54 @@ enum AcquisitionDecoupling {
     PhaseModulated(Decoupler),
     Fslg(Fslg),
     Cpm(cpm::Cpm),
+}
+
+struct ContactEdit {
+    power: [u32; 2],
+    delay: [u64; 2],
+}
+
+impl ContactEdit {
+    fn ticks(&self) -> u64 {
+        self.delay.iter().sum()
+    }
+
+    fn emit(&self, fifo: &mut Fifo, node: &str) {
+        let channel = match node {
+            "rf1" => Some(0),
+            "rf2" => Some(1),
+            _ => None,
+        };
+        if channel.is_some() {
+            fifo.pending.push(0x0800_6006);
+        }
+        fifo.flush();
+        table(fifo, 3, &[3; 4]);
+        if channel == Some(0) {
+            observe_phase(fifo, 3);
+        }
+        table(fifo, 4, &[2; 4]);
+        if channel == Some(1) {
+            observe_phase(fifo, 4);
+        }
+        if let Some(channel) = channel {
+            fifo.pending.push(0x1c00_0000 | self.power[channel]);
+        }
+        if node != "lock1" {
+            fifo.delay(self.delay[0]);
+        }
+        fifo.flush();
+        binary_table(fifo, 5, 4, 0);
+        if node == "rf2" {
+            observe_phase(fifo, 5);
+        }
+        if node != "lock1" {
+            fifo.delay(self.delay[1]);
+        }
+        if channel.is_some() {
+            fifo.pending.push(0x0800_6000);
+        }
+    }
 }
 
 enum ContactLock {
@@ -295,6 +348,7 @@ impl Onepul {
                     | "tancpht1rho"
                     | "tancpxfslg"
                     | "tancpxflip"
+                    | "tancpxedit"
                     | "tancpxtoss"
             )
         );
@@ -529,6 +583,19 @@ impl Onepul {
         } else {
             None
         };
+        let contact_edit = if sequence == Some("tancpxedit") {
+            let duration = [
+                bounded("t1HXedit", 0.0, 1.0)?,
+                bounded("t2HXedit", 0.0, 1.0)?,
+            ];
+            tx += duration.iter().sum::<f64>();
+            Some(ContactEdit {
+                power: [power("aXhxedit")?, power("aHhxedit")?],
+                delay: duration.map(delay_ticks),
+            })
+        } else {
+            None
+        };
         let mut cp_relaxation = None;
         let mut inversion = None;
         if let Some(delay) = relaxation.filter(|_| spin.is_none() && contact_lock.is_none()) {
@@ -605,6 +672,7 @@ impl Onepul {
             echo,
             contact,
             contact_lock,
+            contact_edit,
             flipback,
             exsy,
             wise,
@@ -635,6 +703,7 @@ impl Onepul {
             + self.observe_width
             + self.spin.as_ref().map_or(0, spin::Spin::ticks)
             + self.contact_lock.as_ref().map_or(0, ContactLock::ticks)
+            + self.contact_edit.as_ref().map_or(0, ContactEdit::ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
             + self.hetcor.as_ref().map_or(0, hetcor::Hetcor::extra_ticks)
             + self.inad.as_ref().map_or(0, inad::Inad::ticks)
@@ -923,6 +992,11 @@ impl Onepul {
         let (count, proton_bits, excite): (u32, u32, &[u32]) = if let Some(inad) = &self.inad {
             inad.receiver(fifo, node == "rf1");
             (4, 0, &[1, 3, 1, 3])
+        } else if self.contact_edit.is_some() {
+            table(fifo, 6, &[0, 0, 2, 2]);
+            fifo.code.extend([TASSIGN, 6, CTSS, PHASE_OPH]);
+            table(fifo, 1, &[3; 4]);
+            (4, 0, &[1, 1, 3, 3])
         } else {
             let receiver_table = if self.relaxation.is_some() {
                 table(fifo, 5, &[0, 2, 2, 0, 1, 3, 3, 1]);
@@ -1050,6 +1124,9 @@ impl Onepul {
         }
         if let Some(inad) = &self.inad {
             inad.play(self, fifo, node, self.decoupler_pattern_id() - 1);
+        }
+        if let Some(edit) = &self.contact_edit {
+            edit.emit(fifo, node);
         }
         self.prepare_cpm(fifo, node, 3);
         if let Some(flipback) = &self.flipback {

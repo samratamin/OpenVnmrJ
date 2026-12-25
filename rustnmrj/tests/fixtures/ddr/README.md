@@ -200,3 +200,5 @@ capacity reply and requires the host to retry the query before download.
   solid-state INADEQUATE, including the mixing and acquisition RF patterns.
 - `400mr-hostpbox.par` verifies saved Pbox headers, single and simultaneous
   shaped pulses, and programmed DEC playback from a custom C sequence.
+- `400mr-tancpxedit-{tppm,spinal}.par` verify both depolarization
+  and repolarization intervals, phase assignments, and RF power.

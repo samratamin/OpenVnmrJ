@@ -268,7 +268,9 @@ in the new acquisition's parameter copy.
   `cpinad2d` uses the saved refocused carbon pulse pairs and
   TPPM or SPINAL during mixing and acquisition.
   `onepulcpm` and `tancpxcpm` support off, CW, and cosine
-  phase-modulated proton decoupling. `onepult1rho` uses the saved `tlock` value or array,
+  phase-modulated proton decoupling. `tancpxedit` uses the saved
+  proton–carbon depolarization and repolarization intervals and RF powers.
+  `onepult1rho` uses the saved `tlock` value or array,
   with TPPM or SPINAL during the spin lock and acquisition. `tancpxt1rho`
   applies a carbon spin lock and proton CW after CP. `tancpht1rho` applies
   a proton spin lock before CP. Both use the saved `tlock` value or array.

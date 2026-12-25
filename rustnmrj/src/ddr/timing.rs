@@ -937,6 +937,8 @@ mod tests {
             "400mr-onepulcpm-1.par",
             "400mr-onepulcpm-2.par",
             "400mr-tancpxcpm-0.par",
+            "400mr-tancpxedit-tppm.par",
+            "400mr-tancpxedit-spinal.par",
             "400mr-tancpxcpm-1.par",
             "400mr-tancpxcpm-2.par",
             "400mr-gdqcosy.par",

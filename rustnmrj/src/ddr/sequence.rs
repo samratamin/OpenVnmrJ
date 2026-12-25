@@ -552,8 +552,8 @@ impl Sequence {
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
                 "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
-                | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxfslg"
-                | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
+                | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
+                | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
             ) => Ok(Self::Onepul),
             Some("exsy2d" | "wisetancp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
