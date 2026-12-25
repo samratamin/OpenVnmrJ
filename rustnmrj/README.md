@@ -299,7 +299,11 @@ in the new acquisition's parameter copy.
   `qcpmg1d`, `cpcpmg1d`, and `tancpechocpmg1d` run the saved
   windowed CPMG train. The 400-MR keeps one FID open while cycling the
   receiver gates for the refocusing pulses. `phasetest` runs the original
-  back-to-back phase check. `trapdor1d`
+  back-to-back phase check. `spsmall` uses the saved fractional observe
+  phase and the original phase register. `lgcp` uses the saved H-to-X
+  contact offset and optional proton tilt pulse. `rotorsynctest` requires
+  an MAS global configuration and waits for the rotor and external timing
+  inputs with transmit gates off. `trapdor1d`
   uses the saved RF2 irradiation window and supports the original carbon
   observe mapping and H1 observe with a quadrupolar nucleus on RF2.
   RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected

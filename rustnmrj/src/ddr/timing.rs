@@ -117,6 +117,9 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
                 | "aHspinal"
                 | "pwHspinal"
                 | "phHspinal"
+                | "phfX90"
+                | "periods"
+                | "xperiods"
         )
 }
 
@@ -717,6 +720,16 @@ fn emit_rf_pulse(
     fifo.pending.extend([0x1000_0000, 0x1800_ffff, post_gate]);
 }
 
+fn ensure_external_gate_profile(params: &Parameters) -> Result<()> {
+    ensure!(
+        params
+            .number("consoleIdNumber")
+            .is_none_or(|id| matches!(id, 0.0 | 1.0)),
+        "400-MR external triggers require the VARDDS controller profile"
+    );
+    Ok(())
+}
+
 fn delay_ticks(seconds: f64) -> u64 {
     // The C timer multiplies the double input in long-double precision.
     // Recover the product's rounding error when it rounds onto a half tick.
@@ -742,6 +755,29 @@ impl Fifo {
                 .extend([BIGDELAY, (ticks >> 32) as u32, ticks as u32]);
         } else if ticks > 0 {
             self.pending.push(DURATION | ticks as u32);
+        }
+    }
+
+    fn external_gate(&mut self, node: &str, count: u32) {
+        if count == 0 || node == "lock1" {
+            return;
+        }
+        if node == "master1" {
+            self.flush();
+            self.code.extend([0xacd0_0033, count, 0]);
+            self.pending.extend([
+                0x0c00_0001,
+                DURATION | count,
+                0x0c00_0000,
+                DURATION | 4,
+                0x0400_0004,
+                0x8808_0080,
+                0x0400_0004,
+                0x8808_0000,
+            ]);
+        } else {
+            // A latched zero-duration word halts this FIFO until the master resumes it.
+            self.pending.extend([DURATION, DURATION | 12]);
         }
     }
 
@@ -1069,10 +1105,8 @@ mod tests {
                     "400mr-hostwinacq.par",
                 ]
             });
-        let quadrupolar = super::super::QUADRUPOLAR_FIXTURES
-            .iter()
-            .map(|&(case, _)| case);
-        for case in quadrupolar.chain(fixtures).chain(with_c) {
+        let solids = super::super::SOLIDS_FIXTURES.iter().map(|&(case, _)| case);
+        for case in solids.chain(fixtures).chain(with_c) {
             let folder = fixture(case);
             let source = tempfile::tempdir().unwrap();
             let procpar = source.path().join("procpar");
@@ -1209,6 +1243,20 @@ mod tests {
                 "leaves less than 1 µs",
             ),
             ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
+            ("400mr-lgcp.par", "pwHtilt", 101.0, "solids pwHtilt"),
+            (
+                "400mr-rotorsynctest.par",
+                "periods",
+                0.0,
+                "rotorsynctest periods",
+            ),
+            (
+                "400mr-rotorsynctest.par",
+                "srate",
+                200.0,
+                "rotorsynctest srate",
+            ),
+            ("400mr-spsmall-cw.par", "aHtppm", 4096.0, "aHtppm"),
             (
                 "400mr-qcpmg1d.par",
                 "d1",
@@ -1298,10 +1346,12 @@ mod tests {
                 "above the original 10% limit",
             ),
         ] {
+            let work = tempfile::tempdir().unwrap();
+            let globals = super::super::fixture_globals(case, &fixture("global"), work.path());
             let error = Program::from_mr_site(
                 &fixture(case).join("procpar"),
                 &fixture(""),
-                &fixture("global"),
+                &globals,
                 &BTreeMap::from([(name.to_owned(), value)]),
                 None,
             )
@@ -1618,6 +1668,20 @@ mod tests {
             .expect("invalid receiver or spare-line commands must fail before download");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
         }
+    }
+
+    #[test]
+    fn stock_rotorsynctest_requires_the_mas_site() {
+        let error = Program::from_mr_site(
+            &fixture("400mr-rotorsynctest.par/procpar"),
+            &fixture(""),
+            &fixture("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("liquid spinner configuration must reject the rotor diagnostic");
+        assert!(format!("{error:#}").contains("spintype='mas'"), "{error:#}");
     }
 
     #[test]

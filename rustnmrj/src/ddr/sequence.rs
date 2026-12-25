@@ -573,7 +573,8 @@ impl Sequence {
                 | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
                 | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
                 | "onepulhrr" | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest"
-                | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d",
+                | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp"
+                | "rotorsynctest",
             ) => Ok(Self::Onepul),
             Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,

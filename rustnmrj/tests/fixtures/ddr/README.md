@@ -229,3 +229,11 @@ capacity reply and requires the host to retry the query before download.
   decoupling on or off. The one-window case corrects the original lock
   controller's zero-count jump offset, as for the custom zero-count case.
 - `400mr-hostinterleave.par` tests a custom PSG pulse between receiver windows.
+
+- `400mr-lgcp.par` and `400mr-lgcp-zero-tilt.par` cover the off-resonance
+  Lee–Goldburg contact and the zero-tilt on-resonance setting.
+  `400mr-spsmall.par` and `400mr-spsmall-cw.par` exercise signed fractional
+  observe phases, TPPM, and CW decoupling. `400mr-rotorsynctest.par` uses
+  the original MAS spinner configuration, rotor wait, and external gates.
+  The simulator compares all controller records and verifies FID collection
+  and abort.

@@ -108,7 +108,12 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 }
 
 #[cfg(test)]
-const QUADRUPOLAR_FIXTURES: &[(&str, u32)] = &[
+const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-lgcp.par", 1),
+    ("400mr-lgcp-zero-tilt.par", 1),
+    ("400mr-rotorsynctest.par", 1),
+    ("400mr-spsmall.par", 1),
+    ("400mr-spsmall-cw.par", 1),
     ("400mr-qcpmg1d.par", 1),
     ("400mr-qcpmg-off.par", 1),
     ("400mr-qcpmg-aluminium.par", 1),
@@ -158,7 +163,7 @@ const QUADRUPOLAR_FIXTURES: &[(&str, u32)] = &[
 
 #[cfg(test)]
 fn fixture_globals(case: &str, original: &Path, work: &Path) -> PathBuf {
-    if case != "400mr-hostrotor.par" {
+    if !matches!(case, "400mr-hostrotor.par" | "400mr-rotorsynctest.par") {
         return original.to_owned();
     }
     let globals = fs::read_to_string(original).unwrap();
@@ -1510,23 +1515,23 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostwinacq.par"),
                 ]
             });
-        let quadrupolar = QUADRUPOLAR_FIXTURES.iter().flat_map(|&(case, _)| {
+        let solids = SOLIDS_FIXTURES.iter().flat_map(|&(case, _)| {
             [
                 (0, ConsoleFamily::Mr, false, case),
                 (0, ConsoleFamily::Mr, true, case),
             ]
         });
         for (domain, family, abort, fixture_name) in
-            fixtures.into_iter().chain(quadrupolar).chain(with_c)
+            fixtures.into_iter().chain(solids).chain(with_c)
         {
-            let quad_elements = QUADRUPOLAR_FIXTURES
+            let solid_elements = SOLIDS_FIXTURES
                 .iter()
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let abort_before_fid = abort
-                && (quad_elements == Some(1)
+                && (solid_elements == Some(1)
                     || matches!(
                         fixture_name,
                         "400mr-hostrotor.par"
@@ -1665,7 +1670,7 @@ mod tests {
                     | "400mr-tancpxt1rho.par"
                     | "400mr-tancpht1rho.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
-                    _ => (1024, quad_elements.unwrap_or(1) as i32),
+                    _ => (1024, solid_elements.unwrap_or(1) as i32),
                 };
                 (
                     original.as_path(),
@@ -1715,9 +1720,9 @@ mod tests {
             let request_abort = canceled.clone();
             // Production compiles C before opening DDS sockets. Keep that
             // order here too because the in-process peer shares the host's sockets.
+            let globals =
+                fixture_globals(fixture_name, &fixtures.join("global"), destination.path());
             let custom = external_c.then(|| {
-                let globals =
-                    fixture_globals(fixture_name, &fixtures.join("global"), destination.path());
                 Program::from_mr_site(
                     &source.join("procpar"),
                     &fixtures,
@@ -2039,7 +2044,7 @@ mod tests {
                     Source::MrExperiment(MrExperiment {
                         procpar: fixtures.join(procpar).join("procpar"),
                         runtime: fixtures.clone(),
-                        globals: fixtures.join("global"),
+                        globals,
                         edits: edited
                             .iter()
                             .map(|&name| (name.to_owned(), saved.number(name).unwrap()))

@@ -23,10 +23,14 @@ use decoupling::Decoupler;
 pub(super) use spin::rotary_duration;
 #[path = "solids/depth.rs"]
 mod depth;
+#[path = "solids/diagnostics.rs"]
+mod diagnostics;
 #[path = "solids/exsy.rs"]
 mod exsy;
 #[path = "solids/hetcor.rs"]
 mod hetcor;
+#[path = "solids/lgcp.rs"]
+mod lgcp;
 pub(super) use hetcor::Fslg;
 #[path = "solids/inad.rs"]
 mod inad;
@@ -232,6 +236,8 @@ pub(super) struct Onepul {
     quadrupole_echo: bool,
     quadrupolar: Option<qmas::Quadrupolar>,
     cpmg: Option<cpmg::Train>,
+    diagnostic: Option<diagnostics::Diagnostic>,
+    lg_tilt: Option<u64>,
 }
 
 enum AcquisitionDecoupling {
@@ -435,7 +441,10 @@ impl Onepul {
             }
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
-        let decoupling = if quadrupolar_sequence || cpmg_sequence {
+        let diagnostic = diagnostics::Diagnostic::read(params)?;
+        let decoupling = if sequence == Some("rotorsynctest") {
+            AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
+        } else if quadrupolar_sequence || cpmg_sequence || sequence == Some("spsmall") {
             qmas::decoupling(params)?
         } else if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
@@ -452,6 +461,7 @@ impl Onepul {
                     | "cpcpmg1d"
                     | "tancpechocpmg1d"
                     | "tancpxecho"
+                    | "lgcp"
                     | "tancpxhahnecho"
                     | "wisetancp2d"
                     | "hetcortancp2d"
@@ -818,6 +828,25 @@ impl Onepul {
         } else {
             None
         };
+        let lg_tilt = if sequence == Some("lgcp") {
+            let tilt = seconds("pwHtilt", 0.0, 100e-6)?;
+            ensure!(
+                tilt == 0.0 || tilt >= 0.05e-6,
+                "400-MR lgcp tilt must reach four ticks"
+            );
+            tx += tilt;
+            Some(delay_ticks(tilt))
+        } else {
+            None
+        };
+        if diagnostic
+            .as_ref()
+            .is_some_and(diagnostics::Diagnostic::requires_mas)
+        {
+            // External triggers can arrive immediately. Count only guaranteed off time.
+            tx += 3.0 * observe_width;
+            off += 10e-6;
+        }
         check_duty(tx, off)?;
         Ok(Self {
             d1: delay_ticks(d1),
@@ -847,6 +876,8 @@ impl Onepul {
             quadrupole_echo,
             quadrupolar,
             cpmg,
+            diagnostic,
+            lg_tilt,
         })
     }
 
@@ -875,6 +906,10 @@ impl Onepul {
         (self.d1
             + trigger_time
             + self.observe_width
+            + self.lg_tilt.unwrap_or(0)
+            + self.diagnostic.as_ref().map_or(0, |diagnostic| {
+                diagnostic.estimated_ticks(self.observe_width)
+            })
             + self.spin.as_ref().map_or(0, spin::Spin::ticks)
             + self.contact_lock.as_ref().map_or(0, ContactLock::ticks)
             + self.contact_edit.as_ref().map_or(0, ContactEdit::ticks)
@@ -927,6 +962,11 @@ impl Onepul {
                     .and_then(qmas::Quadrupolar::initial_phase),
             )
             .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
+            .chain(
+                self.diagnostic
+                    .as_ref()
+                    .map(diagnostics::Diagnostic::initial_phase),
+            )
             .collect()
     }
 
@@ -993,7 +1033,10 @@ impl Onepul {
     }
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
-        ensure!(self.cpmg.is_none(), "Use --inspect-mr-site for 400-MR CPMG");
+        ensure!(
+            self.cpmg.is_none() && self.diagnostic.is_none() && self.lg_tilt.is_none(),
+            "This 400-MR solids sequence requires --inspect-mr-site"
+        );
 
         ensure!(
             self.contact
@@ -1022,6 +1065,14 @@ impl Onepul {
         startup: &super::startup::Startup,
         index: u32,
     ) -> Result<Vec<u32>> {
+        ensure!(
+            startup.mas_spinner
+                || !self
+                    .diagnostic
+                    .as_ref()
+                    .is_some_and(diagnostics::Diagnostic::requires_mas),
+            "400-MR rotorsynctest requires spintype='mas' in the configured VNMR globals"
+        );
         let receiver = &startup.receiver;
         ensure!(
             self.acquisition == receiver.acquire,
@@ -1046,6 +1097,11 @@ impl Onepul {
         if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(diagnostic) = &self.diagnostic {
+            diagnostic.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(quadrupolar) = &self.quadrupolar {
             quadrupolar.emit(
@@ -1131,7 +1187,9 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(toss) = &self.toss5 {
+            if let Some(tilt) = self.lg_tilt {
+                lgcp::emit(self, contact, tilt, &mut fifo, node, receive)?;
+            } else if let Some(toss) = &self.toss5 {
                 toss.prepare(self, &mut fifo, node, contact);
                 self.finish_contact(&mut fifo, node, contact, [2, 3], receive)?;
             } else if let Some(hetcor) = &self.hetcor {
@@ -1509,6 +1567,10 @@ impl Onepul {
 
     fn probe_trigger(&self, fifo: &mut Fifo) {
         fifo.delay(self.d1);
+        self.probe_mark(fifo);
+    }
+
+    fn probe_mark(&self, fifo: &mut Fifo) {
         fifo.flush();
         fifo.code.extend([SPARE_LINE, 9]);
         fifo.delay(TICKS_2US);
