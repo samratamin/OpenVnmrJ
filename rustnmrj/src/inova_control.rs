@@ -274,11 +274,10 @@ type ConfirmDds<'a> = Option<&'a dyn Fn(&ConsoleStatus) -> bool>;
 pub(crate) fn run_ddr(
     family: &str,
     baseline: ConsoleStatus,
-    runtime: &Path,
+    site: crate::ddr::HardwareSite<'_>,
     request: Request,
     experiment: Option<&Parameters>,
-    spinner_limit: u16,
-    transmit: impl FnOnce(String, ConfirmDds<'_>, i16) -> Result<Option<ConsoleStatus>>,
+    transmit: impl FnOnce(String, ConfirmDds<'_>, i16, Duration) -> Result<Option<ConsoleStatus>>,
 ) -> Result<Response> {
     let before = Snapshot::from_ddr(&baseline);
     let mut response = Response {
@@ -295,7 +294,7 @@ pub(crate) fn run_ddr(
         Request::Status => {}
         Request::Read(names) => {
             let mut readings = Vec::with_capacity(names.len());
-            let set = configured_shim_set(&read_system(runtime, false)?, before)?;
+            let set = configured_shim_set(&read_system(site.runtime, false)?, before)?;
             for name in names {
                 let stored = before.value(Field::resolve(&name, set)?);
                 let value = Value::Real(stored);
@@ -310,13 +309,40 @@ pub(crate) fn run_ddr(
                 "{family} state {} is busy",
                 before.state
             );
+            let sample_change = updates.iter().any(|(name, _)| name == "eject");
+            let timeout = if sample_change {
+                // The firmware ramps eject air down in several stages over ten seconds.
+                Duration::from_secs(15)
+            } else {
+                TIMEOUT
+            };
+            if sample_change {
+                ensure!(
+                    !updates.iter().any(|(name, _)| name == "spin"),
+                    "Change the spinner and sample in separate commands"
+                );
+                let globals = site
+                    .globals
+                    .context("Configure the site VNMR globals for sample handling")?;
+                let settings = Parameters::open(globals).with_context(|| {
+                    format!("Read spinner configuration at {}", globals.display())
+                })?;
+                ensure!(
+                    settings.text("spintype") == Some("liquids"),
+                    "Native MR/DDR sample handling requires the site liquids spinner"
+                );
+                ensure!(
+                    before.spin_hz == 0 && before.spin_target == 0,
+                    "Stop sample spinning before changing the sample"
+                );
+            }
             let shim_requested = updates
                 .iter()
                 .any(|(name, _)| SHIM_NAMES.contains(&name.as_str()));
             let temperature_requested = updates
                 .iter()
                 .any(|(name, _)| matches!(name.as_str(), "temp" | "vt"));
-            let system = read_system(runtime, shim_requested || temperature_requested)?;
+            let system = read_system(site.runtime, shim_requested || temperature_requested)?;
             let set = configured_shim_set(&system, before)?;
             let mut writes = Vec::new();
             let mut proposed_shims = before.shims;
@@ -332,11 +358,19 @@ pub(crate) fn run_ddr(
                             | Field::Spin
                             | Field::Temperature
                             | Field::TemperatureSet
+                            | Field::Eject
                             | Field::Shim(_)
                     ),
                     "{name} is not a supported {family} write"
                 );
-                let write = Write::new(field, &value, before, &system, experiment, spinner_limit)?;
+                let write = Write::new(
+                    field,
+                    &value,
+                    before,
+                    &system,
+                    experiment,
+                    site.spinner_limit,
+                )?;
                 if field == Field::LockPower {
                     ensure!(write.expected <= 63.0, "The DDS lock power exceeds 63 dB");
                 }
@@ -374,7 +408,12 @@ pub(crate) fn run_ddr(
                     .iter()
                     .all(|write| after.value(write.readback) == write.expected)
             };
-            match transmit(payload, confirm.then_some(&readback), baseline.operations)? {
+            match transmit(
+                payload,
+                confirm.then_some(&readback),
+                baseline.operations,
+                timeout,
+            )? {
                 Some(after) => {
                     response.snapshot = Snapshot::from_ddr(&after);
                     response.message = format!(

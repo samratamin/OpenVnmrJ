@@ -1659,7 +1659,8 @@ impl App {
                         if ui
                             .add_enabled(
                                 ready
-                                    && self.profile.console == ConsoleFamily::Inova
+                                    && (self.profile.console == ConsoleFamily::Inova
+                                        || !status.eject_air())
                                     && status.spin_hz == 0
                                     && status.spin_target == 0,
                                 egui::Button::new("Eject"),
@@ -1670,7 +1671,11 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                ready && self.profile.console == ConsoleFamily::Inova,
+                                ready
+                                    && (self.profile.console == ConsoleFamily::Inova
+                                        || (status.eject_air()
+                                            && status.spin_hz == 0
+                                            && status.spin_target == 0)),
                                 egui::Button::new("Insert"),
                             )
                             .clicked()

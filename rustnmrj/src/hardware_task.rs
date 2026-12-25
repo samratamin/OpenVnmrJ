@@ -45,6 +45,11 @@ impl App {
             self.profile.tcp_console_target()?
         };
         let runtime = self.profile.runtime.clone();
+        let globals = if family.is_dds() {
+            self.profile.vnmr_globals_file().ok()
+        } else {
+            None
+        };
         let mas_port = self.profile.inova_mas_port.clone();
         let spinner_limit = self.profile.inova_spinner_limit_hz;
         let parameters = self.current_parameters().cloned();
@@ -66,10 +71,13 @@ impl App {
                 crate::ddr::hardware(
                     address,
                     family,
-                    &runtime,
+                    crate::ddr::HardwareSite {
+                        runtime: &runtime,
+                        globals: globals.as_deref(),
+                        spinner_limit,
+                    },
                     request,
                     parameters.as_ref(),
-                    spinner_limit,
                 )
             } else {
                 control::run(

@@ -19,6 +19,7 @@ use rustdds::{
 };
 use std::{
     net::Ipv4Addr,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +29,8 @@ type Reader<T> = DataReader<T, CDRDeserializerAdapter<T>>;
 type Writer<T> = DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+// Allow a complete ten-second participant announcement cycle on startup.
+const INITIAL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
 
@@ -153,7 +156,7 @@ impl Monitor {
     }
 
     fn initial_status(&mut self) -> Result<(GUID, ConsoleStatus)> {
-        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let deadline = Instant::now() + INITIAL_DISCOVERY_TIMEOUT;
         match self.request_status(deadline, |_| true)? {
             Some(status) => Ok(status),
             None => {
@@ -166,7 +169,7 @@ impl Monitor {
                 anyhow::bail!(
                     "No Console_Stat reply on DDS domain {} after {} s. Matched command readers {}, matched status writers {}. Remote topics: {}",
                     self.domain.domain_id(),
-                    DISCOVERY_TIMEOUT.as_secs(),
+                    INITIAL_DISCOVERY_TIMEOUT.as_secs(),
                     self.command_readers.len(),
                     self.status_writers.len(),
                     if topics.is_empty() { "none" } else { &topics },
@@ -293,36 +296,32 @@ fn diagnose_in_domain(
     Ok(report)
 }
 
+pub(crate) struct HardwareSite<'a> {
+    pub runtime: &'a Path,
+    pub globals: Option<&'a Path>,
+    pub spinner_limit: u16,
+}
+
 pub(crate) fn hardware(
     interface: Ipv4Addr,
     expected: crate::instrument::ConsoleFamily,
-    runtime: &std::path::Path,
+    site: HardwareSite<'_>,
     request: crate::inova::control::Request,
     experiment: Option<&crate::fid::Parameters>,
-    spinner_limit: u16,
 ) -> Result<crate::inova::control::Response> {
     if matches!(request, crate::inova::control::Request::Set { .. }) {
         crate::instrument::require_native_simulator(interface)?;
     }
-    hardware_in_domain(
-        0,
-        interface,
-        expected,
-        runtime,
-        request,
-        experiment,
-        spinner_limit,
-    )
+    hardware_in_domain(0, interface, expected, site, request, experiment)
 }
 
 fn hardware_in_domain(
     domain: u16,
     interface: Ipv4Addr,
     expected: crate::instrument::ConsoleFamily,
-    runtime: &std::path::Path,
+    site: HardwareSite<'_>,
     request: crate::inova::control::Request,
     experiment: Option<&crate::fid::Parameters>,
-    spinner_limit: u16,
 ) -> Result<crate::inova::control::Response> {
     let mut monitor = Monitor::open(participant(domain, interface)?)?;
     let (master, status) = monitor.initial_status()?;
@@ -337,11 +336,10 @@ fn hardware_in_domain(
     crate::inova::control::run_ddr(
         family,
         status,
-        runtime,
+        site,
         request,
         experiment,
-        spinner_limit,
-        |payload, confirmed, previous: i16| {
+        |payload, confirmed, previous: i16, timeout| {
             monitor.verify_master(master)?;
             monitor.send(MonitorCommand {
                 msgstr: payload,
@@ -350,17 +348,16 @@ fn hardware_in_domain(
             let Some(confirmed) = confirmed else {
                 return Ok(None);
             };
-            let result =
-                monitor.request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, status)| {
-                    // Status polling and the firmware's XPARSER task run separately.
-                    *writer == master
-                        && status.console_id == console_id
-                        && status.operations != previous
-                        && confirmed(status)
-                })?;
+            let result = monitor.request_status(Instant::now() + timeout, |(writer, status)| {
+                // Status polling and the firmware's XPARSER task run separately.
+                *writer == master
+                    && status.console_id == console_id
+                    && status.operations != previous
+                    && confirmed(status)
+            })?;
             result
                 .map(|(_, status)| Some(status))
-                .context("The MR/DDR firmware did not confirm the hardware settings")
+                .with_context(|| format!("The MR/DDR firmware did not confirm the hardware settings in {} s. Read hardware before retrying.", timeout.as_secs()))
         },
     )
 }
@@ -419,17 +416,23 @@ mod tests {
 
         let (done, stop) = std::sync::mpsc::channel();
         let run = thread::spawn(move || {
-            let deadline = Instant::now() + DISCOVERY_TIMEOUT + REQUEST_TIMEOUT;
+            let deadline = Instant::now() + Duration::from_secs(40);
             let mut saw_status = false;
             let mut saw_version = false;
             let mut operations = 0i16;
             let mut lock_gain = 0i16;
             let mut spin_target = 18;
+            let mut spin_actual = 18;
+            let mut flags = 0x40;
+            let mut insert_at = None;
             let mut vt_target = 250;
             while Instant::now() < deadline {
                 if stop.try_recv().is_ok() {
                     assert!(saw_status && saw_version);
-                    assert_eq!((lock_gain, spin_target, vt_target), (22, 20, 30_000));
+                    assert_eq!(
+                        (lock_gain, spin_target, vt_target, flags),
+                        (22, 0, 30_000, 0x40)
+                    );
                     return;
                 }
                 if let Some(sample) = command_reader.take_next_sample().unwrap() {
@@ -437,6 +440,10 @@ mod tests {
                     assert_eq!((message.arg1, message.arg2, message.arg3), (0, 0, 0));
                     match message.cmd {
                         15 => {
+                            if insert_at.is_some_and(|time| Instant::now() >= time) {
+                                flags = 0x40;
+                                insert_at = None;
+                            }
                             operations += 1;
                             let mut next = ConsoleStatus {
                                 data_type: 3,
@@ -446,12 +453,12 @@ mod tests {
                                 console_id: 3,
                                 fid: 7,
                                 transients: 81,
-                                spin_actual: 18,
+                                spin_actual,
                                 spin_target,
                                 spin_limit: 30,
                                 vt_actual: 253,
                                 vt_target,
-                                flags: 0x40,
+                                flags,
                                 ..ConsoleStatus::default()
                             };
                             next.probe_id[..5].copy_from_slice(b"400MR");
@@ -465,6 +472,15 @@ mod tests {
                                 vt_target = 255;
                             }
                             "3,51,30000,200," => vt_target = 30_000,
+                            "2,9,0," => {
+                                spin_actual = 0;
+                                spin_target = 0;
+                            }
+                            "1,6," => flags = 0,
+                            "1,5," => {
+                                insert_at = Some(Instant::now() + Duration::from_millis(3200))
+                            }
+                            "1,82," => flags = 0x40,
                             payload => panic!("Unexpected XPARSER payload {payload}"),
                         },
                         33 => {
@@ -497,6 +513,12 @@ mod tests {
             "vttype 1 1 2 0 1 2 1 0 1 64\n1 2\n0\n",
         )
         .unwrap();
+        let globals = runtime.path().join("global");
+        std::fs::write(
+            &globals,
+            "spintype 2 2 0 0 0 2 1 0 1 64\n1 \"liquids\"\n0\n",
+        )
+        .unwrap();
         let experiment = crate::fid::Parameters::load_bytes(
             b"temp 1 1 50 0 0.1 2 1 0 1 64\n1 25\n0\nvtc 1 1 50 0 0.1 2 1 0 1 64\n1 20\n0\nspin 1 1 35 0 1 2 1 0 1 64\n1 18\n0\n"
         ).unwrap();
@@ -506,13 +528,16 @@ mod tests {
                 domain,
                 host,
                 ConsoleFamily::Mr,
-                runtime.path(),
+                HardwareSite {
+                    runtime: runtime.path(),
+                    globals: Some(&globals),
+                    spinner_limit: 30,
+                },
                 Request::Set {
                     updates,
                     confirm: true,
                 },
                 Some(&experiment),
-                30,
             )
         };
         let error = change(vec![("spin".into(), Value::Real(31.0))])
@@ -535,6 +560,24 @@ mod tests {
         assert_eq!(result.lock_calibration, [("lockgain", 22.0)]);
         let off = change(vec![("vt".into(), Value::Text("off".into()))]).unwrap();
         assert_eq!(off.snapshot.temp_target, 30_000);
+        let air = |state: &str| ("eject".into(), Value::Text(state.into()));
+        let spinning = change(vec![air("on")]).err().unwrap();
+        assert!(spinning.to_string().contains("Stop sample spinning"));
+        let mixed = change(vec![("spin".into(), Value::Real(0.0)), air("on")])
+            .err()
+            .unwrap();
+        assert!(mixed.to_string().contains("separate commands"));
+        change(vec![("spin".into(), Value::Real(0.0))]).unwrap();
+        let ejected = change(vec![air("on")]).unwrap();
+        assert!(ejected.snapshot.eject_air());
+        let inserted = change(vec![air("off")]).unwrap();
+        assert!(!inserted.snapshot.eject_air());
+        change(vec![air("on")]).unwrap();
+        let airflow_off = change(vec![air("xoff")]).unwrap();
+        assert!(!airflow_off.snapshot.eject_air());
+        std::fs::write(&globals, "spintype 2 2 0 0 0 2 1 0 1 64\n1 \"mas\"\n0\n").unwrap();
+        let mas = change(vec![air("on")]).err().unwrap();
+        assert!(mas.to_string().contains("liquids spinner"));
         done.send(()).unwrap();
         run.join().unwrap();
         assert!(result.message.contains("confirmed 3 hardware change(s)"));

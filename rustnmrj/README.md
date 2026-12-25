@@ -690,6 +690,12 @@ saved `temp` limits and `vtc` when applying `sethw('temp',25)` or
 `sethw('vt','off')`. Commands can confirm the firmware's setpoint or return
 immediately with the existing `'nowait'` option. Simulator verification
 checks the original XPARSER words and the reply from the same console.
+With `spintype='liquids'` in the site globals, `eject`, `insert`, and
+`sethw('eject','xoff')` send the original firmware operations. Sample changes
+require an idle console and zero measured and target spin. An insertion can
+take ten seconds as the firmware lowers eject air and seats the sample. The
+workstation waits for the reported eject-air state. `readhw('eject','sample')`
+reports the eject air and physical sample sensor separately.
 
 ### INOVA live console controls
 
