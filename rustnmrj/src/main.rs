@@ -339,6 +339,13 @@ impl RecalledParameters {
 struct Processed2d {
     spectrum: two_d::Spectrum,
     contours: contour::Contours,
+    current: Option<CurrentAfter2d>,
+}
+
+struct CurrentAfter2d {
+    source: std::sync::Arc<fid::Dataset>,
+    parameters: RecalledParameters,
+    restore_acquisition: bool,
 }
 
 struct App {
@@ -1015,6 +1022,24 @@ impl App {
             match task.try_recv() {
                 Ok(Ok(processed)) => {
                     self.two_d_task = None;
+                    if let Some(current) = processed.current {
+                        if self.loaded.as_ref().is_none_or(|loaded| {
+                            !std::sync::Arc::ptr_eq(&loaded.dataset, &current.source)
+                        }) {
+                            self.data_error("The active FID changed during 2D processing".into());
+                            return;
+                        }
+                        let old_value = |name: &String| {
+                            matches!(name.as_str(), "fn" | "fn1" | "lvl" | "tlt")
+                                || current.restore_acquisition
+                                    && current.source.params.group(name) == Some(2)
+                        };
+                        self.recipe.retain(|name, _| !old_value(name));
+                        self.recipe_active.retain(|name, _| !old_value(name));
+                        self.fourier_points = None;
+                        self.line_broadening = None;
+                        self.inova_template = Some(current.parameters);
+                    }
                     self.two_d_spectrum = Some(processed.spectrum);
                     self.contours = Some(processed.contours);
                     self.contour_visible = true;
@@ -1229,26 +1254,73 @@ impl App {
         use anyhow::Context;
         let view = self.loaded.as_ref().context("Open a 2D experiment first")?;
         let dataset = view.dataset.clone();
+        let acquired = dataset
+            .parameter_bytes
+            .clone()
+            .context("2D processing requires saved acquisition parameters")?;
+        let recalled = self.inova_template.as_ref();
+        let path = self
+            .current_procpar()
+            .context("Open a VNMR experiment first")?;
+        let original = recalled.map_or_else(|| acquired.clone(), |current| current.bytes.clone());
+        let notes = recalled.map_or_else(|| view.notes.clone(), |current| current.notes.clone());
         let mut parameters = self.processing_parameters(&view.dataset.params);
+        let mut edits = BTreeMap::new();
         if let Some(lb) = self.line_broadening {
             parameters.set("lb", lb.to_string());
+            edits.insert("lb".into(), Value::Real(lb));
         }
         if let Some(fn0) = self.fourier_points {
             parameters.set("fn", (fn0 * 2).to_string());
         }
-        if self.inova_template.is_none() {
-            parameters.set("rp", self.phase.to_string());
-            parameters.set("lp", self.first_order_phase.to_string());
+        for name in ["lb", "fn"] {
+            if let Some(active) = self.recipe_active.get(name) {
+                parameters.set_active(name, *active);
+            }
+        }
+        if recalled.is_none() {
+            for (name, value) in [("rp", self.phase), ("lp", self.first_order_phase)] {
+                parameters.set(name, value.to_string());
+                edits.insert(name.into(), Value::Real(f64::from(value)));
+            }
         }
         let (send, receive) = mpsc::channel();
         self.two_d_task = Some(receive);
         thread::spawn(move || {
-            let result = two_d::transform(&dataset, &parameters, &options)
-                .map(|spectrum| Processed2d {
+            let result = (|| {
+                let spectrum = two_d::transform(&dataset, &parameters, &options)?;
+                let restore_acquisition = !options.skip_parameter_copy;
+                let bytes = if restore_acquisition {
+                    fid::overlay_archive_parameters(&original, &acquired, |group| group == 2)?
+                } else {
+                    original.to_vec()
+                };
+                let mut activation = edits
+                    .keys()
+                    .map(|name: &String| (name.clone(), parameters.is_active(name)))
+                    .collect::<BTreeMap<_, _>>();
+                for (name, value) in [
+                    ("fn", spectrum.f2.count * 2),
+                    ("fn1", spectrum.f1.count * 2),
+                    ("lvl", 0),
+                    ("tlt", 0),
+                ] {
+                    edits.insert(name.into(), Value::Real(value as f64));
+                    activation.insert(name.into(), parameters.is_active(name));
+                }
+                let bytes = fid::edit_archive_parameters(bytes, &edits, &activation, false)?;
+                let current = CurrentAfter2d {
+                    source: dataset,
+                    parameters: RecalledParameters::from_bytes(path, bytes, notes)?,
+                    restore_acquisition,
+                };
+                Ok::<_, anyhow::Error>(Processed2d {
                     contours: contour::Contours::from_spectrum(&spectrum),
                     spectrum,
+                    current: Some(current),
                 })
-                .map_err(|error| format!("{error:#}"));
+            })()
+            .map_err(|error| format!("{error:#}"));
             let _ = send.send(result);
         });
         Ok("Processing F2 and F1…".into())
@@ -1268,7 +1340,11 @@ impl App {
         thread::spawn(move || {
             apply(&mut spectrum);
             let contours = contour::Contours::from_spectrum(&spectrum);
-            let _ = send.send(Ok(Processed2d { spectrum, contours }));
+            let _ = send.send(Ok(Processed2d {
+                spectrum,
+                contours,
+                current: None,
+            }));
         });
         Ok("Updating the 2D spectrum…".into())
     }
@@ -1479,8 +1555,10 @@ impl App {
                 );
                 let loaded = self.loaded.as_ref().context("Open a 2D experiment first")?;
                 let mut params = self.processing_parameters(&loaded.dataset.params);
-                params.set("rp", self.phase.to_string());
-                params.set("lp", self.first_order_phase.to_string());
+                if self.inova_template.is_none() {
+                    params.set("rp", self.phase.to_string());
+                    params.set("lp", self.first_order_phase.to_string());
+                }
                 self.update_2d(move |spectrum| spectrum.remove_spectral_drift(axis, &params))
             }
 
@@ -2051,6 +2129,118 @@ mod retrieval_tests {
             app.poll(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn two_d_recall_restores_acquisition_and_commits_only_after_transform() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadrupolar");
+        let acquired = fixture.join("mqmas-shear.fid");
+        let reference = std::fs::read(fixture.join("mqmas-shear.dat")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let template = root.path().join("processing.par");
+        std::fs::create_dir(&template).unwrap();
+        let saved = std::fs::read(acquired.join("procpar")).unwrap();
+        let changes = BTreeMap::from(
+            [
+                ("fn", 256.0),
+                ("ni", 3.0),
+                ("nt", 4.0),
+                ("sw", 9999.0),
+                ("lvl", 3.0),
+                ("tlt", 6.0),
+                ("rp1", 15.0),
+            ]
+            .map(|(name, value)| (name.to_owned(), Value::Real(value))),
+        );
+        let activation = BTreeMap::from([("fn".to_owned(), false)]);
+        let current = fid::edit_archive_parameters(saved, &changes, &activation, false).unwrap();
+        std::fs::write(template.join("procpar"), current).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(&format!("rt('{}')", acquired.display()), false);
+        settle(&mut app, &ctx);
+        let raw = app.loaded.as_ref().unwrap().fid.points.clone();
+        app.run_command(&format!("rtp('{}','nomenu')", template.display()), false);
+        settle(&mut app, &ctx);
+        assert_eq!(app.read_parameter("ni", 1).unwrap(), Value::Real(3.0));
+
+        app.run_command("fn=128\noff('fn')", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for (command, ni, nt, sw) in [
+            (
+                "wft2d('ptype','not2dc','nopars',1,0,0,0,0,0,1,0)",
+                3.0,
+                4.0,
+                9999.0,
+            ),
+            ("wft2d('ptype','not2dc',1,0,0,0,0,0,1,0)", 8.0, 1.0, 16000.0),
+        ] {
+            app.run_command(command, false);
+            settle(&mut app, &ctx);
+            assert!(app.last_error.is_none(), "{:?}", app.last_error);
+            for (name, expected) in [
+                ("ni", ni),
+                ("nt", nt),
+                ("sw", sw),
+                ("fn", 64.0),
+                ("fn1", 64.0),
+                ("lvl", 0.0),
+                ("tlt", 0.0),
+                ("rp1", 15.0),
+            ] {
+                assert_eq!(
+                    app.read_parameter(name, 1).unwrap(),
+                    Value::Real(expected),
+                    "{command}: {name}"
+                );
+            }
+            assert!(!app.current_parameters().unwrap().is_active("fn"));
+            assert_eq!(app.loaded.as_ref().unwrap().fid.points, raw);
+            two_d::verify_reference_grid(
+                app.two_d_spectrum.as_ref().unwrap(),
+                &reference,
+                command,
+                1e-5,
+            );
+        }
+
+        let destination = root.path().join("synchronized.par");
+        app.run_command(&format!("svp('{}')", destination.display()), false);
+        settle(&mut app, &ctx);
+        let persisted = fid::Parameters::open(&destination.join("procpar")).unwrap();
+        assert_eq!(persisted.number("ni"), Some(8.0));
+        assert_eq!(persisted.number("rp1"), Some(15.0));
+        assert_eq!(persisted.number("fn"), Some(64.0));
+        assert!(!persisted.is_active("fn"));
+
+        let archive = root.path().join("synchronized.fid");
+        app.run_command(&format!("svf('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let output = fid::Dataset::open(&archive).unwrap();
+        assert_eq!(output.params.number("sw"), Some(16000.0));
+        assert_eq!(output.params.number("rp1"), Some(15.0));
+        assert_eq!(
+            std::fs::read(archive.join("fid")).unwrap(),
+            std::fs::read(acquired.join("fid")).unwrap()
+        );
+
+        let committed = app.inova_template.as_ref().unwrap().bytes.clone();
+        let displayed = app.contour_id;
+        app.run_command("fn1=2\nwft2d('ptype','not2dc',1,0,0,0,0,0,1,0)", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("fn1 must be a power-of-two")
+        );
+        assert_eq!(app.inova_template.as_ref().unwrap().bytes, committed);
+        assert_eq!(app.read_parameter("fn1", 1).unwrap(), Value::Real(2.0));
+        assert_eq!(app.contour_id, displayed);
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, raw);
     }
 
     #[test]

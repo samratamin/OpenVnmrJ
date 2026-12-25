@@ -114,6 +114,11 @@ after inspecting the FID. The F1 transform reads the saved `lpfft` or
 extension settings. Use the usual VNMR parameter assignments to edit the recipe.
 The shipped HSQC and zTOCSY archives run with their saved recipes. **F1 method**
 can switch the session to a Fourier-only recipe.
+After parameter-only recall, a successful 2D transform restores the acquired
+FID's acquisition settings to CURRENT and retains the processing recipe.
+`ft2d('nopars',…)` and `wft2d('nopars',…)` keep the recalled acquisition settings.
+The transform records the resolved `fn` and `fn1` and clears the baseline tilt
+and level.
 
 The native path covers complete, phase-paired hypercomplex FIDs and
 absolute-value COSY. It offers Fourier processing in F2, linear prediction

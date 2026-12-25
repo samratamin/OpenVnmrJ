@@ -227,6 +227,9 @@ pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
             Value::Text(mode) if mode == "t2dc" => options.direct_dc = Some(true),
             Value::Text(mode) if mode == "not2dc" => options.direct_dc = Some(false),
             Value::Text(mode) if mode == "t1dc" => options.indirect_dc = true,
+            Value::Text(mode) if mode == "nopars" && !name.ends_with('a') => {
+                options.skip_parameter_copy = true;
+            }
             Value::Text(mode) => bail!("Unsupported 2D processing option {mode}"),
             Value::Real(value) => {
                 ensure!((*value as f32).is_finite(), "2D coefficient out of range");

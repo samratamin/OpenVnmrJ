@@ -28,6 +28,7 @@ pub(crate) struct Options {
     pub archive_coefficients: bool,
     pub direct_dc: Option<bool>,
     pub indirect_dc: bool,
+    pub skip_parameter_copy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -680,6 +681,43 @@ fn rotate_quadrature([even, odd]: [Complex32; 2], [f2, f1]: [Complex32; 2]) -> [
 }
 
 #[cfg(test)]
+pub(crate) fn verify_reference_grid(
+    spectrum: &Spectrum,
+    reference: &[u8],
+    filename: &str,
+    tolerance: f64,
+) {
+    let n1 = spectrum.f1.count;
+    let n2 = spectrum.f2.count;
+    let (stored, remainder) = reference[88..].as_chunks::<16>();
+    assert_eq!(stored.len(), n1 * n2);
+    assert!(remainder.is_empty());
+    let mut total = 0.0;
+    let mut error = 0.0;
+    for (index, bytes) in stored.iter().enumerate() {
+        let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
+        let expected = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_be_bytes(*bytes));
+        for (expected, actual) in expected.zip([a.re, a.im, b.re, b.im]) {
+            total += f64::from(expected).powi(2);
+            error += f64::from(expected - actual).powi(2);
+        }
+    }
+    let relative = (error / total).sqrt();
+    eprintln!(
+        "{filename}: relative RMS error {relative:.3e} across {} quadrature points",
+        n1 * n2
+    );
+    assert!(
+        relative < tolerance,
+        "{filename}: {relative:.3e} >= {tolerance:.3e}"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -696,31 +734,7 @@ mod tests {
             };
             let spectrum = transform(&dataset, &dataset.params, &options).unwrap();
             let reference = std::fs::read(fixture.join(format!("{case}.dat"))).unwrap();
-            let n1 = spectrum.f1.count;
-            let n2 = spectrum.f2.count;
-            let stored = reference[88..].as_chunks::<16>().0;
-            assert_eq!(stored.len(), n1 * n2, "{case} grid {n1}x{n2}");
-            let mut total = 0.0;
-            let mut error = 0.0;
-            for (index, bytes) in stored.iter().enumerate() {
-                let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
-                for (expected, actual) in bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|w| f32::from_be_bytes(*w))
-                    .zip([a.re, a.im, b.re, b.im])
-                {
-                    total += f64::from(expected).powi(2);
-                    error += f64::from(expected - actual).powi(2);
-                }
-            }
-            eprintln!("{case}: relative error {}", (error / total).sqrt());
-            assert!(
-                (error / total).sqrt() < 1e-5,
-                "{case}: {}",
-                (error / total).sqrt()
-            );
+            verify_reference_grid(&spectrum, &reference, case, 1e-5);
         }
     }
 
@@ -1009,33 +1023,6 @@ mod tests {
             return;
         };
         let reference = std::fs::read(Path::new(&directory).join(filename)).unwrap();
-        let n1 = spectrum.f1.count;
-        let n2 = spectrum.f2.count;
-        let (stored, remainder) = reference[88..].as_chunks::<16>();
-        assert_eq!(stored.len(), n1 * n2);
-        assert!(remainder.is_empty());
-        let mut total = 0.0;
-        let mut error = 0.0;
-        for (index, bytes) in stored.iter().enumerate() {
-            let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
-            let expected = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| f32::from_be_bytes(*bytes));
-            for (expected, actual) in expected.zip([a.re, a.im, b.re, b.im]) {
-                total += f64::from(expected).powi(2);
-                error += f64::from(expected - actual).powi(2);
-            }
-        }
-        let relative = (error / total).sqrt();
-        eprintln!(
-            "{filename}: relative RMS error {relative:.3e} across {} quadrature points",
-            n1 * n2
-        );
-        assert!(
-            relative < tolerance,
-            "{filename}: {relative:.3e} >= {tolerance:.3e}"
-        );
+        verify_reference_grid(spectrum, &reference, filename, tolerance);
     }
 }
