@@ -350,6 +350,9 @@ in the new acquisition's parameter copy.
   rotor-centered refocusing and preserve the mixing and acquisition
   decoupling settings. `shapedtwopul1d` preserves both saved shapes
   and the original settling-time correction for d2 arrays.
+  `jmascacosh2d` combines the saved r-SNOB offsets, phases, and levels for
+  dual-band refocusing and preserves the constant-time evolution and
+  mixing-to-readout decoupling transition.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

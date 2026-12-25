@@ -439,6 +439,7 @@ pub(super) struct Onepul {
     shaped_onepul: Option<pboxpulse::ShapedOnepul>,
     shaped_two: Option<pboxpulse::ShapedTwoPul>,
     shaped_refocused: Option<pboxpulse::Refocused>,
+    shaped_jmas: Option<pboxpulse::Jmas>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
@@ -577,6 +578,7 @@ pub(super) struct IndirectAssets {
     recoupling_programs: Option<Arc<RecouplingPrograms>>,
     super2d: Option<Arc<super2d::Settings>>,
     pisema: Option<Arc<pisema::Settings>>,
+    shaped_jmas: Option<Arc<pboxpulse::JmasSettings>>,
 }
 
 impl IndirectAssets {
@@ -599,6 +601,9 @@ impl IndirectAssets {
                     )
                 })
                 .map(|name| pisema::Settings::read(params, name).map(Arc::new))
+                .transpose()?,
+            shaped_jmas: (params.text("seqfil") == Some("jmascacosh2d"))
+                .then(|| pboxpulse::JmasSettings::read(params).map(Arc::new))
                 .transpose()?,
             super2d: (params.text("seqfil") == Some("super2d"))
                 .then(|| super2d::Settings::read(params).map(Arc::new))
@@ -658,6 +663,7 @@ impl Onepul {
             recoupling_programs,
             super2d: super_settings,
             pisema: pisema_settings,
+            shaped_jmas: jmas_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -751,6 +757,7 @@ impl Onepul {
             || uses_recoupling
             || super_settings.is_some()
             || pisema_settings.is_some()
+            || jmas_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
             || interrupted
@@ -779,6 +786,7 @@ impl Onepul {
             || uses_recoupling
             || super_settings.is_some()
             || pisema_settings.is_some()
+            || jmas_settings.is_some()
             || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
             || matches!(
@@ -1049,10 +1057,15 @@ impl Onepul {
         let mut recoupling = None;
         let mut super2d = None;
         let mut pisema = None;
+        let mut shaped_jmas = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(settings) = pisema_settings {
+            if let Some(settings) = jmas_settings {
+                let experiment = pboxpulse::Jmas::new(settings, evolution, quadrature)?;
+                tx += experiment.duty_time(&decoupling);
+                shaped_jmas = Some(experiment);
+            } else if let Some(settings) = pisema_settings {
                 let tilt = if settings.tilt_count() == 0 {
                     0
                 } else {
@@ -1386,6 +1399,7 @@ impl Onepul {
             shaped_onepul,
             shaped_two,
             shaped_refocused,
+            shaped_jmas,
             moist,
             rfdr,
             presto,
@@ -1435,6 +1449,7 @@ impl Onepul {
             + trigger_time
             + self.observe_width
             + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
+            + self.shaped_jmas.as_ref().map_or(0, pboxpulse::Jmas::ticks)
             + self
                 .recoupling
                 .as_ref()
@@ -1635,6 +1650,9 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_refocused {
             records.extend(experiment.pattern(self, node));
         }
+        if let Some(experiment) = &self.shaped_jmas {
+            records.extend(experiment.pattern(self, node));
+        }
         if let Some(pisema) = &self.pisema {
             records.extend(pisema.pattern(self, node));
         }
@@ -1724,6 +1742,9 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_refocused {
             return experiment.acquisition_id(self);
         }
+        if let Some(experiment) = &self.shaped_jmas {
+            return experiment.acquisition_id(self);
+        }
         if self.lg_evolution.is_some() || self.lg_fm.is_some() {
             return 3;
         }
@@ -1772,7 +1793,8 @@ impl Onepul {
                 && self.homoecho.is_none()
                 && self.shaped_onepul.is_none()
                 && self.shaped_two.is_none()
-                && self.shaped_refocused.is_none(),
+                && self.shaped_refocused.is_none()
+                && self.shaped_jmas.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1967,6 +1989,8 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(experiment) = &self.moist {
                 experiment.standalone(self, contact, &mut fifo, node, startup, receive)?;
+            } else if let Some(experiment) = &self.shaped_jmas {
+                experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(pisema) = &self.pisema {
                 pisema.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(masapt) = &self.masapt {

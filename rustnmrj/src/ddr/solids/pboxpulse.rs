@@ -31,23 +31,32 @@ struct CalibratedShape {
     nominal: f64,
 }
 
-impl CalibratedShape {
+struct Rsnob {
+    nominal: f64,
+    width: f64,
+    offset: f64,
+    phase: f64,
+    fine: f64,
+    coarse: f64,
+}
+
+impl Rsnob {
     fn read(params: &Parameters, suffix: &str) -> Result<Self> {
         let field = |stem: &str| format!("{stem}X{suffix}");
         let bounded = |stem: &str, min, max| -> Result<f64> {
             let name = field(stem);
             let value = params
                 .number(&name)
-                .with_context(|| format!("Missing 400-MR shaped one-pulse {name}"))?;
+                .with_context(|| format!("Missing 400-MR shaped pulse {name}"))?;
             ensure!(
                 (min..=max).contains(&value),
-                "400-MR shaped one-pulse {name} is outside {min}–{max}"
+                "400-MR shaped pulse {name} is outside {min}–{max}"
             );
             Ok(value)
         };
         ensure!(
             params.text(&field("wv")) == Some("rsnob"),
-            "400-MR shaped one-pulse currently generates the r-SNOB waveform"
+            "400-MR shaped pulse currently generates the r-SNOB waveform"
         );
         let scale = if params.is_pulse(&field("pw")) {
             1e-6
@@ -62,15 +71,33 @@ impl CalibratedShape {
             rounded_hundredth(bounded("st", 0.0, 1.0)?) == 0.5,
             "400-MR r-SNOB requires the saved refocusing status of 0.5"
         );
+        Ok(Self {
+            nominal,
+            width: legacy_width,
+            offset,
+            phase,
+            fine: bounded("a", 0.01, 4095.0)?,
+            coarse: bounded("db", -16.0, 63.0)?,
+        })
+    }
+}
+
+impl CalibratedShape {
+    fn read(params: &Parameters, suffix: &str) -> Result<Self> {
+        let spec = Rsnob::read(params, suffix)?;
         saved_rate(params)?;
-        let text = rsnob(legacy_width, offset, phase);
-        let (state, width, words) = super::super::pattern::generated_rf("r-SNOB", &text, nominal)?;
+        let text = rsnob(spec.width, spec.offset, spec.phase);
+        Self::generated(&text, spec.nominal, spec.coarse, spec.fine)
+    }
+
+    fn generated(text: &str, nominal: f64, coarse: f64, fine: f64) -> Result<Self> {
+        let (state, width, words) = super::super::pattern::generated_rf("r-SNOB", text, nominal)?;
         Ok(Self {
             words,
             state,
             width,
-            fine: (bounded("a", 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32,
-            coarse: bounded("db", -16.0, 63.0)?,
+            fine: (fine * (65535.0 / 4095.0)) as u32,
+            coarse,
             nominal,
         })
     }
@@ -257,12 +284,12 @@ fn rounded_hundredth(value: f64) -> f64 {
     (100.0 * value).round_ties_even() / 100.0
 }
 
-fn rsnob(width: f64, offset: f64, initial_phase: f64) -> String {
+fn rsnob_amplitudes(width: f64) -> Vec<f64> {
     // r-SNOB coefficients from OpenVnmrJ's common/wavelib/refocusing/rsnob.
     const COEFFICIENTS: [f64; 5] = [0.5, -1.1472, 0.5572, -0.0829, 0.0525];
     let states = (width / STEPSIZE + 0.5).floor() as usize;
     let last = (states - 1) as f64;
-    let amplitudes: Vec<_> = (0..states)
+    (0..states)
         .map(|index| {
             let angle = std::f64::consts::TAU * index as f64 / last;
             COEFFICIENTS
@@ -271,7 +298,13 @@ fn rsnob(width: f64, offset: f64, initial_phase: f64) -> String {
                 .map(|(harmonic, coefficient)| coefficient * (harmonic as f64 * angle).cos())
                 .sum::<f64>()
         })
-        .collect();
+        .collect()
+}
+
+fn rsnob(width: f64, offset: f64, initial_phase: f64) -> String {
+    let amplitudes = rsnob_amplitudes(width);
+    let last = (amplitudes.len() - 1) as f64;
+
     let maximum = amplitudes
         .iter()
         .map(|value| value.abs())
@@ -290,6 +323,10 @@ fn rsnob(width: f64, offset: f64, initial_phase: f64) -> String {
                 (1000.0 * amplitude).round_ties_even() as u32,
             )
         });
+    render_samples(samples)
+}
+
+fn render_samples(samples: impl IntoIterator<Item = (u32, u32)>) -> String {
     let mut text = String::new();
     let mut previous = None;
     let mut repeats = 0;
@@ -460,6 +497,21 @@ fn programmed(decoupling: &AcquisitionDecoupling) -> bool {
     matches!(decoupling, AcquisitionDecoupling::PhaseModulated(_))
 }
 
+fn rotor_half(width: f64, rate: f64) -> f64 {
+    let period = delay_ticks(1.0 / rate) as f64 / super::super::CLOCK;
+    let mut periods = ((width + 4.95e-6) / period) as u32;
+    periods += periods % 2;
+    let half = 0.5 * (f64::from(periods) * period - width - 5e-6);
+    if half < 0.0 { half + period } else { half }
+}
+
+fn rotor_delays(half: f64) -> [u64; 2] {
+    [
+        delay_ticks((half - 2.5e-6).max(0.0)),
+        delay_ticks(half + 2.5e-6),
+    ]
+}
+
 pub(super) struct Refocused {
     pulse: CalibratedShape,
     rotor: [u64; 2],
@@ -471,17 +523,8 @@ pub(super) struct Refocused {
 impl Refocused {
     pub(super) fn read(params: &Parameters) -> Result<Self> {
         let pulse = CalibratedShape::read(params, "shp1")?;
-        let period = super::delay_ticks(1.0 / saved_rate(params)?) as f64 / super::super::CLOCK;
-        let mut periods = ((pulse.nominal + 4.95e-6) / period) as u32;
-        periods += periods % 2;
-        let mut half = 0.5 * (f64::from(periods) * period - pulse.nominal - 5e-6);
-        if half < 0.0 {
-            half += period;
-        }
-        let rotor = [
-            super::delay_ticks((half - 2.5e-6).max(0.0)),
-            super::delay_ticks(half + 2.5e-6),
-        ];
+        let half = rotor_half(pulse.nominal, saved_rate(params)?);
+        let rotor = rotor_delays(half);
         let tau = |name: &str| -> Result<u64> {
             let mut value = params
                 .number(name)
@@ -717,5 +760,369 @@ impl Refocused {
         fifo.flush();
         binary_table(fifo, 2, 8, 255);
         scan.contact_window(fifo, node, contact, [1, 2]);
+    }
+}
+
+// Dual-band r-SNOB refocusing for the stock constant-time J-MAS sequence.
+fn combined_rsnob(specs: [Rsnob; 2]) -> Result<CalibratedShape> {
+    let coarse = specs[0].coarse.max(specs[1].coarse);
+    let nominal = specs[0].nominal.max(specs[1].nominal);
+    // OpenVnmrJ roundamp clips combined Pbox fine power to 1023 before rounding.
+    let fine = specs
+        .iter()
+        .map(|spec| spec.fine * (2.303 * (spec.coarse - coarse) / 20.0).exp())
+        .sum::<f64>()
+        .min(1023.0)
+        .round();
+    let amplitudes = specs.each_ref().map(|spec| rsnob_amplitudes(spec.width));
+    let maximum = amplitudes
+        .each_ref()
+        .map(|samples| samples.iter().map(|value| value.abs()).fold(0.0, f64::max));
+    let fields = amplitudes.each_ref().map(|samples| {
+        let peak = samples.iter().map(|value| value.abs()).fold(0.0, f64::max);
+        rounded_hundredth(0.5 * peak / (STEPSIZE * samples.iter().sum::<f64>()))
+    });
+    let total = amplitudes[0].len().max(amplitudes[1].len());
+    let weights = [0, 1].map(|i| {
+        let fraction = specs[i].fine / (specs[0].fine + specs[1].fine);
+        let field_fraction = fields[i] / (fields[0] + fields[1]);
+        let flip = rounded_hundredth(180.0 * fraction / field_fraction);
+        (fields[i] * flip / 180.0) / maximum[i]
+    });
+    let mut samples = vec![[0.0_f64; 2]; total];
+    for (i, values) in amplitudes.into_iter().enumerate() {
+        let skip = (total - values.len() + 1) / 2;
+        let step = 360.0 * specs[i].offset * STEPSIZE;
+        let center = (total - 1) as f64 / 2.0;
+        for (index, value) in values.into_iter().enumerate() {
+            let index = index + skip;
+            let angle = (specs[i].phase + (index as f64 - center) * step).to_radians();
+            let (sin, cos) = angle.sin_cos();
+            let amplitude = value * weights[i];
+            samples[index][0] += amplitude * cos;
+            samples[index][1] += amplitude * sin;
+        }
+    }
+    let samples: Vec<_> = samples
+        .into_iter()
+        .map(|[real, imaginary]| {
+            (
+                imaginary.atan2(real).to_degrees().rem_euclid(360.0),
+                real.hypot(imaginary),
+            )
+        })
+        .collect();
+    let peak = samples
+        .iter()
+        .map(|&(_, magnitude)| magnitude)
+        .fold(0.0, f64::max);
+    ensure!(
+        peak > 0.0,
+        "400-MR dual-band r-SNOB waveform cancels to zero"
+    );
+    let text = render_samples(samples.into_iter().map(|(phase, amplitude)| {
+        (
+            (1000.0 * phase).round_ties_even() as u32,
+            (1_024_000.0 * amplitude / peak).round_ties_even() as u32,
+        )
+    }));
+    CalibratedShape::generated(&text, nominal, coarse, fine)
+}
+
+pub(super) struct JmasSettings {
+    pulse: CalibratedShape,
+    rotor: [u64; 2],
+    half: f64,
+    mixing: AcquisitionDecoupling,
+    initial_coarse: f64,
+    tau: [f64; 2],
+    zero_filter: f64,
+    width: f64,
+    power: u32,
+}
+
+impl JmasSettings {
+    pub(super) fn read(params: &Parameters) -> Result<Self> {
+        let pulse = combined_rsnob([Rsnob::read(params, "shca")?, Rsnob::read(params, "shco")?])?;
+        let rotor_half = rotor_half(pulse.nominal, saved_rate(params)?);
+        let half = (pulse.nominal + 2.0 * (rotor_half + 2.5e-6)) / 2.0;
+        let bounded = |name: &str, min, max| -> Result<f64> {
+            let number = params
+                .number(name)
+                .with_context(|| format!("Missing 400-MR shaped J-MAS {name}"))?;
+            ensure!(
+                (min..=max).contains(&number),
+                "400-MR shaped J-MAS {name} is outside {min}–{max}"
+            );
+            Ok(number)
+        };
+        let seconds = |name: &str, min, max| -> Result<f64> {
+            let scale = if params.is_pulse(name) { 1e-6 } else { 1.0 };
+            Ok(bounded(name, min / scale, max / scale)? * scale)
+        };
+        let tau = [seconds("taua", 0.0, 1.0)?, seconds("taub", 0.0, 1.0)?];
+        let points = bounded("ni", 1.0, 8192.0)?;
+        let sw = bounded("sw1", 1.0, 10_000_000.0)?;
+        ensure!(
+            tau[0] >= points / (2.0 * sw) + half,
+            "400-MR shaped J-MAS ni exceeds the saved first refocusing delay"
+        );
+        let width = seconds("pwX90", 0.05e-6, 100e-6)?;
+        Ok(Self {
+            pulse,
+            rotor: rotor_delays(rotor_half),
+            half,
+            mixing: qmas::decoupling_on(params, "Hmix")?,
+            initial_coarse: bounded("tpwr", -16.0, 63.0)?,
+            tau,
+            zero_filter: seconds("tZF", width, 1.0)? - width,
+            width,
+            power: (bounded("aX90", 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32,
+        })
+    }
+}
+
+pub(super) struct Jmas {
+    settings: std::sync::Arc<JmasSettings>,
+    intervals: [u64; 5],
+    quadrature: bool,
+}
+
+impl Jmas {
+    pub(super) fn new(
+        settings: std::sync::Arc<JmasSettings>,
+        evolution: f64,
+        quadrature: bool,
+    ) -> Result<Self> {
+        let JmasSettings {
+            tau,
+            half,
+            width,
+            zero_filter,
+            ..
+        } = *settings;
+        let half_evolution = evolution / 2.0;
+        let delays = [
+            tau[0] - half_evolution - half,
+            tau[0] + half_evolution - half - width - 3e-6,
+            tau[1] - half - width,
+            tau[1] - half - width / 2.0 - 3e-6,
+            zero_filter,
+        ];
+        ensure!(
+            delays.iter().all(|&delay| delay >= 0.0),
+            "400-MR shaped J-MAS refocusing delay is shorter than the saved RF pulses"
+        );
+        Ok(Self {
+            settings,
+            intervals: delays.map(delay_ticks),
+            quadrature,
+        })
+    }
+
+    fn width(&self) -> u64 {
+        delay_ticks(self.settings.width)
+    }
+
+    fn shaped_window(&self) -> [u64; 8] {
+        let [aux, attenuator, before, unblank, pulse, after] =
+            self.settings.pulse.intervals(self.settings.rotor);
+        [
+            aux,
+            attenuator,
+            before,
+            unblank,
+            pulse,
+            after,
+            ATTENUATOR_TICKS,
+            ATTENUATOR_SETTLE,
+        ]
+    }
+
+    fn mixing_ticks(&self) -> u64 {
+        self.intervals[..4].iter().sum::<u64>()
+            + 2 * self.shaped_window().into_iter().sum::<u64>()
+            + 3 * self.width()
+    }
+
+    pub(super) fn ticks(&self) -> u64 {
+        self.mixing_ticks() + self.intervals[4] + self.width()
+    }
+
+    pub(super) fn duty_time(&self, decoupling: &AcquisitionDecoupling) -> f64 {
+        let active = if matches!(
+            self.settings.mixing,
+            AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
+        ) {
+            2 * self.settings.pulse.width + 3 * self.width()
+        } else {
+            self.mixing_ticks()
+        };
+        let filter = if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
+            0
+        } else {
+            self.intervals[4]
+        };
+        (active + filter + self.width()) as f64 / super::super::CLOCK
+    }
+
+    fn pulse_id(&self, scan: &Onepul) -> u32 {
+        Refocused::mix_id(scan) + u32::from(programmed(&self.settings.mixing))
+    }
+
+    pub(super) fn acquisition_id(&self, scan: &Onepul) -> u32 {
+        self.pulse_id(scan) + 1
+    }
+
+    pub(super) fn pattern(&self, scan: &Onepul, node: &str) -> Option<Record> {
+        match (&self.settings.mixing, node) {
+            (_, "rf1") => Some(self.settings.pulse.record(self.pulse_id(scan))),
+            (AcquisitionDecoupling::PhaseModulated(program), "rf2") => {
+                Some(program.record(Refocused::mix_id(scan)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn emit(
+        &self,
+        scan: &Onepul,
+        contact: &Contact,
+        fifo: &mut Fifo,
+        node: &str,
+        startup: Option<&Startup>,
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
+        let startup =
+            startup.context("Use 400-MR site settings for shaped J-MAS power validation")?;
+        let initial = startup.channels[0].coarse_word(self.settings.initial_coarse)?;
+        let shaped = startup.channels[0].coarse_word(self.settings.pulse.coarse)?;
+        transfers::prepare_contact(
+            scan,
+            fifo,
+            node,
+            contact,
+            [9, 1],
+            [
+                [0, 0, 2, 2],
+                [if self.quadrature { 3 } else { 0 }; 4],
+                [1, 1, 3, 3],
+            ],
+        );
+        fifo.flush();
+        table(fifo, 2, &[0, 2, 0, 2]);
+        scan.contact_window(fifo, node, contact, [1, 2]);
+        let mix = &self.settings.mixing;
+        let mix_id = Refocused::mix_id(scan);
+        if node == "rf2" {
+            fifo.phase(PHASE_ZERO);
+            transfers::start(mix, fifo, mix_id, scan.scans);
+        }
+        let timed = !matches!(node, "rf1" | "lock1") && (node != "rf2" || !programmed(mix));
+        let phases = [[0, 2, 0, 2], [1, 3, 1, 3], [0; 4], [2; 4], [0; 4]];
+        let waits = [
+            self.intervals[0],
+            self.intervals[1],
+            0,
+            self.intervals[2],
+            self.intervals[3],
+        ];
+        for (index, (phases, wait)) in phases.into_iter().zip(waits).enumerate() {
+            let phase = index as u32 + 3;
+            let shape = matches!(phase, 3 | 6);
+            if node == "rf1" && phase == 5 {
+                fifo.pending.push(OBSERVE_READY);
+            }
+            fifo.flush();
+            transfers::publish(fifo, phase, phases);
+            if node == "rf1" {
+                if shape {
+                    self.refocus(scan, fifo, phase, wait, shaped, initial);
+                } else {
+                    observe_phase(fifo, phase);
+                    if phase != 5 {
+                        fifo.pending.push(0x1c00_0000 | self.settings.power);
+                        if phase == 7 {
+                            fifo.pending.push(AMPLIFIER[0]);
+                        }
+                        fifo.delay(wait);
+                    }
+                    self.hard_pulse(scan, fifo, phase);
+                }
+            } else if timed {
+                fifo.delay(wait);
+                if shape {
+                    for ticks in self.shaped_window() {
+                        fifo.delay(ticks);
+                    }
+                } else {
+                    fifo.delay(self.width());
+                }
+            }
+        }
+        fifo.flush();
+        table(fifo, 8, &[2; 4]);
+        let filter = self.intervals[4];
+        match node {
+            "rf1" => {
+                observe_phase(fifo, 8);
+                fifo.pending.push(AMPLIFIER[0]);
+                fifo.delay(filter);
+                self.hard_pulse(scan, fifo, 8);
+                scan.observe_acquire(fifo);
+            }
+            "rf2" => {
+                let mixing_ticks = [self.mixing_ticks()];
+                let delays: &[u64] = if programmed(mix) { &mixing_ticks } else { &[] };
+                transfers::stop(mix, fifo, mix_id, delays);
+                let id = self.acquisition_id(scan);
+                transfers::start(&scan.decoupling, fifo, id, scan.scans);
+                let mut delays = Vec::from([filter, self.width()]);
+                delays.extend(receive_delays(scan));
+                transfers::stop(&scan.decoupling, fifo, id, &delays);
+                fifo.pending.push(AMPLIFIER[1]);
+            }
+            "lock1" => {}
+            _ => {
+                fifo.delay(filter);
+                fifo.delay(self.width());
+                receive_other(scan, fifo, node, receive)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refocus(
+        &self,
+        scan: &Onepul,
+        fifo: &mut Fifo,
+        phase: u32,
+        wait: u64,
+        shaped: u32,
+        initial: u32,
+    ) {
+        let pulse = &self.settings.pulse;
+        observe_phase(fifo, phase);
+        fifo.pending.push(0x1c00_0000 | pulse.fine);
+        if phase == 6 {
+            fifo.pending.push(AMPLIFIER[0]);
+        }
+        fifo.delay(wait);
+        pulse.settle(fifo, shaped);
+        pulse.play(fifo, self.pulse_id(scan), phase, self.settings.rotor);
+        fifo.pending.extend([OBSERVE_BLANK, initial]);
+        fifo.delay(ATTENUATOR_SETTLE);
+        fifo.pending.push(AMPLIFIER[0]);
+        if phase == 3 {
+            fifo.pending.push(AMPLIFIER[0]);
+        }
+    }
+
+    fn hard_pulse(&self, scan: &Onepul, fifo: &mut Fifo, phase: u32) {
+        if phase != 5 {
+            fifo.pending.push(OBSERVE_READY);
+            observe_phase(fifo, phase);
+        }
+        scan.hard_pulse(fifo, self.width(), OBSERVE_POST);
     }
 }
