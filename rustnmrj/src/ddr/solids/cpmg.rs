@@ -6,7 +6,7 @@
 // Solidspack windowed CPMG detection. The receiver keeps one FID open while
 // RF1 is blanked for sampling and unblanked for the refocusing pulses.
 use super::super::{RTINIT, startup::Receiver};
-use super::{AcquisitionDecoupling, cpm::Cpm};
+use super::{AcquisitionDecoupling, Record, cpm::Cpm, pboxpulse};
 use super::{CTSS, Fifo, Onepul, PHASE_OPH, TASSIGN, TICKS_2US, delay_ticks, observe_phase, table};
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -21,7 +21,6 @@ const ZERO: u32 = 26;
 const LOOP: u32 = 0xacd0_0082;
 const END_LOOP: u32 = 0xacd0_0083;
 const DEC_LOOP_TIME: u32 = 0xacd0_0084;
-const RECEIVER_RECOVERY: u64 = TICKS_2US;
 const ADC_PERIOD: f64 = 2.0e-7;
 
 #[path = "cpmg/phases.rs"]
@@ -66,6 +65,12 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aXcpmg", "pwXcpmg", "r1Xcpmg", "r2Xcpmg", "r3Xcpmg", "edXcpmg", "tauXcpmg",
 ];
 
+struct Refocusing {
+    state: u32,
+    width: u64,
+    words: Vec<u32>,
+}
+
 pub(super) struct Train {
     preparation: Preparation,
     repeats: u32,
@@ -78,6 +83,8 @@ pub(super) struct Train {
     echo_power: u32,
     power: u32,
     pre_pulse: u64,
+    shaped: Option<Refocusing>,
+    receiver_recovery: u64,
     ad: u64,
 }
 
@@ -100,7 +107,8 @@ impl Train {
         let pulse = seconds("pwXcpmg", 0.05e-6, 100e-6)?;
         let first = period / 2.0 + edge - r1 - pulse / 2.0;
         let repeated = period - r1 - r2 - r3 - pulse;
-        let windows = [first, repeated - ad].map(|time| {
+        // NVPSG subtracts ad before r3 and pw. Preserve this order at ADC dwell boundaries.
+        let windows = [first, period - r1 - r2 - ad - r3 - pulse].map(|time| {
             // getcpmg quantizes each segment at the DDR's 5 MHz ADC dwell.
             ((1.0 / ADC_PERIOD) * time).trunc() * ADC_PERIOD
         });
@@ -121,13 +129,29 @@ impl Train {
         } else {
             seconds("pwX90", 0.05e-6, 100e-6)?
         };
+        let shaped = (params.text("seqfil") == Some("qcpmgsh1d"))
+            .then(|| {
+                pboxpulse::cpmg_refocusing(params, pulse).map(|(state, width, words)| Refocusing {
+                    state,
+                    width,
+                    words,
+                })
+            })
+            .transpose()?;
+        let receiver_recovery = if shaped.is_some() {
+            delay_ticks(seconds("rof3", 0.05e-6, 5e-6)?)
+        } else {
+            TICKS_2US
+        };
         let before = (seconds("t1Xecho", 0.0, 1.0)? - echo / 2.0 - excitation / 2.0).max(0.0);
         let after = (seconds("t2Xecho", 0.0, 1.0)? - echo / 2.0 - r1 - edge - ad).max(0.0);
         Ok(Self {
             preparation,
             repeats: cycles as u32 - 1,
             recovery: [r1, r2].map(delay_ticks),
-            duration: delay_ticks(pulse),
+            duration: shaped
+                .as_ref()
+                .map_or_else(|| delay_ticks(pulse), |shape| shape.width),
             windows: windows.map(delay_ticks),
             gaps: [first - windows[0], repeated - windows[1]].map(delay_ticks),
             echo_delays: [before, after].map(delay_ticks),
@@ -139,6 +163,8 @@ impl Train {
             } else {
                 delay_ticks(seconds("rof1", 0.0, 1e-3)?)
             },
+            shaped,
+            receiver_recovery,
             ad: delay_ticks(ad),
         })
     }
@@ -174,7 +200,7 @@ impl Train {
     fn cycle_ticks(&self) -> u64 {
         self.recovery.iter().sum::<u64>()
             + self.duration
-            + RECEIVER_RECOVERY
+            + self.receiver_recovery
             + self.gaps[1]
             + self.windows[1]
     }
@@ -194,8 +220,9 @@ impl Train {
         let observe = node == "rf1";
         let decouple = node == "rf2";
         let receive = node == "ddr1";
-        let programmed =
-            decouple && matches!(scan.decoupling, AcquisitionDecoupling::PhaseModulated(_));
+        let decoupling_program =
+            matches!(scan.decoupling, AcquisitionDecoupling::PhaseModulated(_));
+        let programmed = decouple && decoupling_program;
         if observe {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
@@ -330,7 +357,7 @@ impl Train {
             fifo.delay(self.gaps[0]);
         }
 
-        self.emit_loop(&mut fifo, node, receiver, programmed, timed);
+        self.emit_loop(&mut fifo, node, receiver, decoupling_program, timed);
 
         if observe {
             fifo.pending.extend([0x0801_0010, 0x0802_9029]);
@@ -408,12 +435,25 @@ impl Train {
         }
     }
 
+    fn shape_id(programmed: bool) -> u32 {
+        1 + u32::from(programmed)
+    }
+
+    pub(super) fn pattern(&self, scan: &Onepul) -> Option<Record> {
+        let waveform = self.shaped.as_ref()?;
+        let id = Self::shape_id(matches!(
+            scan.decoupling,
+            AcquisitionDecoupling::PhaseModulated(_)
+        ));
+        Some(super::super::pattern::record(id, waveform.words.clone()))
+    }
+
     fn emit_loop(
         &self,
         fifo: &mut Fifo,
         node: &str,
         receiver: &Receiver,
-        programmed: bool,
+        decoupling_program: bool,
         timed: bool,
     ) {
         fifo.flush();
@@ -430,17 +470,32 @@ impl Train {
             }
             fifo.delay(self.recovery[0]);
             if node == "rf1" {
-                fifo.pending.push(0x0800_6006);
-            }
-            fifo.delay(self.duration);
-            if node == "rf1" {
-                fifo.pending.push(0x0800_6000);
+                if let Some(shape) = &self.shaped {
+                    fifo.pending.push(0x0803_9039);
+                    fifo.flush();
+                    fifo.code.extend([TASSIGN, 3, CT, 74]);
+                    fifo.phase(74);
+                    fifo.pending
+                        .extend([0x0800_6006, 0x0400_0000 | shape.state]);
+                    fifo.flush();
+                    // RF1 remains timed while RF2 runs the programmed decoupler.
+                    fifo.code
+                        .extend([0xacd0_0008, Self::shape_id(decoupling_program)]);
+                    fifo.pending
+                        .extend([0x0800_6000, 0x1000_0000, 0x1800_ffff, 0x0800_9000]);
+                } else {
+                    fifo.pending.push(0x0800_6006);
+                    fifo.delay(self.duration);
+                    fifo.pending.push(0x0800_6000);
+                }
+            } else {
+                fifo.delay(self.duration);
             }
             fifo.delay(self.recovery[1]);
             if node == "rf1" {
                 fifo.pending.extend([0x0802_f000, 0x0801_9000]);
             }
-            fifo.delay(RECEIVER_RECOVERY);
+            fifo.delay(self.receiver_recovery);
             if node == "ddr1" {
                 fifo.pending.push(0x0800_8008);
             }
@@ -453,7 +508,7 @@ impl Train {
         }
         fifo.flush();
         let length = fifo.code.len() - start - 1;
-        if programmed {
+        if node == "rf2" && decoupling_program {
             let ticks = self.cycle_ticks();
             fifo.code
                 .extend([DEC_LOOP_TIME, (ticks >> 32) as u32, ticks as u32]);

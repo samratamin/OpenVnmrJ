@@ -617,9 +617,9 @@ impl Sequence {
                 | "tancpxhahnecho" | "tancpxflip" | "tancpxedit" | "tancpxblew" | "tancpxdumbo"
                 | "tancpxpmlg" | "tancpxpips" | "tancpxfslg" | "onepultoss" | "tancpxtoss"
                 | "tancpxtoss5" | "onepulHrr" | "onepulhrr" | "onepuldfs" | "onepulsfs" | "repdfs"
-                | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "cpcpmg1d"
-                | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest" | "masapt1d"
-                | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
+                | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "qcpmgsh1d"
+                | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest"
+                | "masapt1d" | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
                 | "tancpxref",
             ) => Ok(Self::Onepul),
             Some(name)

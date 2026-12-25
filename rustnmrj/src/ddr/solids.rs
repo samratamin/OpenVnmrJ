@@ -106,7 +106,7 @@ pub(super) fn is_quadrupolar(name: &str) -> bool {
     qmas::supports(name)
 }
 pub(super) fn supports_quadrupolar_observe(name: &str) -> bool {
-    is_quadrupolar(name) || matches!(name, "qcpmg1d" | "repdfs") || is_presto(name)
+    is_quadrupolar(name) || matches!(name, "qcpmg1d" | "repdfs" | "qcpmgsh1d") || is_presto(name)
 }
 
 pub(super) fn whole_echo(name: &str) -> bool {
@@ -670,7 +670,10 @@ impl Onepul {
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
         let presto_name = sequence.filter(|name| is_presto(name));
-        let cpmg_sequence = matches!(sequence, Some("qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d"));
+        let cpmg_sequence = matches!(
+            sequence,
+            Some("qcpmg1d" | "qcpmgsh1d" | "cpcpmg1d" | "tancpechocpmg1d")
+        );
         ensure!(
             ((params.text("tn") == Some("C13")
                 || sequence.is_some_and(supports_quadrupolar_observe)
@@ -683,7 +686,7 @@ impl Onepul {
                 || proton_homoecho(params))
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
-                && !params.is_active("rof3"),
+                && (!params.is_active("rof3") || sequence == Some("qcpmgsh1d")),
             "400-MR solids requires a supported observe nucleus, proton decoupling, and standard receiver gating"
         );
         let bounded = |name: &str, min, max| -> Result<f64> {
@@ -1644,10 +1647,13 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
-        if node == "rf1"
-            && let Some(repeat) = &self.repeated_sweep
-        {
-            records.push(repeat.pattern(self));
+        if node == "rf1" {
+            if let Some(repeat) = &self.repeated_sweep {
+                records.push(repeat.pattern(self));
+            }
+            if let Some(train) = &self.cpmg {
+                records.extend(train.pattern(self));
+            }
         }
         if let Some(experiment) = &self.lg_evolution {
             records.extend(experiment.pattern(node));

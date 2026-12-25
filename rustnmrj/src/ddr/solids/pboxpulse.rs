@@ -45,39 +45,57 @@ struct Rsnob {
 }
 
 impl Rsnob {
-    fn read(params: &Parameters, suffix: &str) -> Result<Self> {
-        let field = |stem: &str| format!("{stem}X{suffix}");
-        let bounded = |stem: &str, min, max| -> Result<f64> {
-            let name = field(stem);
-            let value = params
-                .number(&name)
-                .with_context(|| format!("Missing 400-MR shaped pulse {name}"))?;
-            ensure!(
-                (min..=max).contains(&value),
-                "400-MR shaped pulse {name} is outside {min}–{max}"
-            );
-            Ok(value)
-        };
+    fn parameter(
+        params: &Parameters,
+        suffix: &str,
+        field: &str,
+        min: f64,
+        max: f64,
+    ) -> Result<f64> {
+        let name = format!("{field}X{suffix}");
+        let value = params
+            .number(&name)
+            .with_context(|| format!("Missing 400-MR shaped pulse {name}"))?;
         ensure!(
-            params.text(&field("wv")) == Some("rsnob"),
+            (min..=max).contains(&value),
+            "400-MR shaped pulse {name} is outside {min}–{max}"
+        );
+        Ok(value)
+    }
+
+    fn offset_phase(params: &Parameters, suffix: &str) -> Result<[f64; 2]> {
+        let bounded = |field, min, max| Self::parameter(params, suffix, field, min, max);
+        Ok([
+            rounded_hundredth(bounded("of", -50_000.0, 50_000.0)?),
+            rounded_hundredth(bounded("ph", -360.0, 360.0)?),
+        ])
+    }
+
+    fn modulation(params: &Parameters, suffix: &str) -> Result<[f64; 2]> {
+        ensure!(
+            params.text(&format!("wvX{suffix}")) == Some("rsnob"),
             "400-MR shaped pulse currently generates the r-SNOB waveform"
         );
-        let scale = if params.is_pulse(&field("pw")) {
+        let status = Self::parameter(params, suffix, "st", 0.0, 1.0)?;
+        ensure!(
+            rounded_hundredth(status) == 0.5,
+            "400-MR r-SNOB requires the saved refocusing status of 0.5"
+        );
+        Self::offset_phase(params, suffix)
+    }
+
+    fn read(params: &Parameters, suffix: &str) -> Result<Self> {
+        let bounded = |field, min, max| Self::parameter(params, suffix, field, min, max);
+        let [offset, phase] = Self::modulation(params, suffix)?;
+        let scale = if params.is_pulse(&format!("pwX{suffix}")) {
             1e-6
         } else {
             1.0
         };
         let nominal = bounded("pw", 10e-6 / scale, 0.05 / scale)? * scale;
-        let legacy_width = (nominal * 1e7).round_ties_even() / 1e7;
-        let offset = rounded_hundredth(bounded("of", -50_000.0, 50_000.0)?);
-        let phase = rounded_hundredth(bounded("ph", -360.0, 360.0)?);
-        ensure!(
-            rounded_hundredth(bounded("st", 0.0, 1.0)?) == 0.5,
-            "400-MR r-SNOB requires the saved refocusing status of 0.5"
-        );
         Ok(Self {
             nominal,
-            width: legacy_width,
+            width: rounded_width(nominal),
             offset,
             phase,
             fine: bounded("a", 0.01, 4095.0)?,
@@ -282,6 +300,94 @@ impl ShapedOnepul {
         }
         Ok(())
     }
+}
+
+fn rounded_width(seconds: f64) -> f64 {
+    (seconds * 1e7).round_ties_even() / 1e7
+}
+
+pub(super) fn cpmg_refocusing(params: &Parameters, width: f64) -> Result<(u32, u64, Vec<u32>)> {
+    saved_rate(params)?;
+    ensure!(
+        width >= 0.4e-6,
+        "400-MR shaped CPMG refocusing requires at least two waveform states"
+    );
+    let nominal = rounded_width(width);
+    let waveform = match params.text("wvXshp1") {
+        Some("rsnob") => {
+            let [offset, phase] = Rsnob::modulation(params, "shp1")?;
+            rsnob(nominal, offset, phase)
+        }
+        Some("wurst180" | "wurst2i") => {
+            let [offset, phase] = Rsnob::offset_phase(params, "shp1")?;
+            let status = rounded_hundredth(Rsnob::parameter(params, "shp1", "st", 0.0, 1.0)?);
+            let mode = if params.text("wvXshp1") == Some("wurst180") {
+                Wurst::Linear
+            } else {
+                Wurst::CosineSquared
+            };
+            wurst(nominal, offset, phase, status, mode)?
+        }
+        wave => anyhow::bail!(
+            "400-MR shaped CPMG needs rsnob, wurst180, or wurst2i (saved wvXshp1={wave:?})"
+        ),
+    };
+    super::super::pattern::generated_rf("shaped CPMG", &waveform, width)
+}
+
+enum Wurst {
+    Linear,
+    CosineSquared,
+}
+
+fn wurst(width: f64, offset: f64, phase: f64, status: f64, mode: Wurst) -> Result<String> {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let count = shape_states(width);
+    let last = (count - 1) as f64;
+    let indices = (0..count).map(|index| 1.0 - 2.0 * index as f64 / last);
+    let power = match mode {
+        Wurst::Linear => 40,
+        Wurst::CosineSquared => 2,
+    };
+    // WURST parameters and phase formulas follow the OpenVnmrJ Pbox wave library.
+    let amplitude = |position: f64| 1.0 - (FRAC_PI_2 * position).sin().powi(power);
+    let peak = indices.clone().map(amplitude).fold(0.0, f64::max);
+    ensure!(peak > 0.0, "400-MR WURST needs at least one nonzero sample");
+    let bandwidth = match mode {
+        Wurst::Linear => {
+            let threshold = indices
+                .clone()
+                .position(|point| amplitude(point) >= 0.5)
+                .context("400-MR WURST lacks a half-power point")?;
+            40.0 / (0.5 - threshold as f64 / count as f64)
+        }
+        Wurst::CosineSquared => 20.0,
+    };
+    let pivot = if status < 0.5 { 1.0 } else { 0.5 };
+    let shift = 360.0 * offset * STEPSIZE;
+    let samples = indices.enumerate().map(|(index, position)| {
+        let intrinsic = match mode {
+            Wurst::Linear => -0.125 * TAU * bandwidth * position * position,
+            Wurst::CosineSquared => {
+                -bandwidth
+                    * (17.0 + 24.0 * FRAC_PI_2.powi(2) * position * position
+                        - 16.0 * (PI * position).cos()
+                        - (TAU * position).cos())
+                    / (24.0 * PI)
+            }
+        };
+        let value = amplitude(position);
+        let angle = if value == 0.0 {
+            0.0
+        } else {
+            intrinsic.to_degrees() + phase + (index as f64 + 0.5 - count as f64 * pivot) * shift
+        };
+        (
+            (1000.0 * angle).round_ties_even().rem_euclid(360_000.0) as u32,
+            (1_024_000.0 * value / peak).round_ties_even() as u32,
+        )
+    });
+    Ok(render_samples(samples))
 }
 
 fn rounded_hundredth(value: f64) -> f64 {

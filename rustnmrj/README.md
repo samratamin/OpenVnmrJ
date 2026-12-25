@@ -358,6 +358,8 @@ in the new acquisition's parameter copy.
   `repdfs` repeats the double-frequency sweep and stores all `nf` traces
   per FID block. The receiver accepts separate or grouped `nfmod` uploads
   and keeps complete blocks when acquisition is aborted.
+  `qcpmgsh1d` generates saved r-SNOB, WURST-180, and WURST2i
+  refocusing waveforms with the original CPMG timing and receiver windows.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

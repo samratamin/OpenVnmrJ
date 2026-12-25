@@ -79,7 +79,9 @@ pub(super) fn supports(name: &str) -> bool {
 }
 
 pub(super) fn uses_raw_receiver(name: &str) -> bool {
-    supports(name) || phase_train::supports(name) || matches!(name, "wpmlgxmx1d1" | "hssmall")
+    supports(name)
+        || phase_train::supports(name)
+        || matches!(name, "wpmlgxmx1d1" | "hssmall" | "qcpmgsh1d")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
