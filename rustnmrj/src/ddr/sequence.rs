@@ -623,9 +623,9 @@ impl Sequence {
                 Ok(Self::Onepul)
             }
             Some("wpmlgxmx1d1") => Ok(Self::WindowedShapedPmlg),
-            Some("wpmlg2d") => Ok(Self::WindowedPmlg2d(
+            Some(name @ ("wpmlg2d" | "c7inadwpmlg2d")) => Ok(Self::WindowedPmlg2d(
                 Indirect::saved(params, false)?,
-                super::solid_windows::phase_train::WindowedPhaseTrain::read(params, "wpmlg2d")?,
+                super::solid_windows::phase_train::WindowedPhaseTrain::read(params, name)?,
             )),
             Some(name) if super::solid_windows::phase_train::supports(name) => {
                 Ok(Self::WindowedPhaseTrain(
@@ -938,6 +938,17 @@ impl Sequence {
                 elements.push(super::solid_windows::shaped_pmlg::element(
                     params, patterns,
                 )?);
+            }
+            Self::WindowedPmlg2d(plan, window)
+                if params.text("seqfil") == Some("c7inadwpmlg2d") =>
+            {
+                let pulse = solids::windowed_c7_pmlg(params, patterns)?;
+                window.check_c7_duty(params, pulse, plan.delay(plan.increments - 1))?;
+                for index in 0..plan.increments {
+                    for phase in 0..plan.phases {
+                        elements.push(window.c7_element(pulse, plan.delay(index), phase == 1));
+                    }
+                }
             }
             Self::WindowedPmlg2d(plan, window) => {
                 let mix = window.pmlg_mix(params, plan.delay(plan.increments - 1))?;

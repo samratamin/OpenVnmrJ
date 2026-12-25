@@ -314,3 +314,6 @@ capacity reply and requires the host to retry the query before download.
   a saved transmitter offset, and zero initial evolution.
 - Shaped PMLG XMX is compared with and without a transmitter offset,
   including the waveform bytes and phase advancement each receiver cycle.
+- The C7 INADEQUATE windowed PMLG cases compare three waveform
+  downloads and all six controller timelines, including zero initial
+  evolution and compensation for a negative C7 offset.

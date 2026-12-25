@@ -68,6 +68,10 @@ pub(in super::super) fn programs(params: &Parameters) -> Result<Option<Arc<Progr
         "sc14inad2d" => "sc14",
         _ => "spc5",
     };
+    build(params, suffix).map(|program| Some(Arc::new(program)))
+}
+
+fn build(params: &Parameters, suffix: &str) -> Result<Programs> {
     let pulse = seconds(params, &format!("pwX{suffix}"), 0.05e-6, 0.01)?;
     let offset = value(params, &format!("ofX{suffix}"), -200_000.0, 200_000.0)?;
     let power = fine(params, &format!("aX{suffix}"))?;
@@ -140,12 +144,47 @@ pub(in super::super) fn programs(params: &Parameters) -> Result<Option<Arc<Progr
     };
     let first = build();
     let second = build();
-    Ok(Some(Arc::new(Programs {
+    Ok(Programs {
         power,
         offset,
         first,
         second,
-    })))
+    })
+}
+
+pub(super) fn windowed_pmlg(
+    params: &Parameters,
+    patterns: &mut super::super::pattern::Patterns,
+) -> Result<super::super::solid_windows::phase_train::C7Evolution> {
+    let Programs {
+        power,
+        offset,
+        first,
+        second,
+    } = build(params, "c7")?;
+    let excitation = patterns.generated_decoupling(
+        0,
+        "\0solid/c7X0".into(),
+        ramp::STEP_TICKS,
+        first.states,
+        first.words,
+    )?;
+    let (pmlg_power, pmlg) = super::pmlg_evolution(params, patterns)?;
+    let refocusing = patterns.generated_decoupling(
+        0,
+        "\0solid/c7X1".into(),
+        ramp::STEP_TICKS,
+        second.states,
+        second.words,
+    )?;
+    Ok(super::super::solid_windows::phase_train::C7Evolution {
+        pulses: [excitation, refocusing],
+        power,
+        offset,
+        pmlg,
+        pmlg_power,
+        tilt: super::delay_ticks(seconds(params, "pwXtilt", 0.05e-6, 100e-6)?),
+    })
 }
 
 fn supercycle(count: usize, increment: f64) -> Vec<f64> {

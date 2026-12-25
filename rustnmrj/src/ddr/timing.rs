@@ -2142,6 +2142,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_c7_windowed_pmlg_invalid_power_and_cycle_settings() {
+        for (name, value, diagnostic) in [
+            ("aXc7", 4096.0, "aXc7=4096"),
+            ("qXc7", 0.0, "qXc7=0"),
+            ("pwXtilt", 0.0, "pwXtilt=0"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture("400mr-c7inadwpmlg2d.par/procpar"),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe C7 PMLG must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_pmlg_2d_rf_overdrive_and_excessive_duty() {
         for (name, value, diagnostic) in [
             ("aXpmlg", 4096.0, "aXpmlg=4096"),

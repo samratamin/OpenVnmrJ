@@ -50,6 +50,13 @@ mod inversion;
 mod multipulse;
 pub(super) const DUMBO_PHASES: [f64; 64] = multipulse::DUMBO;
 
+pub(super) fn windowed_c7_pmlg(
+    params: &Parameters,
+    patterns: &mut super::pattern::Patterns,
+) -> Result<super::solid_windows::phase_train::C7Evolution> {
+    recoupling::windowed_pmlg(params, patterns)
+}
+
 pub(super) fn pmlg_evolution(
     params: &Parameters,
     patterns: &mut super::pattern::Patterns,

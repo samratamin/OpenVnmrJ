@@ -75,6 +75,11 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
     "phase",
     "array",
     "srate",
+    "pwXtilt",
+    "pwXc7",
+    "qXc7",
+    "aXc7",
+    "ofXc7",
     "qXdcf",
     "scXdcf",
     "ca1Xdcf",
@@ -102,6 +107,7 @@ pub(in super::super) fn supports(name: &str) -> bool {
             | "wpmlgxmx1d"
             | "wsam1d"
             | "wpmlg2d"
+            | "c7inadwpmlg2d"
     )
 }
 
@@ -110,6 +116,30 @@ pub(in super::super) struct PmlgEvolution {
     pub power: u32,
     pub waveform: Decoupling,
     pub mix: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) struct C7Evolution {
+    pub pulses: [Decoupling; 2],
+    pub power: u32,
+    pub offset: f64,
+    pub pmlg: Decoupling,
+    pub pmlg_power: u32,
+    pub tilt: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Preparation {
+    Pmlg {
+        evolution: PmlgEvolution,
+        delay: u64,
+        second: bool,
+    },
+    C7 {
+        evolution: C7Evolution,
+        delay: u64,
+        phases: [u32; 2],
+    },
 }
 
 pub(in super::super) struct WindowedPhaseTrain {
@@ -156,8 +186,8 @@ impl WindowedPhaseTrain {
             |key: &str| number(key, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
         let tilted = name == "wdumbot1d";
         let sam = name == "wsam1d";
-        let two_dimensional = name == "wpmlg2d";
-        let pmlg = matches!(name, "wpmlg1d" | "wpmlgxmx1d" | "wpmlg2d");
+        let two_dimensional = matches!(name, "wpmlg2d" | "c7inadwpmlg2d");
+        let pmlg = two_dimensional || matches!(name, "wpmlg1d" | "wpmlgxmx1d");
         let generated = name == "wdumbogen1d";
         let xmx = matches!(name, "wdumboxmx1d" | "wpmlgxmx1d");
         let two_prep = !tilted && !xmx && !sam;
@@ -395,14 +425,60 @@ impl WindowedPhaseTrain {
         delay: f64,
         second: bool,
     ) -> Element {
-        self.build_element(Some((pulse, delay_ticks(delay), second)))
+        self.build_element(Some(Preparation::Pmlg {
+            evolution: pulse,
+            delay: delay_ticks(delay),
+            second,
+        }))
     }
 
-    fn build_element(&self, evolution: Option<(PmlgEvolution, u64, bool)>) -> Element {
+    pub(in super::super) fn check_c7_duty(
+        &self,
+        params: &Parameters,
+        pulse: C7Evolution,
+        maximum: f64,
+    ) -> Result<()> {
+        let train = u64::from(self.count) * u64::from(self.steps_per_cycle) * self.step;
+        let excitation = pulse
+            .pulses
+            .iter()
+            .map(|wave| wave.cycle_ticks)
+            .sum::<u64>()
+            + 2 * pulse.tilt
+            + self.prep.iter().sum::<u64>()
+            + delay_ticks(maximum);
+        let total = self.recycle
+            + 320
+            + excitation
+            + delay_ticks(params.number("at").context("Missing at")?);
+        ensure!(
+            excitation + train <= total / 10,
+            "400-MR C7 PMLG exceeds the original 10% RF duty limit"
+        );
+        Ok(())
+    }
+
+    pub(in super::super) fn c7_element(
+        &self,
+        pulse: C7Evolution,
+        delay: f64,
+        second: bool,
+    ) -> Element {
+        let angle = delay * pulse.offset * 65536.0;
+        let angle = (angle + angle.signum() * 0.5005) as i32 as u32;
+        self.build_element(Some(Preparation::C7 {
+            evolution: pulse,
+            delay: delay_ticks(delay),
+            phases: [if second { 8192 } else { 0 }, angle],
+        }))
+    }
+
+    fn build_element(&self, evolution: Option<Preparation>) -> Element {
         let tilted = self.tilt.is_some();
         let two_prep = self.prep[1] > 0;
+        let c7 = matches!(evolution, Some(Preparation::C7 { .. }));
         let [phase_register, zero_register, receiver, window, steps] = if evolution.is_some() {
-            [0, 0, 8, 7, 10]
+            [0, 0, 8, 7, if c7 { 20 } else { 10 }]
         } else if tilted {
             [49, 48, 2, 1, 20]
         } else if two_prep {
@@ -476,6 +552,24 @@ impl WindowedPhaseTrain {
             setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
             initial_phase.push((QUARTER_TURN as usize, self.base_phase_scale));
         }
+        if let Some(Preparation::C7 {
+            phases: [first, second],
+            ..
+        }) = evolution
+        {
+            setup.extend([
+                0xacd0_0067,
+                first,
+                30,
+                0xacd0_0067,
+                second,
+                31,
+                0xacd0_0067,
+                0,
+                32,
+            ]);
+            initial_phase.extend([(30, first), (31, second)]);
+        }
         setup.extend(table(receiver, &self.receiver_phases));
         setup.extend([0xacd0_007f, receiver, CTSS, 13]);
         if evolution.is_none() {
@@ -486,7 +580,9 @@ impl WindowedPhaseTrain {
             setup.extend([0xacd0_0067, 0, zero_register]);
         }
         let mut events = vec![Event::PhaseCode(setup)];
-        if evolution.is_none() {
+        if c7 {
+            events.push(fine_phase(30));
+        } else if evolution.is_none() {
             events.push(fine_phase(phase_register));
         }
         let excitation = if evolution.is_some() {
@@ -494,10 +590,14 @@ impl WindowedPhaseTrain {
         } else {
             self.receiver_phases
         };
+        let excitation_power = match evolution {
+            Some(Preparation::C7 { evolution, .. }) => evolution.power,
+            _ => self.prep_power,
+        };
         events.extend([
             Event::PhaseCode(table(0, &excitation)),
             phase(PHASE_TABLE, Some([0, CTSS])),
-            Event::FinePower(self.prep_power),
+            Event::FinePower(excitation_power),
             blank(0, false),
             blank(1, false),
             Event::Delay(self.recycle),
@@ -514,7 +614,12 @@ impl WindowedPhaseTrain {
             },
             Event::Delay(160),
         ]);
-        if let Some((evolution, delay, second)) = evolution {
+        if let Some(Preparation::Pmlg {
+            evolution,
+            delay,
+            second,
+        }) = evolution
+        {
             events.extend([
                 prep_pulse(0, self.prep[0], Vec::new()),
                 prep_pulse(1, self.prep[1], table(1, &[1; 4])),
@@ -536,6 +641,45 @@ impl WindowedPhaseTrain {
                 prep_pulse(3, self.prep[0], table(3, &[if second { 3 } else { 0 }; 4])),
                 Event::Delay(evolution.mix),
             ]);
+        }
+        if let Some(Preparation::C7 {
+            evolution, delay, ..
+        }) = evolution
+        {
+            pulse_train(
+                &mut events,
+                0,
+                Vec::new(),
+                evolution.power,
+                evolution.pulses[0],
+                evolution.pulses[0].cycle_ticks,
+            );
+            events.extend([
+                Event::FinePower(self.prep_power),
+                prep_pulse(1, evolution.tilt, table(1, &[1; 4])),
+            ]);
+            pulse_train(
+                &mut events,
+                2,
+                table(2, &[0; 4]),
+                evolution.pmlg_power,
+                evolution.pmlg,
+                delay,
+            );
+            events.extend([
+                Event::FinePower(self.prep_power),
+                prep_pulse(3, evolution.tilt, table(3, &[3; 4])),
+                fine_phase(31),
+            ]);
+            pulse_train(
+                &mut events,
+                4,
+                table(4, &self.receiver_phases),
+                evolution.power,
+                evolution.pulses[1],
+                evolution.pulses[1].cycle_ticks,
+            );
+            events.extend([fine_phase(32), Event::FinePower(self.prep_power)]);
         }
         events.extend([
             Event::StartAcquisition(400),
@@ -691,6 +835,33 @@ pub(super) fn initial_value(
     allocate(words, counter);
     words.extend([0xacd0_0067, value, register]);
     low_core.push((register as usize, value));
+}
+
+fn pulse_train(
+    events: &mut Vec<Event>,
+    id: u32,
+    definition: Vec<u32>,
+    power: u32,
+    waveform: Decoupling,
+    elapsed: u64,
+) {
+    events.push(blank(0, false));
+    if !definition.is_empty() {
+        events.push(Event::PhaseCode(definition));
+    }
+    events.extend([
+        phase(PHASE_TABLE, Some([id, CTSS])),
+        tx(true),
+        Event::FinePower(power),
+        Event::ProgramStart {
+            channel: 0,
+            waveform,
+        },
+        Event::Delay(elapsed),
+        Event::ProgramStop(0),
+        tx(false),
+        blank(0, false),
+    ]);
 }
 
 fn pmlg_angles(q: f64) -> Vec<f64> {

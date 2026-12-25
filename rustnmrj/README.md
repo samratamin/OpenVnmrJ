@@ -320,6 +320,9 @@ in the new acquisition's parameter copy.
   phase supercycles used in windowed detection.
   `wpmlg2d` also preserves the F1 PMLG waveform, States phase pairing,
   and rotor-rounded mixing delay, then uses F2 windowed PMLG readout.
+  `c7inadwpmlg2d` uses the two POST-C7 pulse trains and F1 PMLG
+  evolution with offset phase correction and States quadrature,
+  followed by the same F2 receiver loop.
   `wpmlgxmx1d1` plays the PMLG waveform between receiver windows and
   advances the original XMX and offset phase increments.
   `wsam1d` uses the saved SAM rotor-cycle count and RF level to
