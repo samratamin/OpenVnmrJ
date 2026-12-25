@@ -1044,6 +1044,7 @@ mod tests {
             std::fs::copy(fixture(file), dest).unwrap();
         }
         let fixtures = [
+            "400mr-cosy-streaming.par",
             "400mr-s2pul.par",
             "400mr-site-edited.par",
             "400mr-hahnecho1d.par",

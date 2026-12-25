@@ -2,7 +2,7 @@
 // Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
-// Native DDR download and FID receive for resident, single-receiver C PSG programs.
+// Native DDR download and FID receive for single-receiver C PSG programs.
 // Controller records and transfer commands follow nvsendproc, nvrecvproc,
 // nvpsg/PSGFileHeader.h and the unchanged monitor/data IDL.
 use super::{DISCOVERY_TIMEOUT, Monitor, POLL, REQUEST_TIMEOUT, participant, reliable, wire};
@@ -44,6 +44,8 @@ const MAX_FRAGMENT: usize = 32_000;
 const MAX_ASSET: usize = 64 * 1024 * 1024;
 const MAX_RECEIVER_PACKET: usize = 64_000;
 const DOWNLOAD: i16 = 1;
+// nvacq/AParser.h sets the firmware startup waterline in A-code records.
+const PARSE_AHEAD_COUNT: usize = 64;
 const BUFFER_QUERY: i16 = 6;
 const BUFFER_REPLY: i16 = 7;
 const TRANSFER_START: i16 = 8;
@@ -846,12 +848,12 @@ impl Transfer {
         Ok(())
     }
 
-    fn capacity(&mut self, node: &str, peer: GUID) -> Result<i16> {
+    fn capacity(&mut self, node: &str, peer: GUID, max_queries: usize) -> Result<i16> {
         let mut next_query = Instant::now();
         let deadline = next_query + REQUEST_TIMEOUT;
         let mut queries = 0;
         while Instant::now() < deadline {
-            if queries < 3 && Instant::now() >= next_query {
+            if queries < max_queries && Instant::now() >= next_query {
                 self.download_command(node, BUFFER_QUERY, 0, "Query for NBufs")?;
                 queries += 1;
                 next_query = Instant::now() + Duration::from_millis(750);
@@ -938,6 +940,191 @@ impl Transfer {
             "DDR receiver did not acknowledge command {command}"
         );
         Ok(())
+    }
+}
+
+struct ControllerDownload<'a> {
+    node: &'a str,
+    peer: GUID,
+    remaining: &'a [Record],
+    total: usize,
+    capacity: usize,
+    slots: usize,
+    query_pending: bool,
+    announced: bool,
+}
+
+impl ControllerDownload<'_> {
+    fn send_next(
+        &mut self,
+        transfer: &Transfer,
+        label: &str,
+        cancel: &AtomicBool,
+        log: &dyn Fn(String),
+    ) -> Result<bool> {
+        let Some((record, remaining)) = self.remaining.split_first() else {
+            return Ok(false);
+        };
+        if self.slots == 0 || !transfer.send_record(self.node, label, record, cancel)? {
+            return Ok(false);
+        }
+        self.remaining = remaining;
+        self.slots -= 1;
+        if remaining.is_empty() {
+            log(format!("{} received {} DDS records", self.node, self.total));
+        }
+        Ok(true)
+    }
+
+    fn finish_if_sent(&mut self, transfer: &Transfer) -> Result<()> {
+        if self.announced && self.remaining.is_empty() {
+            transfer.download_command(self.node, TRANSFER_COMPLETE, 0, "Transfer Cmplt")?;
+            self.announced = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DownloadPlan<'a> {
+    label: &'a str,
+    nodes: Vec<ControllerDownload<'a>>,
+    streaming: bool,
+}
+
+impl<'a> DownloadPlan<'a> {
+    fn prepare(
+        program: &'a Program,
+        label: &'a str,
+        peers: &BTreeMap<String, GUID>,
+        transfer: &mut Transfer,
+        log: &dyn Fn(String),
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        let can_stream = program.elements as usize >= PARSE_AHEAD_COUNT;
+        let mut nodes = Vec::with_capacity(peers.len());
+        for (node, records) in &program.controllers {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let peer = peers[node];
+            // Capacity replies are not tagged with a request ID. While
+            // streaming, avoid extra requests whose replies could be stale
+            // by the time the next block of A-codes needs a credit.
+            let queries = if can_stream { 1 } else { 3 };
+            let available = transfer.capacity(node, peer, queries)?;
+            let capacity = usize::try_from(available).with_context(|| {
+                format!("{node} reported invalid DDS buffer capacity {available}")
+            })?;
+            let codes = records.iter().filter(|record| record.kind == 2).count();
+            let startup = records.len() - codes + codes.min(PARSE_AHEAD_COUNT);
+            ensure!(
+                capacity >= startup,
+                "{node} reports {available} free named buffers. This experiment needs {startup} buffers before the firmware parser can start"
+            );
+            log(format!("{node} reports {available} free named buffers"));
+            nodes.push(ControllerDownload {
+                node,
+                peer,
+                remaining: records,
+                total: records.len(),
+                slots: capacity,
+                capacity,
+                query_pending: false,
+                announced: false,
+            });
+        }
+        let streaming = nodes.iter().any(|node| node.total > node.capacity);
+        Ok(Some(Self {
+            label,
+            nodes,
+            streaming,
+        }))
+    }
+
+    fn prefill(
+        &mut self,
+        transfer: &Transfer,
+        cancel: &AtomicBool,
+        log: &dyn Fn(String),
+    ) -> Result<bool> {
+        for node in &mut self.nodes {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            transfer.download_command(node.node, TRANSFER_START, 60, "Start of Transfer")?;
+            node.announced = true;
+        }
+        for node in &mut self.nodes {
+            while node.send_next(transfer, self.label, cancel, log)? {}
+        }
+        Ok(!cancel.load(Ordering::Acquire))
+    }
+
+    fn finish_ready(&mut self, transfer: &Transfer) -> Result<()> {
+        for node in &mut self.nodes {
+            node.finish_if_sent(transfer)?;
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        transfer: &mut Transfer,
+        master: GUID,
+        log: &dyn Fn(String),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if !self.streaming || self.nodes.iter().all(|node| !node.announced) {
+            return Ok(());
+        }
+        transfer.monitor.verify_master(master)?;
+        while let Some(sample) = transfer.replies.take_next_sample()? {
+            let writer = sample.sample_info().publication_handle();
+            if let Some(reply) = sample.into_value().value()
+                && reply.command == BUFFER_REPLY
+                && let Some(node) = self.nodes.iter_mut().find(|node| {
+                    node.query_pending
+                        && node.node == reply.node_id
+                        && node.peer.prefix == writer.prefix
+                })
+            {
+                let slots = usize::try_from(reply.status).with_context(|| {
+                    format!("{} returned invalid DDS buffer credits", node.node)
+                })?;
+                ensure!(
+                    (1..=node.capacity).contains(&slots),
+                    "{} DDS buffer credits {slots} exceed its verified capacity or report no free buffer",
+                    node.node
+                );
+                node.slots = slots;
+                node.query_pending = false;
+            }
+        }
+        for node in &mut self.nodes {
+            if !node.announced || cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            ensure!(
+                transfer.endpoint(transfer.control[node.node].guid()) == Some(node.peer),
+                "{} changed its DDS endpoint during A-code streaming",
+                node.node
+            );
+            if node.slots == 0 {
+                if !node.query_pending {
+                    transfer.download_command(node.node, BUFFER_QUERY, 0, "Query for NBufs")?;
+                    node.query_pending = true;
+                }
+            } else {
+                node.send_next(transfer, self.label, cancel, log)?;
+            }
+            node.finish_if_sent(transfer)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&self) -> bool {
+        self.nodes.iter().all(|node| !node.announced)
     }
 }
 
@@ -1073,7 +1260,7 @@ impl Acquisition<'_> {
             controllers.keys()
         ));
         let label = crate::inova::acquisition::buffer_label();
-        let mut announced = Vec::new();
+        let mut download = DownloadPlan::default();
         let mut ready = false;
         let mut running = false;
         let mut abort_sent = false;
@@ -1085,36 +1272,22 @@ impl Acquisition<'_> {
         self.header(&mut output)?;
         let mut progress = FidProgress::default();
         let mut result = (|| -> Result<bool> {
-            for (node, peer) in &controllers {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-                let available = transfer.capacity(node, *peer)?;
-                ensure!(
-                    usize::try_from(available)
-                        .is_ok_and(|slots| slots >= self.program.controllers[node].len()),
-                    "{node} reports {available} free named buffers. This experiment needs {} resident buffers",
-                    self.program.controllers[node].len()
-                );
-                (self.log)(format!("{node} reports {available} free named buffers"));
-            }
+            let Some(mut plan) = DownloadPlan::prepare(
+                self.program,
+                &label,
+                &controllers,
+                &mut transfer,
+                self.log,
+                self.cancel,
+            )?
+            else {
+                return Ok(false);
+            };
             transfer.monitor.verify_master(master)?;
-            for node in controllers.keys() {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-                transfer.download_command(node, TRANSFER_START, 60, "Start of Transfer")?;
-                announced.push(node);
-            }
-            for (node, records) in &self.program.controllers {
-                for record in records {
-                    if !transfer.send_record(node, &label, record, self.cancel)? {
-                        return Ok(false);
-                    }
-                }
-                (self.log)(format!("{node} received {} DDS records", records.len()));
-            }
-            if self.cancel.load(Ordering::Acquire) {
+            // Keep the plan visible to cleanup even if a send fails partway.
+            let ok = plan.prefill(&transfer, self.cancel, self.log);
+            download = plan;
+            if !ok? {
                 return Ok(false);
             }
             // The status has to come from this master after the discovery
@@ -1151,12 +1324,12 @@ impl Acquisition<'_> {
             })?;
             running = true;
             (self.log)(format!("{label}: requested DDS APARSER"));
-            let mut finished_transfers = 0;
-            for node in &announced {
-                transfer.download_command(node, TRANSFER_COMPLETE, 0, "Transfer Cmplt")?;
-                finished_transfers += 1;
+            download.finish_ready(&transfer)?;
+            if download.streaming {
+                (self.log)(
+                    "Streaming remaining DDS A-codes as controller buffers become free".into(),
+                );
             }
-            announced.drain(..finished_transfers);
             self.receive(
                 &mut transfer,
                 master,
@@ -1164,13 +1337,14 @@ impl Acquisition<'_> {
                 &mut output,
                 &mut progress,
                 &mut abort_sent,
+                &mut download,
             )
         })();
 
-        let incomplete_transfer = !announced.is_empty();
-        for node in announced {
-            if let Err(error) = transfer.finish_download(node) {
-                (self.log)(format!("DDS transfer cleanup for {node}: {error:#}"));
+        let incomplete_transfer = !download.complete();
+        for node in download.nodes.iter().filter(|node| node.announced) {
+            if let Err(error) = transfer.finish_download(node.node) {
+                (self.log)(format!("DDS transfer cleanup for {}: {error:#}", node.node));
                 if result.is_ok() {
                     result = Err(error);
                 }
@@ -1283,6 +1457,7 @@ impl Acquisition<'_> {
         output: &mut File,
         progress: &mut FidProgress,
         abort_sent: &mut bool,
+        download: &mut DownloadPlan<'_>,
     ) -> Result<bool> {
         let mut deadline = Instant::now() + self.program.timeout;
         let mut next_status = Instant::now();
@@ -1296,6 +1471,9 @@ impl Acquisition<'_> {
                 *abort_sent = true;
                 deadline = Instant::now() + Duration::from_secs(30);
                 (self.log)("Sent DDS abort and waiting for firmware acknowledgement".into());
+            }
+            if !aborting {
+                download.advance(transfer, master, self.log, self.cancel)?;
             }
             if Instant::now() >= next_status {
                 transfer
@@ -1405,7 +1583,11 @@ impl Acquisition<'_> {
                 }
                 other => bail!("Unexpected DDS upload message type {other}"),
             }
-            if progress.blocks == self.program.elements {
+            if progress.blocks == self.program.elements && !aborting {
+                ensure!(
+                    download.complete(),
+                    "DDR completed before all A-codes were sent"
+                );
                 return Ok(true);
             }
         }
@@ -1617,6 +1799,8 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
             (0, ConsoleFamily::Mr, true, "400mr-cosy-five.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-cosy-streaming.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-cosy-streaming.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostshape.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostloop.par"),
@@ -2014,6 +2198,7 @@ mod tests {
                 .iter()
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
+            let streamed = fixture_name == "400mr-cosy-streaming.par";
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let abort_mid_block = abort && fixture_name.starts_with("400mr-repdfs");
@@ -2211,6 +2396,7 @@ mod tests {
                 let (points, elements) = match fixture_name {
                     "400mr-cosy.par" => (128, 3),
                     "400mr-cosy-five.par" => (1024, 5),
+                    "400mr-cosy-streaming.par" => (1024, 70),
                     "400mr-dqcosy.par" => (1024, 4),
                     "400mr-dqcosy-states.par" => (1024, 8),
                     "400mr-dqcosy-pfg.par"
@@ -2415,7 +2601,12 @@ mod tests {
                 let mut status_requested = false;
                 let mut client_finished = false;
                 let mut skipped_query = false;
-                let deadline = Instant::now() + Duration::from_secs(20);
+                let initial_slots = if streamed { PARSE_AHEAD_COUNT + 2 } else { 24 };
+                let mut slots = vec![0; nodes.len()];
+                let mut queried = BTreeSet::new();
+                let mut pending = BTreeSet::new();
+                let mut uploaded = 0;
+                let deadline = Instant::now() + Duration::from_secs(if streamed { 45 } else { 20 });
                 while Instant::now() < deadline {
                     client_finished |= stop.try_recv().is_ok();
                     if client_finished {
@@ -2424,6 +2615,16 @@ mod tests {
                             return;
                         }
                         if ended && (sent || abort_before_fid && aborted) {
+                            assert_eq!(complete.len(), nodes.len());
+                            if streamed {
+                                if abort {
+                                    assert!(chunks.len() < expected.len());
+                                    assert!(!pending.is_empty());
+                                } else {
+                                    assert_eq!(chunks.len(), expected.len());
+                                    assert!(pending.is_empty());
+                                }
+                            }
                             return;
                         }
                     }
@@ -2441,18 +2642,26 @@ mod tests {
                                 6 if domain == 117 && node == "rf1" && !skipped_query => {
                                     skipped_query = true;
                                 }
-                                6 => replies
-                                    .write(
-                                        CodeDownload {
-                                            key: i as i32,
-                                            node_id: node.into(),
-                                            command: 7,
-                                            status: 24,
-                                            ..CodeDownload::default()
-                                        },
-                                        None,
-                                    )
-                                    .unwrap(),
+                                6 if streamed && queried.contains(&i) => {
+                                    assert_eq!(slots[i], 0);
+                                    assert!(pending.insert(i));
+                                }
+                                6 => {
+                                    queried.insert(i);
+                                    slots[i] = initial_slots;
+                                    replies
+                                        .write(
+                                            CodeDownload {
+                                                key: i as i32,
+                                                node_id: node.into(),
+                                                command: BUFFER_REPLY,
+                                                status: initial_slots as i16,
+                                                ..CodeDownload::default()
+                                            },
+                                            None,
+                                        )
+                                        .unwrap();
+                                }
                                 8 => {
                                     assert!(recipients.insert(node));
                                 }
@@ -2463,10 +2672,7 @@ mod tests {
                                     assert!(recipients.contains(node));
                                     let label = message.label;
                                     let suffix = &label["rn000000000000".len()..];
-                                    assert!(
-                                        expected
-                                            .contains_key(&(node.to_owned(), suffix.to_owned()))
-                                    );
+                                    let original = &expected[&(node.to_owned(), suffix.to_owned())];
                                     let (sequence, ack_interval) = suffix
                                         .strip_prefix('f')
                                         .and_then(|number| number.parse::<u32>().ok())
@@ -2476,11 +2682,24 @@ mod tests {
                                         (message.sequence, message.ack_interval),
                                         (sequence, ack_interval)
                                     );
-                                    let records = chunks.entry((node.into(), label)).or_default();
+                                    let records =
+                                        chunks.entry((node.into(), label.clone())).or_default();
                                     assert_eq!(message.offset as usize, records.len());
                                     records.extend(message.data);
                                     if records.len() == message.total_bytes as usize {
                                         assert_eq!(crc32(records), message.crc);
+                                        let mismatch = records
+                                            .iter()
+                                            .zip(original)
+                                            .position(|(actual, expected)| actual != expected);
+                                        assert!(
+                                            mismatch.is_none() && records.len() == original.len(),
+                                            "{fixture_name} {node} {suffix} first differing byte {mismatch:?}, original length {}, Rust length {}",
+                                            original.len(),
+                                            records.len()
+                                        );
+                                        assert!(slots[i] > 0);
+                                        slots[i] -= 1;
                                     }
                                 }
                                 other => panic!("Unexpected download command {other}"),
@@ -2511,21 +2730,24 @@ mod tests {
                             3 => {
                                 assert!(!cancel_before_start);
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
-                                assert_eq!(chunks.len(), expected.len());
-                                for ((node, name), bytes) in &expected {
-                                    let actual =
-                                        &chunks[&(node.clone(), format!("{}{name}", cmd.msgstr))];
-                                    let mismatch = actual
-                                        .iter()
-                                        .zip(bytes)
-                                        .position(|(actual, expected)| actual != expected);
-                                    assert!(
-                                        mismatch.is_none() && actual.len() == bytes.len(),
-                                        "{fixture_name} {node} {name} first differing byte {mismatch:?}, original length {}, Rust length {}",
-                                        bytes.len(),
-                                        actual.len()
-                                    );
+                                if streamed {
+                                    assert!(chunks.len() < expected.len());
+                                    for &node in nodes {
+                                        for number in 0..PARSE_AHEAD_COUNT {
+                                            assert!(chunks.contains_key(&(
+                                                node.to_owned(),
+                                                format!("{}f{number}", cmd.msgstr),
+                                            )));
+                                        }
+                                    }
+                                } else {
+                                    assert_eq!(chunks.len(), expected.len());
                                 }
+                                assert!(
+                                    chunks
+                                        .keys()
+                                        .all(|(_, label)| label.starts_with(&cmd.msgstr))
+                                );
                                 running = true;
                             }
                             4 => {
@@ -2564,7 +2786,36 @@ mod tests {
                             )
                             .unwrap();
                     }
-                    if ready
+                    if streamed && ready && running && !sent {
+                        let total = elements as u32 * traces.uploads();
+                        if (uploaded == 0 && !pending.is_empty()) || complete.len() == nodes.len() {
+                            uploaded += 1;
+                            send_fid(&data, uploaded, points, transients, traces.per_upload);
+                            data.wait_for_acknowledgments(REQUEST_TIMEOUT).unwrap();
+                            sent = abort || uploaded == total;
+                        }
+                        if uploaded > 0 && !abort {
+                            for index in std::mem::take(&mut pending) {
+                                // The parser releases a few slots at a time.
+                                // More than one round of credits is required.
+                                slots[index] = 3;
+                                replies
+                                    .write(
+                                        CodeDownload {
+                                            key: index as i32,
+                                            node_id: nodes[index].into(),
+                                            command: BUFFER_REPLY,
+                                            status: 3,
+                                            ..CodeDownload::default()
+                                        },
+                                        None,
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    if !streamed
+                        && ready
                         && running
                         && complete.len() == nodes.len()
                         && !sent

@@ -514,8 +514,9 @@ configurations need further validation.
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
 `.pat.*` files alongside `procpar`. The controller set must match discovery.
-The prepared experiment must fit its resident named buffers and use one DDR
-receiver with fresh, non-interleaved acquisition. Use
+The prepared experiment uses one DDR receiver with fresh, non-interleaved
+acquisition. The transfer fills the firmware parser's initial window before
+starting and streams additional A-codes when controllers report free buffers. Use
 `rustnmrj --inspect-ddr-bundle DIRECTORY` for offline validation. `aa` waits for a terminal
 firmware packet and retains complete FIDs. The desktop displays the native
 status and writes download and receiver diagnostics to the acquisition log.
@@ -524,8 +525,10 @@ observe, contact-ramp, and solids decoupler waveforms with original NVPSG
 output. It tests
 cancellation during transfer before starting firmware execution and the
 firmware's controller-tagged abort acknowledgement during COSY and DQCOSY.
-An abort after the first FID retains that FID. Complete COSY and DQCOSY
-runs test native 2D processing. Acquisition writes require loopback.
+An abort after the first FID retains that FID. A 70-element COSY run exercises
+A-code streaming through repeated firmware buffer grants and tests abort while
+the transfer is still in progress. Complete COSY and DQCOSY runs test native
+2D processing. Acquisition writes require loopback.
 
 ### Mercury-VX and Mercuryplus
 
