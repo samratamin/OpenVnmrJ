@@ -265,6 +265,20 @@ impl Patterns {
     }
 }
 
+pub(super) fn generated_rf(name: &str, text: &str, seconds: f64) -> Result<(u32, u64, Vec<u32>)> {
+    let pattern = RfPattern::parse_rf(Path::new(name), name, text)?;
+    let state_ticks = delay_ticks(seconds / f64::from(pattern.states));
+    ensure!(
+        (4..TIMER_LIMIT).contains(&state_ticks),
+        "Invalid generated 400-MR RF state period"
+    );
+    Ok((
+        state_ticks as u32,
+        state_ticks * u64::from(pattern.states),
+        pattern.words,
+    ))
+}
+
 pub(super) fn record(number: u32, words: Vec<u32>) -> Record {
     Record::from_words(3, number, words)
 }
@@ -365,6 +379,10 @@ impl RfPattern {
 
     fn load(runtime: &Path, name: &str) -> Result<Self> {
         let (path, text) = shape_source(runtime, name, "RF")?;
+        Self::parse_rf(&path, name, &text)
+    }
+
+    fn parse_rf(path: &Path, name: &str, text: &str) -> Result<Self> {
         let mut words = Vec::new();
         let mut states = 0;
         let mut scale = 1023.0;

@@ -178,6 +178,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-ssecho1dhdec-sam.par", 1),
     ("400mr-ssecho1dhdec-tppm.par", 1),
     ("400mr-ssecho1dhdec-spinal.par", 1),
+    ("400mr-onepulhs.par", 1),
+    ("400mr-onepulhs-shift.par", 1),
     ("400mr-moistlkcp.par", 1),
     ("400mr-moistlkcp-cw.par", 1),
     ("400mr-wpmlgxmx1d.par", 1),

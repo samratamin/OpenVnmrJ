@@ -344,6 +344,8 @@ in the new acquisition's parameter copy.
   `ssecho1dhdec` supports the proton Hahn echo with saved FSLG,
   PMLG, SAM, TPPM, or SPINAL homonuclear decoupling and the
   disabled-program setting.
+  `onepulhs` generates the default r-SNOB shape using the saved
+  pulse width, offset, phase, and calibrated coarse and fine power settings.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

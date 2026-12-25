@@ -44,6 +44,8 @@ mod lgcp;
 mod masapt;
 #[path = "solids/moist.rs"]
 mod moist;
+#[path = "solids/pboxpulse.rs"]
+mod pboxpulse;
 #[path = "solids/pisema.rs"]
 mod pisema;
 pub(super) use hetcor::Fslg;
@@ -434,6 +436,7 @@ pub(super) struct Onepul {
     pisema: Option<pisema::Pisema>,
     masapt: Option<masapt::MasApt>,
     homoecho: Option<homoecho::HomoEcho>,
+    shaped_onepul: Option<pboxpulse::ShapedOnepul>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
@@ -704,6 +707,9 @@ impl Onepul {
             .transpose()?;
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let shaped_onepul = (sequence == Some("onepulhs"))
+            .then(|| pboxpulse::ShapedOnepul::read(params))
+            .transpose()?;
         let homoecho = (sequence == Some("ssecho1dhdec"))
             .then(|| homoecho::HomoEcho::read(params))
             .transpose()?;
@@ -738,6 +744,7 @@ impl Onepul {
             || optional_dec2
             || lg_fm.is_some()
             || moist.is_some()
+            || shaped_onepul.is_some()
             || masapt.is_some()
         {
             qmas::decoupling(params)?
@@ -813,6 +820,11 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &shaped_onepul {
+            let decoupling_enabled =
+                !matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
+            tx += experiment.duty_ticks(decoupling_enabled) as f64 / super::CLOCK;
+        }
         if let Some(experiment) = &homoecho {
             tx += experiment.active_ticks() as f64 / super::CLOCK;
         }
@@ -1343,6 +1355,7 @@ impl Onepul {
             pisema,
             masapt,
             homoecho,
+            shaped_onepul,
             moist,
             rfdr,
             presto,
@@ -1395,6 +1408,10 @@ impl Onepul {
             + self.super2d.as_ref().map_or(0, super2d::Super::ticks)
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.presto.as_ref().map_or(0, presto::Presto::ticks)
+            + self
+                .shaped_onepul
+                .as_ref()
+                .map_or(0, pboxpulse::ShapedOnepul::ticks)
             + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
             + self.homoecho.as_ref().map_or(0, homoecho::HomoEcho::ticks)
             + self
@@ -1528,6 +1545,9 @@ impl Onepul {
             records.extend(experiment.pattern());
         }
         if node == "rf1" {
+            if let Some(experiment) = &self.shaped_onepul {
+                records.push(experiment.pattern(self));
+            }
             records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
         }
         if node == "rf2"
@@ -1698,7 +1718,8 @@ impl Onepul {
                 && self.super2d.is_none()
                 && self.rfdr.is_none()
                 && self.presto.is_none()
-                && self.homoecho.is_none(),
+                && self.homoecho.is_none()
+                && self.shaped_onepul.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1769,6 +1790,11 @@ impl Onepul {
         }
         if let Some(experiment) = &self.lg_evolution {
             experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.shaped_onepul {
+            experiment.emit(self, &mut fifo, node, startup, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }
