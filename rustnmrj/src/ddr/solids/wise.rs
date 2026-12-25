@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Proton wideline evolution and mixing before the carbon CP readout.
 use super::{
     CTSS, Contact, Fifo, Onepul, PHASE_OPH, TASSIGN, TICKS_2US, binary_table, observe_phase, table,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Solidspack's TPPM and SPINAL waveform encoding and asynchronous RF windows.
 use super::{DEC_STATES, DECPROGOFF, DECPROGON, Fifo, Record, delay_ticks};
 use crate::fid::Parameters;

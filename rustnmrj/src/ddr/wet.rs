@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Selective water suppression from psg/wetfuncs.c.
 use super::{Event, Gradient, PHASE_ZERO, Patterns, delay_ticks};
 use crate::fid::Parameters;

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 use super::pattern::{Decoupling, Patterns, Playback};
 use super::solids::{self, Onepul};
 use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};

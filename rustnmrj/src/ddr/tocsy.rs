@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // States-TPPI TOCSY and zTOCSY, using the spin trains from nvpsg/chempack.h.
 use super::Presaturation;
 use super::roesy::{Flipback, hard_pulse, spinlock_phases};

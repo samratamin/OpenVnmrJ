@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // 400-MR scan code for a calibrated two-channel, six-controller profile.
 // Opcodes and FIFO word formats follow nvpsg/ACode32.h, Controller.cpp,
 // RFController.cpp and nvacq/A32Interp.c.

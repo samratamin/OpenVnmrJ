@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Hard presaturation as used by Chempack's satpulse().
 use super::{Event, Scan, delay_ticks, roesy::hard_pulse};
 use crate::fid::Parameters;

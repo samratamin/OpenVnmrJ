@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // States-TPPI NOESY. The phase tables and pulse order follow psglib/NOESY.c.
 use super::presaturation::{Presaturation, Saturation};
 use super::{

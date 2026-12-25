@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Inversion recovery after CP in solidspack/psglib/tancpxt1.c.
 use super::{Fifo, Onepul, observe_phase, table};
 

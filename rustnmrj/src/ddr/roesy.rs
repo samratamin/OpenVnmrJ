@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // States-TPPI ROESY and the spin-lock trains in psglib/ROESY.c and nvpsg/chempack.h.
 use super::Presaturation;
 use super::{

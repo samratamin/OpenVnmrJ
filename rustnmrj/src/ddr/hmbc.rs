@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Long-range gHMBC transfer, low-pass J filter and S6 refocusing.
 use super::{
     Event, Gradient, Heteronuclear, PHASE_OPH, PHASE_ZERO, Patterns, RT2OP, RT3OP,

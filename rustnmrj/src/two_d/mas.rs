@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // VNMR solidspack's MQMAS shear and STMAS shear/reference commands.
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};

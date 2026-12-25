@@ -1,5 +1,6 @@
 // Portions derived from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // SPDX-License-Identifier: Apache-2.0
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use super::{
     CompiledPulse, Decoupling, MINIMUM_DELAY, MINIMUM_PAD, PsgParameters, Sequence,

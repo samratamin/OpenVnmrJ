@@ -483,3 +483,8 @@ measured and requested speed. The hardware log records both readings. With the s
 the pulse compiler leaves spinning to the CM controller as the original PSG
 does. Automatic coordination of MAS start and stop with an experiment remains
 pending.
+
+## License and package notices
+
+See [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), and the
+[license review and packaging instructions](LICENSE-REVIEW.md).

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Gradient-selected double-quantum COSY from psglib/gDQCOSY.c.
 use super::{
     Cpmg, Element, Event, Gradient, Indirect, PHASE_ZERO, Patterns, Preparation, Presaturation,

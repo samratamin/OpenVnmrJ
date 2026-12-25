@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Native host-side INOVA acquisition over the original firmware protocol.
 use super::{
     BROKER_PORT, Channel, FRAME_SIZE, connect_channel, control, i32_at, read_exact_before, upload,

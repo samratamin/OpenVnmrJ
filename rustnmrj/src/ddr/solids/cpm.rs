@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Cosine phase-modulated proton decoupling from solidpulses.h and solidchoppers.h.
 use super::{Fifo, Record, decoupling, ramp};
 use crate::fid::Parameters;

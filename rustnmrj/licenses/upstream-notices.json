@@ -1,0 +1,125 @@
+{
+  "objc2-05": {
+    "packages": [
+      "objc2 0.5.3",
+      "block2 0.5.1",
+      "objc2-app-kit 0.2.2",
+      "objc2-foundation 0.2.2",
+      "objc2-encode 4.1.0"
+    ],
+    "files": {
+      "objc2-05-LICENSE.txt": "https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt"
+    }
+  },
+  "objc2-06": {
+    "packages": [
+      "objc2 0.6.5",
+      "block2 0.6.2",
+      "objc2-app-kit 0.3.2",
+      "objc2-core-foundation 0.3.2",
+      "objc2-core-graphics 0.3.2",
+      "objc2-foundation 0.3.2",
+      "objc2-system-configuration 0.3.2"
+    ],
+    "files": {
+      "objc2-06-LICENSE.md": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+    }
+  },
+  "objc-sys": {
+    "packages": [
+      "objc-sys 0.3.5"
+    ],
+    "files": {
+      "objc2-05-LICENSE.txt": "https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+    }
+  },
+  "dispatch2": {
+    "packages": [
+      "dispatch2 0.3.1"
+    ],
+    "files": {
+      "objc2-06-LICENSE.md": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+    }
+  },
+  "egui": {
+    "packages": [
+      "ecolor 0.33.3",
+      "eframe 0.33.3",
+      "egui 0.33.3",
+      "egui-winit 0.33.3",
+      "egui_glow 0.33.3",
+      "emath 0.33.3",
+      "epaint 0.33.3",
+      "epaint_default_fonts 0.33.3"
+    ],
+    "files": {
+      "egui-LICENSE-APACHE": "https://raw.githubusercontent.com/emilk/egui/44cdd653e2317d300fb8a6c9c36b03f23991e803/LICENSE-APACHE",
+      "egui-LICENSE-MIT": "https://raw.githubusercontent.com/emilk/egui/44cdd653e2317d300fb8a6c9c36b03f23991e803/LICENSE-MIT"
+    }
+  },
+  "egui-plot": {
+    "packages": [
+      "egui_plot 0.34.1"
+    ],
+    "files": {
+      "egui-LICENSE-APACHE": "https://raw.githubusercontent.com/emilk/egui_plot/369f96140b9f875e4dea4cca3d574bb07b200a25/LICENSE-APACHE",
+      "egui-plot-LICENSE-MIT": "https://raw.githubusercontent.com/emilk/egui_plot/369f96140b9f875e4dea4cca3d574bb07b200a25/LICENSE-MIT"
+    }
+  },
+  "wasmi": {
+    "packages": [
+      "wasmi 0.46.0",
+      "wasmi_collections 0.46.0",
+      "wasmi_core 0.46.0",
+      "wasmi_ir 0.46.0"
+    ],
+    "files": {
+      "wasmi-LICENSE-APACHE": "https://raw.githubusercontent.com/wasmi-labs/wasmi/50ac76771d631f642e8c4c61bf44c99546024461/LICENSE-APACHE",
+      "wasmi-LICENSE-MIT": "https://raw.githubusercontent.com/wasmi-labs/wasmi/50ac76771d631f642e8c4c61bf44c99546024461/LICENSE-MIT"
+    }
+  },
+  "profiling": {
+    "packages": [
+      "profiling 1.0.18"
+    ],
+    "files": {
+      "profiling-LICENSE-APACHE": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "profiling-LICENSE-MIT": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+    }
+  },
+  "speedy": {
+    "packages": [
+      "speedy-derive 0.8.7"
+    ],
+    "files": {
+      "speedy-LICENSE-APACHE": "https://raw.githubusercontent.com/koute/speedy/fd5eefbd345a4c5fb02828852fbaf2e54065d872/LICENSE-APACHE",
+      "speedy-LICENSE-MIT": "https://raw.githubusercontent.com/koute/speedy/fd5eefbd345a4c5fb02828852fbaf2e54065d872/LICENSE-MIT"
+    }
+  },
+  "wasmparser": {
+    "packages": [
+      "wasmparser 0.228.0"
+    ],
+    "files": {
+      "wasmparser-LICENSE-APACHE": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/e66235859a6ec0502bf6f9dcc358953eda4cafcc/LICENSE-APACHE",
+      "wasmparser-LICENSE-Apache-2.0_WITH_LLVM-exception": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/e66235859a6ec0502bf6f9dcc358953eda4cafcc/LICENSE-Apache-2.0_WITH_LLVM-exception",
+      "egui-plot-LICENSE-MIT": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/e66235859a6ec0502bf6f9dcc358953eda4cafcc/LICENSE-MIT"
+    }
+  },
+  "gl-generator": {
+    "packages": [
+      "gl_generator 0.14.0"
+    ],
+    "files": {
+      "gl-generator-LICENSE": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE"
+    }
+  },
+  "khronos-api": {
+    "packages": [
+      "khronos_api 3.1.0"
+    ],
+    "files": {
+      "gl-generator-LICENSE": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE"
+    }
+  }
+}

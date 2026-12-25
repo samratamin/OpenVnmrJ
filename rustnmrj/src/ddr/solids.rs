@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Stock solidspack direct excitation, echo and contact with NVPSG decoupling.
 use super::{
     DURATION, Fifo, NEXTSCANDDR, PHASE_OPH, PHASE_ZERO, Record, TIMER_LIMIT, delay_ticks, dload,

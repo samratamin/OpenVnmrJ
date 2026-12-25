@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 /* The VNMR PSG functions currently provided by RustNMRJ's C runtime. */
 #ifndef RUSTNMRJ_STANDARD_H
 #define RUSTNMRJ_STANDARD_H

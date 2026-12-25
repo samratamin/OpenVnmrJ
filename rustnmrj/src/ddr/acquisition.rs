@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Native DDR download and FID receive for resident, single-receiver C PSG programs.
 // Controller records and transfer commands follow nvsendproc, nvrecvproc,
 // nvpsg/PSGFileHeader.h and the unchanged monitor/data IDL.

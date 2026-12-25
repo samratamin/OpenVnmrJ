@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 use anyhow::{Context, Result, bail, ensure};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::{

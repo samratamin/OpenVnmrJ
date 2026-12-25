@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Solidspack hetcortancp2d: proton FSLG evolution, followed by H-to-X CP.
 use super::{
     CTSS, Contact, Fifo, Onepul, PHASE_OPH, Record, TASSIGN, TICKS_2US, binary_table,

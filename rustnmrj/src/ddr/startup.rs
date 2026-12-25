@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Native startup for the standard 400-MR with two VARDDS RF controllers,
 // one DDR receiver and the z-only PFG. See nvpsg/Console.cpp, ACode32.h,
 // MasterController.cpp, RFController.cpp and DDRController.cpp.

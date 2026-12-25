@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Multiple-quantum transfer from psglib/HMQC.c and gHMQC.c.
 use super::{
     Event, Heteronuclear, PHASE_OPH, PHASE_ZERO, RT1OP, RT2OP, RT3OP, append_phase_tables,

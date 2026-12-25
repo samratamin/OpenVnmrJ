@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // 400-MR RF waveform encoding from nvpsg/RFController.cpp.
 use super::{Record, TIMER_LIMIT, delay_ticks};
 use crate::{fid::Parameters, psg::shape_source};

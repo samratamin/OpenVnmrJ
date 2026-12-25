@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // RF waveform-generator format and instruction words from psg/wg.c.
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Read, path::Path};

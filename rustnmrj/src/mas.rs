@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // CM MAS controller transport for the serial-connected INOVA installation.
 // Commands and 117 ms inter-character pacing follow nvacq/masSpeed.c.
 use anyhow::{Context, Result, bail, ensure};

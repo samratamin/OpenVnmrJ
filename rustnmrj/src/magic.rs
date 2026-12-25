@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // MAGICAL syntax is defined in src/vnmr/magic.gram.y and magic.lex.l.
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};

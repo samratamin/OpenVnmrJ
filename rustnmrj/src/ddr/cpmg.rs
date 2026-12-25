@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Shared liquid-sequence CPMG block from nvpsg/chempack.h.
 use super::{Event, HardwareLoop, RTINIT, delay_ticks};
 use crate::fid::Parameters;

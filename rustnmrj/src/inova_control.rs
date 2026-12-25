@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Wire values and masks from vwacq/hostAcqStructs.h, acqcmds.h and autoObj.c.
 use super::{BROKER_PORT, Channel, FRAME_SIZE, connect_channel, i16_at, i32_at};
 use crate::{ddr::ConsoleStatus, fid::Parameters, magic::Value};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Read the saved .RF or .DEC calibration header used by Pbox_psg.c.
 use super::super::super::shape_source;
 use anyhow::{Result, ensure};
