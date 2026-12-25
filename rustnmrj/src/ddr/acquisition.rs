@@ -1872,11 +1872,6 @@ mod tests {
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
-            (0, ConsoleFamily::Ddr, false, "vnmrs-s2pul.par"),
-            (0, ConsoleFamily::Ddr, false, "dd2-s2pul.par"),
-            (0, ConsoleFamily::Ddr, true, "dd2-s2pul.par"),
-            (0, ConsoleFamily::Mr, false, "400mr-dd2-s2pul.par"),
-            (0, ConsoleFamily::Mr, true, "400mr-dd2-s2pul.par"),
             (0, ConsoleFamily::Mr, false, "400mr-site-edited.par"),
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
@@ -2278,6 +2273,26 @@ mod tests {
                 (0, ConsoleFamily::Mr, true, case),
             ]
         });
+        let profiles = [
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-s2pul.par", 1),
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-cosy.par", 5),
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-onepul.par", 1),
+            (ConsoleId::Vnmrs, "VNMRS", "vnmrs-tancpx.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-s2pul.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-cosy.par", 5),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-onepul.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-tancpx.par", 1),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-s2pul.par", 1),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-cosy.par", 5),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-onepul.par", 1),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-tancpx.par", 1),
+        ];
+        let native_profiles = profiles.iter().flat_map(|&(id, _, fixture, _)| {
+            [
+                (0, id.family(), false, fixture),
+                (0, id.family(), true, fixture),
+            ]
+        });
         let selection = std::env::var("RUSTNMRJ_DDS_CASE").ok();
         let selection = selection.as_ref().map(|selection| {
             selection
@@ -2285,8 +2300,11 @@ mod tests {
                 .map_or((selection.as_str(), false), |name| (name, true))
         });
         let mut tested = 0;
-        for (domain, family, abort, fixture_name) in
-            fixtures.into_iter().chain(solids).chain(with_c)
+        for (domain, family, abort, fixture_name) in fixtures
+            .into_iter()
+            .chain(native_profiles)
+            .chain(solids)
+            .chain(with_c)
         {
             if selection.is_some_and(|case| case != (fixture_name, abort)) {
                 continue;
@@ -2297,17 +2315,19 @@ mod tests {
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let streamed = fixture_name == "400mr-cosy-streaming.par";
+            let profile = profiles
+                .iter()
+                .find(|(_, _, name, _)| *name == fixture_name);
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let abort_mid_block = abort && fixture_name.starts_with("400mr-repdfs");
             let abort_before_fid = abort
                 && !abort_mid_block
                 && (solid_elements == Some(1)
+                    || profile.is_some_and(|(_, _, _, elements)| *elements == 1)
                     || matches!(
                         fixture_name,
-                        "dd2-s2pul.par"
-                            | "400mr-dd2-s2pul.par"
-                            | "400mr-hostrotor.par"
+                        "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
                             | "400mr-hostvartxpower.par"
@@ -2494,20 +2514,14 @@ mod tests {
                     | "400mr-hostdseq-cw.par"
                     | "400mr-hostdseq-off.par"
             );
-            let profile = match fixture_name {
-                "vnmrs-s2pul.par" => Some((0, "VNMRS")),
-                "dd2-s2pul.par" => Some((2, "VNMRS DD2")),
-                "400mr-dd2-s2pul.par" => Some((3, "400-MR DD2")),
-                _ => None,
-            };
             let family_id = profile.map_or_else(
                 || if family == ConsoleFamily::Mr { 1 } else { 0 },
-                |(id, _)| id,
+                |(id, _, _, _)| *id as i16,
             );
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
             let original = fixtures.join(fixture_name);
-            let runtime = if let Some((_, name)) = profile {
+            let runtime = if let Some((_, name, _, _)) = profile {
                 let conpar = fs::read_to_string(fixtures.join("conpar"))
                     .unwrap()
                     .replace("\"400-MR DD2\"", &format!("\"{name}\""));
@@ -2523,95 +2537,101 @@ mod tests {
             } else {
                 fixtures.clone()
             };
-            let (source, nodes, points, elements) =
-                if family == ConsoleFamily::Mr || profile.is_some() {
-                    let (points, elements) = match fixture_name {
-                        "400mr-cosy.par" => (128, 3),
-                        "400mr-cosy-five.par" => (1024, 5),
-                        "400mr-cosy-streaming.par" => (1024, 70),
-                        "400mr-dqcosy.par" => (1024, 4),
-                        "400mr-dqcosy-states.par" => (1024, 8),
-                        "400mr-dqcosy-pfg.par"
-                        | "400mr-gdqcosy.par"
-                        | "400mr-gdqcosy-prep.par"
-                        | "400mr-gdqcosy-pfg.par"
-                        | "400mr-gdqcosy-wetc13.par"
-                        | "400mr-hmqc-wetc13.par"
-                        | "400mr-ghmbcad.par"
-                        | "400mr-cpinad2d-tppm.par"
-                        | "400mr-cpinad2d-spinal.par"
-                        | "400mr-hetcorlgcp2d.par"
-                        | "400mr-hetcorlgcp2d-lg-fr.par"
-                        | "400mr-hetcorlgcp2d-lg-to.par"
-                        | "400mr-noesy.par"
-                        | "400mr-noesy-zq.par"
-                        | "400mr-noesy-cpmg.par"
-                        | "400mr-ghsqc.par"
-                        | "400mr-ghsqc-tango.par"
-                        | "400mr-ghsqcad.par"
-                        | "400mr-ghsqcad-edit.par"
-                        | "400mr-hsqc.par"
-                        | "400mr-hmqc-bird.par"
-                        | "400mr-hmqc-wet.par"
-                        | "400mr-ghmqc.par"
-                        | "400mr-noesy-wet.par"
-                        | "400mr-noesy-sat-both.par"
-                        | "400mr-noesy-sat-mix.par"
-                        | "400mr-ghmbc.par"
-                        | "400mr-roesy-cw.par"
-                        | "400mr-roesy-troesy.par"
-                        | "400mr-roesy-flip.par"
-                        | "400mr-roesy-dante.par"
-                        | "400mr-tocsy-mlev17c.par"
-                        | "400mr-tocsy-mlev17.par"
-                        | "400mr-tocsy-dipsi2.par"
-                        | "400mr-tocsy-dipsi3.par"
-                        | "400mr-ztocsy.par"
-                        | "400mr-tocsy-sat.par"
-                        | "400mr-roesy-sat.par"
-                        | "400mr-hetcor.par"
-                        | "400mr-hetcor-observe.par"
-                        | "400mr-hostbranch.par"
-                        | "400mr-hosttabmath.par"
-                        | "400mr-wise.par"
-                        | "400mr-hostwinacq.par"
-                        | "400mr-hostprog2d.par"
-                        | "400mr-exsy-tppm.par"
-                        | "400mr-exsy-spinal.par"
-                        | "400mr-hostduplex2d.par"
-                        | "400mr-hostelements.par"
-                        | "400mr-hostgroupedarray.par"
-                        | "400mr-hosthmqc-states.par"
-                        | "400mr-hostgradient2d.par" => (1024, 6),
-                        "400mr-gcosy.par"
-                        | "400mr-homo2dj.par"
-                        | "400mr-hetero2dj.par"
-                        | "400mr-tancpxt1.par"
-                        | "400mr-twopul.par"
-                        | "400mr-tancpht1.par"
-                        | "400mr-satrec1d.par"
-                        | "400mr-onepult1rho.par"
-                        | "400mr-tancpxt1rho.par"
-                        | "400mr-tancpht1rho.par" => (1024, 3),
-                        "400mr-grad_rec.par"
-                        | "400mr-grad_rec-off.par"
-                        | "400mr-grad_profile.par"
-                        | "400mr-grad_profile-cw.par"
-                        | "400mr-onepulhspl.par"
-                        | "400mr-onepulhspl-cw.par" => (512, 1),
-                        "400mr-site-edited.par" => (2048, 1),
-                        _ => (1024, solid_elements.unwrap_or(1) as i32),
-                    };
-                    (
-                        original.as_path(),
-                        &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
-                        points,
-                        elements,
-                    )
-                } else {
-                    fixture(synthetic.path());
-                    (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
+            let (source, nodes, points, elements) = if family == ConsoleFamily::Mr
+                || profile.is_some()
+            {
+                let (points, elements) = match fixture_name {
+                    "400mr-cosy.par" => (128, 3),
+                    "400mr-cosy-five.par" => (1024, 5),
+                    "400mr-cosy-streaming.par" => (1024, 70),
+                    "400mr-dqcosy.par" => (1024, 4),
+                    "400mr-dqcosy-states.par" => (1024, 8),
+                    "400mr-dqcosy-pfg.par"
+                    | "400mr-gdqcosy.par"
+                    | "400mr-gdqcosy-prep.par"
+                    | "400mr-gdqcosy-pfg.par"
+                    | "400mr-gdqcosy-wetc13.par"
+                    | "400mr-hmqc-wetc13.par"
+                    | "400mr-ghmbcad.par"
+                    | "400mr-cpinad2d-tppm.par"
+                    | "400mr-cpinad2d-spinal.par"
+                    | "400mr-hetcorlgcp2d.par"
+                    | "400mr-hetcorlgcp2d-lg-fr.par"
+                    | "400mr-hetcorlgcp2d-lg-to.par"
+                    | "400mr-noesy.par"
+                    | "400mr-noesy-zq.par"
+                    | "400mr-noesy-cpmg.par"
+                    | "400mr-ghsqc.par"
+                    | "400mr-ghsqc-tango.par"
+                    | "400mr-ghsqcad.par"
+                    | "400mr-ghsqcad-edit.par"
+                    | "400mr-hsqc.par"
+                    | "400mr-hmqc-bird.par"
+                    | "400mr-hmqc-wet.par"
+                    | "400mr-ghmqc.par"
+                    | "400mr-noesy-wet.par"
+                    | "400mr-noesy-sat-both.par"
+                    | "400mr-noesy-sat-mix.par"
+                    | "400mr-ghmbc.par"
+                    | "400mr-roesy-cw.par"
+                    | "400mr-roesy-troesy.par"
+                    | "400mr-roesy-flip.par"
+                    | "400mr-roesy-dante.par"
+                    | "400mr-tocsy-mlev17c.par"
+                    | "400mr-tocsy-mlev17.par"
+                    | "400mr-tocsy-dipsi2.par"
+                    | "400mr-tocsy-dipsi3.par"
+                    | "400mr-ztocsy.par"
+                    | "400mr-tocsy-sat.par"
+                    | "400mr-roesy-sat.par"
+                    | "400mr-hetcor.par"
+                    | "400mr-hetcor-observe.par"
+                    | "400mr-hostbranch.par"
+                    | "400mr-hosttabmath.par"
+                    | "400mr-wise.par"
+                    | "400mr-hostwinacq.par"
+                    | "400mr-hostprog2d.par"
+                    | "400mr-exsy-tppm.par"
+                    | "400mr-exsy-spinal.par"
+                    | "400mr-hostduplex2d.par"
+                    | "400mr-hostelements.par"
+                    | "400mr-hostgroupedarray.par"
+                    | "400mr-hosthmqc-states.par"
+                    | "400mr-hostgradient2d.par" => (1024, 6),
+                    "400mr-gcosy.par"
+                    | "400mr-homo2dj.par"
+                    | "400mr-hetero2dj.par"
+                    | "400mr-tancpxt1.par"
+                    | "400mr-twopul.par"
+                    | "400mr-tancpht1.par"
+                    | "400mr-satrec1d.par"
+                    | "400mr-onepult1rho.par"
+                    | "400mr-tancpxt1rho.par"
+                    | "400mr-tancpht1rho.par" => (1024, 3),
+                    "400mr-grad_rec.par"
+                    | "400mr-grad_rec-off.par"
+                    | "400mr-grad_profile.par"
+                    | "400mr-grad_profile-cw.par"
+                    | "400mr-onepulhspl.par"
+                    | "400mr-onepulhspl-cw.par" => (512, 1),
+                    "400mr-site-edited.par" => (2048, 1),
+                    _ => (
+                        1024,
+                        profile.map_or(solid_elements.unwrap_or(1) as i32, |(_, _, _, count)| {
+                            *count
+                        }),
+                    ),
                 };
+                (
+                    original.as_path(),
+                    &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
+                    points,
+                    elements,
+                )
+            } else {
+                fixture(synthetic.path());
+                (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
+            };
             let mut expected = BTreeMap::new();
             for &node in nodes {
                 let init = fs::read(source.join(format!("run.init.{node}"))).unwrap();
@@ -3106,10 +3126,10 @@ mod tests {
                 continue;
             }
             let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
-            if let Some((id, _)) = profile {
+            if let Some((id, _, _, _)) = profile {
                 assert_eq!(
                     dataset.params.number("consoleIdNumber"),
-                    Some(f64::from(id))
+                    Some(f64::from(*id as i16))
                 );
             }
             let blocks = if abort { 1 } else { elements as u64 };

@@ -528,8 +528,8 @@ in the new acquisition's parameter copy.
 
 For `go`, RustNMRJ reads the firmware console ID before compiling, as
 OpenVnmrJ does. The original VNMRS and 400-MR use VARDDS attenuator
-codes. DD2 and 400-MR DD2 use the iCAT half-dB table. Native `s2pul`
-is verified for all four IDs with the two-transmitter, 400 MHz,
+codes. DD2 and 400-MR DD2 use the iCAT half-dB table. Native `s2pul`, `COSY`, `onepul`, and `tancpx`
+are verified for all four IDs with the two-transmitter, 400 MHz,
 single-receiver site configuration. Other sequences on VNMRS and the DD2
 variants currently require a matching compiled bundle.
 

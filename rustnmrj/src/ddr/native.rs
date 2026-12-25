@@ -83,8 +83,12 @@ impl Program {
         }
         let sequence = Sequence::open(&params, runtime)?;
         ensure!(
-            console_id == ConsoleId::Mr || matches!(sequence, Sequence::S2pul),
-            "Native console ID {} currently supports s2pul. Use a matching compiled bundle for other sequences.",
+            console_id == ConsoleId::Mr
+                || matches!(
+                    params.text("seqfil"),
+                    Some("s2pul" | "COSY" | "onepul" | "tancpx")
+                ),
+            "Native console ID {} currently supports s2pul, COSY, onepul, and tancpx. Use a matching compiled bundle for other sequences.",
             console_id as i16
         );
         let low_band_rf_events = sequence.allows_low_band_rf_events()

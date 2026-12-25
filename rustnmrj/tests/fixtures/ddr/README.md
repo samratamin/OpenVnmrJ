@@ -386,3 +386,10 @@ Both iCAT references use fractional RF powers of 45.5 dB and 18.5 dB
 to exercise the original attenuator table. The simulator advertises
 the matching console ID and compares the records for all six controllers.
 The files contain controller instructions and saved parameters.
+
+For these three additional console IDs the `cosy`, `onepul`, and
+`tancpx` captures use the original stock sequences on the same site
+configuration. The COSY experiment has five FIDs and fractional
+observe power. The carbon experiments exercise the TPPM waveform and
+the constant cross-polarization contact. The simulator checks all
+controller records and firmware acknowledgement of abort.
