@@ -268,8 +268,23 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
+            "dc1d" => {
+                ensure!(
+                    matches!(value.text()?, "y" | "n"),
+                    "Use dc1d='y' or dc1d='n'"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "lsfid" | "lsfid1" => {
+                let shift = value.real()?;
+                ensure!(
+                    shift.is_finite() && shift.fract() == 0.0,
+                    "Use an integral complex-point shift"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
             "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1"
-            | "daslp" | "scalesw1" | "rfl1" | "rfp1" => {
+            | "daslp" | "scalesw1" | "rfl1" | "rfp1" | "phfid" | "phfid1" | "lsfrq" | "lsfrq1" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite processing value"
@@ -298,6 +313,7 @@ impl App {
                 return Ok(Some(Vec::new()));
             }
             "rotate" if !args.is_empty() => native::rotation(Some(one()?.real()?))?,
+            "ft" | "wft" => native::fourier(name, args)?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" | "rtp" | "RTP" => {
                 let path = one()?.text()?;

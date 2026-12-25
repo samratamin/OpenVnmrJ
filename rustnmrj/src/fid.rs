@@ -48,6 +48,18 @@ pub struct Trace {
     pub scale: i16,
 }
 
+impl Trace {
+    pub(crate) fn vnmr_fft_scale(&self, params: &Parameters) -> f32 {
+        const VNMR_FT_SCALE: f32 = 5.0e-7;
+        let transients = if params.text("wtfile") == Some("noCtScaling") {
+            1.0
+        } else {
+            self.transients.max(1) as f32
+        };
+        2_f32.powi(i32::from(self.scale)) * VNMR_FT_SCALE / transients
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Parameters {
     values: BTreeMap<String, Vec<String>>,
@@ -488,18 +500,10 @@ pub fn transform_with(
     complex_size: Option<usize>,
     weighting: Option<Vec<f32>>,
 ) -> Result<Vec<Complex32>> {
-    let size = complex_size.unwrap_or_else(|| trace.points.len().next_power_of_two());
-    ensure!(
-        size >= 2 && size.is_power_of_two() && trace.complex,
-        "A complex, power-of-two transform is required"
-    );
+    let size = fft_size(trace, complex_size)?;
     ensure!(
         size >= trace.points.len(),
         "fn is smaller than np for this trace"
-    );
-    ensure!(
-        size <= MAX_ELEMENTS as usize,
-        "The requested FFT exceeds the native processing limit"
     );
     let mut spectrum = trace.points.clone();
     if let Some(weights) = weighting {
@@ -511,12 +515,90 @@ pub fn transform_with(
             *sample *= weight;
         }
     }
+    Ok(fft(spectrum, size))
+}
+
+pub(crate) struct Processing {
+    pub params: Parameters,
+    pub weighted: bool,
+    pub dc: Option<bool>,
+}
+
+impl Processing {
+    pub fn transform(
+        &self,
+        trace: &Trace,
+        points: Option<usize>,
+        ddr: bool,
+    ) -> Result<Vec<Complex32>> {
+        let size = fft_size(trace, points)?;
+        let params = &self.params;
+        let frequency =
+            params.is_active("lsfrq") && params.number("lsfrq").is_some_and(|hz| hz.abs() >= 0.01);
+        let sweep = params.number("sw").filter(|value| *value > 0.0);
+        ensure!(
+            sweep.is_some() || !(self.weighted || frequency),
+            "Weighting and frequency shifts require a positive sweep width"
+        );
+        let sweep = sweep.unwrap_or(1.0);
+        let dc = self.dc.unwrap_or_else(|| {
+            params
+                .text("dc1d")
+                .map_or(!ddr, |mode| mode.starts_with('y'))
+        });
+        let correction = crate::time_domain::TimeDomain::new(
+            params,
+            "",
+            trace.points.len(),
+            size,
+            sweep,
+            true,
+            dc,
+        )?;
+        let mut spectrum = trace.points.clone();
+        let scale = trace.vnmr_fft_scale(params);
+        for point in &mut spectrum {
+            *point *= scale;
+        }
+        spectrum.resize(spectrum.len().max(size), Complex32::default());
+        correction.apply(&mut spectrum);
+        if self.weighted || params.is_active("fpmult") || ddr {
+            let weights = crate::two_d::weights(
+                params,
+                "",
+                correction.used(),
+                sweep,
+                self.weighted,
+                if ddr { 0.5 } else { 1.0 },
+            )?;
+            for (sample, weight) in spectrum.iter_mut().zip(weights) {
+                *sample *= weight;
+            }
+        }
+        Ok(fft(spectrum, size))
+    }
+}
+
+fn fft_size(trace: &Trace, requested: Option<usize>) -> Result<usize> {
+    let size = requested.unwrap_or_else(|| trace.points.len().next_power_of_two());
+    ensure!(
+        size >= 2 && size.is_power_of_two() && trace.complex,
+        "A complex, power-of-two transform is required"
+    );
+    ensure!(
+        size <= MAX_ELEMENTS as usize,
+        "The requested FFT exceeds the native processing limit"
+    );
+    Ok(size)
+}
+
+fn fft(mut spectrum: Vec<Complex32>, size: usize) -> Vec<Complex32> {
     spectrum.resize(size, Complex32::default());
     FftPlanner::new()
         .plan_fft_forward(size)
         .process(&mut spectrum);
     spectrum.rotate_left(size / 2);
-    Ok(spectrum)
+    spectrum
 }
 
 #[cfg(test)]
@@ -557,6 +639,49 @@ mod tests {
             .0;
         // Measured with OpenVnmrJ ft on the same archive and fn = 262144.
         assert_eq!(peak, 106_229);
+    }
+
+    #[test]
+    fn direct_fid_preprocessing_matches_openvnmrj() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
+        let data = Dataset::open(&archive).unwrap();
+        let trace = data.trace(0).unwrap();
+        let mut params = data.params;
+        for (name, value) in [("lsfid", "4"), ("phfid", "27"), ("lsfrq", "31.5")] {
+            params.set(name, value.into());
+        }
+        let spectrum = Processing {
+            params,
+            weighted: false,
+            dc: Some(true),
+        }
+        .transform(&trace, Some(1024), true)
+        .unwrap();
+        for (bin, expected) in [
+            (0, [-0.0013328306, 0.00071220566]),
+            (125, [-0.0018061233, 0.00037909858]),
+            (511, [0.0030257744, 0.0022198204]),
+            (931, [-0.0011167545, 0.00028103217]),
+        ] {
+            let [re, im] = expected;
+            assert!((spectrum[bin] - Complex32::new(re, im)).norm() < 1e-7);
+        }
+        if let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") {
+            let spectrum_file = Path::new(&directory).join("direct-preprocess.dat");
+            if spectrum_file.exists() {
+                let original = Dataset::open(&spectrum_file).unwrap().trace(0).unwrap();
+                let mut total = 0.0_f64;
+                let mut error = 0.0_f64;
+                assert_eq!(original.points.len(), spectrum.len());
+                for (actual, expected) in spectrum.iter().zip(original.points) {
+                    total += f64::from(expected.norm_sqr());
+                    error += f64::from((*actual - expected).norm_sqr());
+                }
+                let relative = (error / total).sqrt();
+                eprintln!("1D preprocessing relative RMS error {relative:.3e} across 1024 points");
+                assert!(relative < 5e-6);
+            }
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub enum Command {
     Clear,
     Retrieve(PathBuf),
     Fid,
-    Fourier { weighted: bool },
+    Fourier { weighted: bool, dc: Option<bool> },
     Spectrum,
     Full,
     Contour,
@@ -39,8 +39,7 @@ pub fn parse(line: &str) -> Result<Command> {
         "go" | "go()" => Ok(Command::Go(None)),
         "aa" | "aa()" => Ok(Command::Abort),
         "df" => Ok(Command::Fid),
-        "ft" => Ok(Command::Fourier { weighted: false }),
-        "wft" => Ok(Command::Fourier { weighted: true }),
+        "ft" | "wft" => fourier(line, &[]),
         "ds" => Ok(Command::Spectrum),
         "f" | "full" => Ok(Command::Full),
         "foldj" | "foldj()" => Ok(Command::FoldJ),
@@ -136,6 +135,19 @@ pub(crate) fn rotation(angle: Option<f64>) -> Result<Command> {
     Ok(Command::Rotate(angle))
 }
 
+pub(crate) fn fourier(name: &str, arguments: &[Value]) -> Result<Command> {
+    let dc = match arguments {
+        [] => None,
+        [Value::Text(flag)] if flag == "dodc" => Some(true),
+        [Value::Text(flag)] if flag == "nodc" => Some(false),
+        _ => bail!("Use {name}, {name}('dodc'), or {name}('nodc')"),
+    };
+    Ok(Command::Fourier {
+        weighted: name == "wft",
+        dc,
+    })
+}
+
 pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
     let mut options = Options {
         weighted: name.starts_with('w'),
@@ -147,6 +159,9 @@ pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
         match argument {
             Value::Text(mode) if mode == "ptype" => options.positive = Some(true),
             Value::Text(mode) if mode == "ntype" => options.positive = Some(false),
+            Value::Text(mode) if mode == "t2dc" => options.direct_dc = Some(true),
+            Value::Text(mode) if mode == "not2dc" => options.direct_dc = Some(false),
+            Value::Text(mode) if mode == "t1dc" => options.indirect_dc = true,
             Value::Text(mode) => bail!("Unsupported 2D processing option {mode}"),
             Value::Real(value) => {
                 ensure!((*value as f32).is_finite(), "2D coefficient out of range");
@@ -188,7 +203,13 @@ mod tests {
                 value: -30.0
             }
         );
-        assert_eq!(parse("wft").unwrap(), Command::Fourier { weighted: true });
+        assert_eq!(
+            parse("wft").unwrap(),
+            Command::Fourier {
+                weighted: true,
+                dc: None
+            }
+        );
         assert_eq!(parse("go").unwrap(), Command::Go(None));
         assert_eq!(parse("aa").unwrap(), Command::Abort);
         assert_eq!(parse("rotate").unwrap(), Command::Rotate(45.0));

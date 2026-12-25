@@ -5,6 +5,7 @@
 use crate::{
     fid::{Dataset, Parameters},
     prediction::Prediction,
+    time_domain::TimeDomain,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustfft::{FftPlanner, num_complex::Complex32};
@@ -13,7 +14,6 @@ mod mas;
 pub(crate) use mas::MasReference;
 
 const MAX_POINTS: usize = 8 * 1024 * 1024;
-const VNMR_FT_SCALE: f32 = 5.0e-7;
 // Historical decimal constant from src/vnmr/weight.c.
 #[allow(clippy::approx_constant)]
 const VNMR_WEIGHT_FACTOR: f64 = 0.31831;
@@ -26,6 +26,8 @@ pub(crate) struct Options {
     pub coefficients: Option<[f32; 8]>,
     pub whole_echo_coefficients: Option<[f32; 4]>,
     pub archive_coefficients: bool,
+    pub direct_dc: Option<bool>,
+    pub indirect_dc: bool,
 }
 
 pub(crate) struct Spectrum {
@@ -183,13 +185,7 @@ pub(crate) fn transform(
         params.text("proc").is_none_or(|mode| mode == "ft"),
         "Only Fourier processing is supported in F2"
     );
-    for name in ["lsfid", "lsfid1", "phfid", "phfid1", "lsfrq", "lsfrq1"] {
-        ensure!(
-            !params.is_active(name) || params.number(name).unwrap_or_default() == 0.0,
-            "2D processing with active {name} is pending"
-        );
-    }
-    for name in ["dc1d", "dc2d", "ssfilter", "ssfilter1"] {
+    for name in ["ssfilter", "ssfilter1"] {
         ensure!(
             params.text(name) != Some("y"),
             "2D processing with {name} enabled is pending"
@@ -198,20 +194,29 @@ pub(crate) fn transform(
     let acquired_f2 = dataset.trace(0)?.points.len();
     let n2 = point_count(params, "fn", acquired_f2)?;
     let n1 = point_count(params, "fn1", increments)?;
-    let prediction = Prediction::f1(params, increments, n1)?;
-    let f1_extent = prediction
-        .as_ref()
-        .map_or(increments, |prediction| prediction.extent(increments));
     ensure!(
-        n2 <= MAX_POINTS / n1,
+        n2 <= MAX_POINTS / n1.max(increments),
         "Requested 2D spectrum exceeds {MAX_POINTS} complex points"
     );
     let f2 = FrequencyAxis::new(params, false, n2)?;
     let f1 = FrequencyAxis::new(params, true, n1)?;
-    let weight2 = weights(
+    let t2 = TimeDomain::new(
         params,
         "",
         acquired_f2,
+        n2,
+        f2.sweep,
+        true,
+        options.direct_dc.unwrap_or_else(|| {
+            params
+                .text("dc1d")
+                .is_some_and(|mode| mode.starts_with('y'))
+        }),
+    )?;
+    let weight2 = weights(
+        params,
+        "",
+        t2.used(),
         f2.sweep,
         options.weighted,
         if dataset.header.status & VNMR_DDR != 0 {
@@ -220,7 +225,6 @@ pub(crate) fn transform(
             1.0
         },
     )?;
-    let weight1 = weights(params, "1", f1_extent, f1.sweep, options.weighted, 0.5)?;
     ensure!(
         whole_echo || options.whole_echo_coefficients.is_none(),
         "Four coefficients require a saved phase=0 whole-echo acquisition"
@@ -265,6 +269,21 @@ pub(crate) fn transform(
         )
     };
 
+    let t1 = TimeDomain::new(
+        params,
+        "1",
+        increments,
+        n1,
+        f1.sweep,
+        positive,
+        options.indirect_dc,
+    )?;
+    let prediction = Prediction::f1(params, t1.used(), n1)?;
+    let f1_extent = prediction
+        .as_ref()
+        .map_or(t1.used(), |prediction| prediction.extent(t1.used()));
+    let weight1 = weights(params, "1", f1_extent, f1.sweep, options.weighted, 0.5)?;
+
     let mut fft = FftPlanner::new();
     let fft2 = fft.plan_fft_forward(n2);
     let fft1 = fft.plan_fft_forward(n1);
@@ -277,12 +296,15 @@ pub(crate) fn transform(
                 trace.points.len() == acquired_f2,
                 "Inconsistent F2 trace length"
             );
-            let factor =
-                2_f32.powi(i32::from(trace.scale)) * VNMR_FT_SCALE / trace.transients.max(1) as f32;
+            let factor = trace.vnmr_fft_scale(params);
+            trace
+                .points
+                .resize(acquired_f2.max(n2), Complex32::default());
+            t2.apply(&mut trace.points);
+            trace.points.resize(n2, Complex32::default());
             for (sample, weight) in trace.points.iter_mut().zip(&weight2) {
                 *sample *= weight * factor;
             }
-            trace.points.resize(n2, Complex32::default());
             fft2.process_with_scratch(&mut trace.points, &mut scratch2);
             trace.points.rotate_left(n2 / 2);
             let c2 = Complex32::new(coefficients[2 * phase], -coefficients[2 * phase + 1]);
@@ -295,7 +317,7 @@ pub(crate) fn transform(
     }
 
     let mut scratch1 = vec![Complex32::default(); fft1.get_inplace_scratch_len()];
-    let mut real = vec![Complex32::default(); n1];
+    let mut real = vec![Complex32::default(); n1.max(increments)];
     let mut imag = real.clone();
     let mut points = Vec::with_capacity(n2 * n1);
     for x in 0..n2 {
@@ -318,8 +340,10 @@ pub(crate) fn transform(
                 imag[t1] *= phase;
             }
         }
-        real[increments..].fill(Complex32::default());
-        imag[increments..].fill(Complex32::default());
+        t1.apply(&mut real);
+        if hypercomplex {
+            t1.apply(&mut imag);
+        }
         if let Some(prediction) = &prediction {
             prediction
                 .extend(&mut real)
@@ -338,9 +362,9 @@ pub(crate) fn transform(
                 imag[t1].im = -imag[t1].im;
             }
         }
-        fft1.process_with_scratch(&mut real, &mut scratch1);
+        fft1.process_with_scratch(&mut real[..n1], &mut scratch1);
         if hypercomplex {
-            fft1.process_with_scratch(&mut imag, &mut scratch1);
+            fft1.process_with_scratch(&mut imag[..n1], &mut scratch1);
         }
         for y in (n1 / 2..n1).chain(0..n1 / 2) {
             if hypercomplex {
@@ -389,10 +413,6 @@ fn point_count(params: &Parameters, name: &str, acquired: usize) -> Result<usize
         );
         count / 2
     };
-    ensure!(
-        count >= acquired,
-        "{name} is smaller than the acquired dimension"
-    );
     Ok(count)
 }
 
@@ -803,6 +823,57 @@ mod tests {
                 &format!("Azithromycin_{name}_01-{mode}.dat"),
                 tolerance,
             );
+        }
+    }
+
+    #[test]
+    fn saved_fid_shifts_phase_and_dc_match_openvnmrj() {
+        let dataset = Dataset::open(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../src/craft/fidlib/Azithromycin/Azithromycin_gHSQCAD_01.fid"),
+        )
+        .unwrap();
+        for (reference, shifts, options, expected) in [
+            (
+                "paired-preprocess.dat",
+                [3.0, 24.0, 78.25, -5.0, -37.0, 53.75],
+                Options {
+                    weighted: true,
+                    positive: Some(true),
+                    archive_coefficients: true,
+                    direct_dc: Some(true),
+                    indirect_dc: true,
+                    ..Default::default()
+                },
+                [4.1047431e-5, -2.1903970e-5, -4.0906551e-4, 2.7066497e-5],
+            ),
+            (
+                "paired-ntype.dat",
+                [-8.0, -13.0, -34.5, 7.0, 27.5, -114.5],
+                Options {
+                    positive: Some(false),
+                    ..Default::default()
+                },
+                [-1.8134141e-4, 2.8361313e-4, -1.0493959e-4, 2.1456664e-4],
+            ),
+        ] {
+            let mut params = dataset.params.clone();
+            params.set("proc1", "ft".into());
+            for (name, value) in ["lsfid", "phfid", "lsfrq", "lsfid1", "phfid1", "lsfrq1"]
+                .into_iter()
+                .zip(shifts)
+            {
+                params.set(name, value.to_string());
+            }
+            let spectrum = transform(&dataset, &params, &options).unwrap();
+            let [a, b] = spectrum.points[718 * spectrum.f1.count + 689];
+            for (actual, expected) in [a.re, a.im, b.re, b.im].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-8,
+                    "{reference}: {actual} vs {expected}"
+                );
+            }
+            verify_full_grid(&spectrum, reference, 5e-6);
         }
     }
 

@@ -12,6 +12,7 @@ mod native;
 mod prediction;
 mod psg;
 mod signal;
+mod time_domain;
 mod two_d;
 mod workspace;
 
@@ -469,7 +470,7 @@ impl App {
         path: PathBuf,
         index: u64,
         points: Option<usize>,
-        weighting: Option<fid::Parameters>,
+        recipe: Option<fid::Processing>,
         new_archive: bool,
     ) {
         let (sender, receiver) = mpsc::channel();
@@ -485,40 +486,15 @@ impl App {
                 } else {
                     points
                 };
-                let weighting = weighting
-                    .map(|parameters| {
-                        let sweep = parameters
-                            .number("sw")
-                            .filter(|value| *value > 0.0)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("wft requires a positive sweep width")
-                            })?;
-                        two_d::weights(
-                            &parameters,
-                            "",
-                            fid.points.len(),
-                            sweep,
-                            true,
-                            if dataset.header.status & 0x80 != 0 {
-                                0.5
-                            } else {
-                                1.0
-                            },
-                        )
-                    })
-                    .transpose()?;
                 let spectrum = if dataset.header.is_spectrum() {
                     Some(fid.points.clone())
                 } else if fid.complex && fid.points.len() > 1 {
-                    let points = if new_archive {
-                        points.filter(|size| *size >= fid.points.len())
+                    Some(if let Some(recipe) = recipe {
+                        recipe.transform(&fid, points, dataset.header.status & 0x80 != 0)?
                     } else {
-                        points
-                    };
-                    Some(if points.is_none() && weighting.is_none() {
-                        fid::transform(&fid)?
-                    } else {
-                        fid::transform_with(&fid, points, weighting)?
+                        let points =
+                            points.filter(|size| !new_archive || *size >= fid.points.len());
+                        fid::transform_with(&fid, points, None)?
                     })
                 } else {
                     None
@@ -1138,7 +1114,7 @@ impl App {
                 self.contour_id = self.contour_id.wrapping_add(1);
                 Ok(String::new())
             }
-            Command::Fourier { weighted } => {
+            Command::Fourier { weighted, dc } => {
                 self.contour_visible = false;
                 let loaded = self.loaded.as_ref().context("Open a VNMR FID first")?;
                 ensure!(
@@ -1149,24 +1125,27 @@ impl App {
                     .fourier_points
                     .or_else(|| fourier_size(&loaded.dataset))
                     .filter(|size| *size > 0);
-                let weighting = if weighted {
-                    let mut params = loaded.dataset.params.clone();
-                    for (name, value) in &self.recipe {
-                        params.set(name, value.display());
-                    }
-                    if let Some(lb) = self.line_broadening {
-                        params.set("lb", lb.to_string());
-                    }
-                    for (name, enabled) in &self.recipe_active {
-                        params.set_active(name, *enabled);
-                    }
-                    Some(params)
-                } else {
-                    None
-                };
+                let mut params = loaded.dataset.params.clone();
+                self.apply_recipe(&mut params);
+                if let Some(lb) = self.line_broadening {
+                    params.set("lb", lb.to_string());
+                }
+                for (name, enabled) in &self.recipe_active {
+                    params.set_active(name, *enabled);
+                }
                 let path = loaded.dataset.data_path.clone();
                 let index = loaded.index;
-                self.load_view(path, index, points, weighting, false);
+                self.load_view(
+                    path,
+                    index,
+                    points,
+                    Some(fid::Processing {
+                        params,
+                        weighted,
+                        dc,
+                    }),
+                    false,
+                );
                 Ok(if weighted {
                     "Processing a 1D trace with native VNMR weighting.".into()
                 } else {

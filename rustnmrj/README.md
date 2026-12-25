@@ -52,7 +52,8 @@ Use the usual spelling for the native commands currently available:
 - `df` displays the FID.
 - `ft` processes the selected trace. `wft` supports exponential
   and Gaussian weighting and reports weighting functions that are still
-  missing.
+  missing. Both use saved FID point shifts, FID phase, and frequency shifts.
+  `ft('dodc')` and `ft('nodc')` select the direct time-domain DC correction.
 - `ds` displays the spectrum. `rp=`, `lp=`, and `fn=` set phase and transform
   parameters for the current display or the next transform, as appropriate.
 - A query such as `sw?` or `seqfil?` shows the current VNMR parameter value.
@@ -86,9 +87,11 @@ can switch the session to a Fourier-only recipe.
 The native path covers complete, phase-paired hypercomplex FIDs and
 absolute-value COSY. It offers Fourier processing in F2, linear prediction
 or Fourier processing in F1, exponential, sine-bell and Gaussian weighting,
-first-point factors, zero-filling, and contours. As in the legacy 2D transform, F1 uses the first value of
+first-point factors, zero-filling, and contours. F1 and F2 use their saved
+`lsfid`, `phfid`, and `lsfrq` settings. Use `wft2da('t2dc','t1dc')` to enable
+time-domain DC correction in both dimensions. As in the legacy 2D transform, F1 uses the first value of
 arrayed LP parameters. Other indirect quadrature schemes, multidimensional
-file writing, baseline correction, and higher dimensions remain pending. Full
+file writing, spectral baseline correction, and higher dimensions remain pending. Full
 quadrature comparisons with OpenVnmrJ cover Fourier-only runs, both saved
 forward-LP recipes, and backward and autoregressive HSQC runs.
 
