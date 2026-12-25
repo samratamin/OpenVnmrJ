@@ -2,7 +2,7 @@ use super::solids::Onepul;
 // Generate the resident A-code records from the VNMR parameter trees.
 // No compiler executable or previously compiled acquisition runs here.
 use super::{
-    CLOCK, CONTROLLERS, ConsoleId, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO,
+    CLOCK, CONTROLLERS, ConsoleId, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, ID3, IFZERO,
     INITSCAN, NEXTCODESET, NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence,
     acquisition_timeout, apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse,
     pattern::Decoupling,
@@ -111,6 +111,10 @@ impl Program {
                 || params.text("chHmixspinal") == Some("dec"),
             "400-MR redor1onepul requires saved SPINAL mixing on logical dec"
         );
+        ensure!(
+            params.text("seqfil") != Some("dcptan3dspc5") || params.text("chXspc5") == Some("obs"),
+            "400-MR volume SPC5 requires the saved recoupling channel chXspc5='obs'"
+        );
         if matches!(
             params.text("seqfil"),
             Some(
@@ -128,11 +132,16 @@ impl Program {
                     | "jmasnco2d"
                     | "fsredor"
             )
-        ) {
+        ) || params
+            .text("seqfil")
+            .is_some_and(super::indirect_volume::is_volume_contact)
+        {
             // The stock sequence sets these before copying acquisition parameters
             // to PROCESSED. The archive must identify the channels actually used.
             let mut channels = vec![("chHtppm", "dec"), ("chHspinal", "dec")];
-            if params.text("seqfil") == Some("dcptan") {
+            if params.text("seqfil").is_some_and(|name| {
+                name == "dcptan" || super::indirect_volume::is_volume_contact(name)
+            }) {
                 channels.extend([
                     ("frHY", "dec"),
                     ("toHY", "dec2"),
@@ -194,15 +203,23 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
-        if matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr")) {
+        if matches!(
+            params.text("seqfil"),
+            Some("onepulxyr" | "tancpxyr" | "hetcorlgcp2dxyr")
+        ) {
             let mut channels = vec![("chHtppm", "dec2"), ("chHspinal", "dec2")];
-            if params.text("seqfil") == Some("tancpxyr") {
+            if matches!(params.text("seqfil"), Some("tancpxyr" | "hetcorlgcp2dxyr")) {
                 channels.extend([("frHX", "dec2"), ("toHX", "obs"), ("chYramp", "dec")]);
-                let duration = params.number("tHX").context("Missing tancpxyr tHX")?;
+                let duration = params
+                    .number("tHX")
+                    .context("Missing paired HX contact time")?;
                 bytes = apply_numeric_overrides(
                     bytes,
                     &BTreeMap::from([("tYramp".to_owned(), duration)]),
                 )?;
+            }
+            if params.text("seqfil") == Some("hetcorlgcp2dxyr") {
+                channels.extend([("chHfslg", "dec"), ("chHtilt", "dec")]);
             }
             for (name, channel) in channels {
                 if params.text(name) != Some(channel) {
@@ -348,7 +365,12 @@ impl Program {
         let receivers = if startup.is_paired() { 2 } else { 1 };
         let archive_blocks = count * u32::from(receivers);
         let phases = sequence.phases();
-        if count > 1 || startup.is_paired() || sequence.solid_indirect_timing().is_some() {
+        let volume = sequence.volume();
+        if count > 1
+            || startup.is_paired()
+            || sequence.solid_indirect_timing().is_some()
+            || volume.is_some()
+        {
             let array = [
                 ("arraydim", f64::from(archive_blocks)),
                 ("acqcycles", f64::from(count)),
@@ -358,12 +380,27 @@ impl Program {
                 .into_iter()
                 .flat_map(|timing| ["d2acqret", "d2dwret"].into_iter().zip(timing));
             let mut changes = BTreeMap::new();
-            for (name, value) in array.into_iter().chain(indirect) {
+            let indirect_volume = volume.into_iter().flat_map(|plan| {
+                ["d2acqret", "d2dwret", "d3acqret", "d3dwret"]
+                    .into_iter()
+                    .zip(plan.archived_timing())
+            });
+            let axes = sequence
+                .archived_array_elements()
+                .map(|count| ("arrayelemts", f64::from(count)));
+            for (name, value) in array
+                .into_iter()
+                .chain(indirect)
+                .chain(indirect_volume)
+                .chain(axes)
+            {
                 if params.values(name).is_some() {
                     changes.insert(name.to_owned(), value);
                 } else {
                     let header = if matches!(name, "arraydim" | "acqcycles") {
                         "7 1 32767 1 1 2 1 0 1 64"
+                    } else if name == "arrayelemts" {
+                        "1 1 32767 0 1 2 1 0 1 64"
                     } else {
                         "3 1 8192 0 0.000001 2 1 0 1 64"
                     };
@@ -428,7 +465,7 @@ impl Program {
             "400-MR rotorsync requires spintype='mas' in the configured VNMR globals"
         );
         let mut waveforms = patterns.into_records();
-        let initial_phase = elements
+        let mut initial_phase = elements
             .iter()
             .flat_map(|element| element.initial_phase.iter().copied())
             .collect::<Vec<_>>();
@@ -436,6 +473,13 @@ impl Program {
         let manual_d2 = sequence.manual_d2_axis();
         let (increments, stride) =
             manual_d2.unwrap_or_else(|| (if sets_indirect { count / phases } else { 1 }, phases));
+        let increments = if let Some(volume) = volume {
+            let [d2, d3] = volume.increments();
+            initial_phase.push((ID3 as usize, d3 - 1));
+            d2
+        } else {
+            increments
+        };
         let low_core = startup.low_core(scan, increments, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
@@ -473,9 +517,14 @@ impl Program {
             let mut gradient_used = false;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
-                let indirect = ((manual_d2.is_some() || sets_indirect && count > 1)
-                    && (number - 1).is_multiple_of(stride))
-                .then_some((number - 1) / stride % increments);
+                let [indirect, indirect3] = if let Some(plan) = volume {
+                    plan.element(number - 1).counters
+                } else {
+                    let indirect = ((manual_d2.is_some() || sets_indirect && count > 1)
+                        && (number - 1).is_multiple_of(stride))
+                    .then_some((number - 1) / stride % increments);
+                    [indirect, None]
+                };
                 gradient_used |= element.uses_gradient();
                 if element.activates_gradient() {
                     active |= 0x200;
@@ -500,6 +549,7 @@ impl Program {
                         number,
                         count,
                         indirect,
+                        indirect3,
                         active,
                         gradient_used,
                         receiver_step: phase_steps[index],
@@ -565,6 +615,7 @@ struct ScanIndex {
     number: u32,
     count: u32,
     indirect: Option<u32>,
+    indirect3: Option<u32>,
     active: u32,
     gradient_used: bool,
     receiver_step: f64,
@@ -578,6 +629,7 @@ fn scan_words(
         number,
         count,
         indirect,
+        indirect3,
         active,
         gradient_used,
         receiver_step,
@@ -587,6 +639,9 @@ fn scan_words(
     const ENDIFZERO: u32 = 0xacd0_0089;
     const END_PARSE: u32 = 0xacd0_00cc;
     let mut fifo = Fifo::default();
+    if let Some(increment) = indirect3 {
+        fifo.code.extend([RTINIT, increment, ID3]);
+    }
     if let Some(increment) = indirect {
         fifo.code.extend([RTINIT, increment, ID2]);
     }

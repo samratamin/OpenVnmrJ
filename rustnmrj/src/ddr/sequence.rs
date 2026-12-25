@@ -54,6 +54,7 @@ pub(super) enum Sequence {
     Cosy(Cosy),
     Gdqc(Gdqc),
     JResolved(JResolved),
+    Volume(super::indirect_volume::Volume),
     Onepul,
     Trapdor(Vec<f64>),
     Redor(Vec<f64>),
@@ -264,6 +265,7 @@ pub(super) struct Indirect {
     start: f64,
     sweep: f64,
     phases: u32,
+    paired_report: Option<f64>,
 }
 
 impl Indirect {
@@ -307,11 +309,22 @@ impl Indirect {
                 && start + (increments - 1.0) / sweep <= 600.0,
             "Invalid 400-MR indirect count, sweep, or evolution delay"
         );
+        let paired = params.text("seqfil") == Some("hetcorlgcp2dxyr");
+        ensure!(
+            !paired || increments >= 1.0 || phases == 1,
+            "400-MR paired HETCOR phase array requires a nonzero indirect count"
+        );
+        let last = start + (increments - 1.0) / sweep;
+        ensure!(
+            !paired || last.abs() <= (f64::from(i32::MAX) - 1.0) / CLOCK,
+            "400-MR paired HETCOR indirect delay exceeds the legacy reporting range"
+        );
         Ok(Self {
-            increments: increments as u32,
+            increments: (increments as u32).max(1),
             start,
             sweep,
             phases,
+            paired_report: paired.then_some(last),
         })
     }
 
@@ -893,6 +906,9 @@ impl Sequence {
                     .collect::<Result<_>>()?;
                 Ok(Self::Redor(gates))
             }
+            Some("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5") => {
+                Ok(Self::Volume(super::indirect_volume::Volume::read(params)?))
+            }
             Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read_elements(params)?)),
             Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
@@ -1065,15 +1081,15 @@ impl Sequence {
                     .collect::<Result<_>>()?;
                 Ok(Self::PairedSolids(powers))
             }
-            Some(name @ "hetcorlgcp2dxyr") => {
-                anyhow::bail!(
-                    "Stock {name} requires a third RF transmitter and supports simultaneous acquisition with two receivers. The 400-MR profile provides two transmitters and one receiver."
-                )
-            }
-            Some(name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5")) => {
-                anyhow::bail!(
-                    "Stock {name} still needs a verified sequence implementation for the third RF transmitter."
-                )
+            Some("hetcorlgcp2dxyr") => {
+                ensure!(
+                    params.text("sampling") != Some("sparse"),
+                    "Sparse 400-MR paired HETCOR sampling needs its original schedule"
+                );
+                Ok(Self::SolidIndirect(
+                    Indirect::read(params, false, false, 0.0)?,
+                    None,
+                ))
             }
             Some(name) => {
                 let plan = if params.number("ni").unwrap_or_default() > 1.0 {
@@ -1092,6 +1108,14 @@ impl Sequence {
                 }))
             }
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
+        }
+    }
+
+    pub fn volume(&self) -> Option<&super::indirect_volume::Volume> {
+        if let Self::Volume(plan) = self {
+            Some(plan)
+        } else {
+            None
         }
     }
 
@@ -1121,6 +1145,7 @@ impl Sequence {
         matches!(
             self,
             Self::Onepul
+                | Self::Volume(_)
                 | Self::Trapdor(_)
                 | Self::Redor(_)
                 | Self::Redor2(_)
@@ -1133,6 +1158,7 @@ impl Sequence {
 
     pub fn count(&self) -> u32 {
         let increments = match self {
+            Self::Volume(plan) => plan.count() / plan.phase_count(),
             Self::Cosy(cosy) => cosy.increments,
             Self::Gdqc(gdqc) => gdqc.plan.increments,
             Self::JResolved(resolved) => resolved.plan.increments,
@@ -1161,6 +1187,7 @@ impl Sequence {
 
     pub fn phases(&self) -> u32 {
         match self {
+            Self::Volume(plan) => plan.phase_count(),
             Self::Cosy(cosy) => cosy.phases,
             Self::Gdqc(gdqc) => gdqc.plan.phases,
             Self::Custom(Custom {
@@ -1192,6 +1219,7 @@ impl Sequence {
         !matches!(
             self,
             Self::SolidRecovery { uses_d2: false, .. }
+                | Self::Volume(_)
                 | Self::Trapdor(_)
                 | Self::Redor(_)
                 | Self::Redor2(_)
@@ -1204,10 +1232,24 @@ impl Sequence {
         )
     }
 
+    pub fn archived_array_elements(&self) -> Option<u32> {
+        match self {
+            Self::Volume(plan) => Some(plan.array_elements()),
+            Self::SolidIndirect(plan, _) if plan.paired_report.is_some() => {
+                Some(u32::from(plan.increments > 1) + u32::from(plan.phases > 1))
+            }
+            _ => None,
+        }
+    }
+
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
         let (Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _)) = self else {
             return None;
         };
+        if let Some(last) = plan.paired_report {
+            use super::indirect_volume::reported_delay;
+            return Some([reported_delay(last), reported_delay(1.0 / plan.sweep)]);
+        }
         let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
         Some([
             saved(plan.delay(plan.increments - 1)),
@@ -1223,7 +1265,7 @@ impl Sequence {
             "Use --inspect-mr-site for this 400-MR sequence"
         );
         ensure!(
-            !matches!(self, Self::SolidRecovery { .. }),
+            !matches!(self, Self::SolidRecovery { .. } | Self::Volume(_)),
             "Use --inspect-mr-site for 400-MR inversion recovery"
         );
         ensure!(
@@ -1388,6 +1430,18 @@ impl Sequence {
                         };
                         elements.push(element);
                     }
+                }
+            }
+            Self::Volume(plan) => {
+                let programs = solids::volume_spc5(params)?;
+                for position in 0..plan.count() {
+                    let solid = Onepul::read_rad(params, plan.element(position), programs.clone())?;
+                    elements.push(Element {
+                        events: Vec::new(),
+                        phase_code: Vec::new(),
+                        initial_phase: solid.initial_phase(),
+                        solid: Some(solid),
+                    });
                 }
             }
             Self::Onepul => {

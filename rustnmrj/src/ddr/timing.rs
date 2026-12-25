@@ -10,6 +10,8 @@ use crate::fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "indirect_volume.rs"]
+mod indirect_volume;
 #[path = "native.rs"]
 mod native;
 #[path = "pattern.rs"]
@@ -50,6 +52,7 @@ const INITDDR: u32 = 0xacd0_00d2;
 const NEXTSCANDDR: u32 = 0xacd0_00d4;
 const NEXTCODESET: u32 = 0xacd0_00cb;
 const RTINIT: u32 = 0xacd0_0067;
+const ID3: u32 = 24;
 const ID2: u32 = 23;
 const IFZERO: u32 = 0xacd0_0087;
 const ENDIFZERO: u32 = 0xacd0_0089;
@@ -1303,8 +1306,11 @@ mod tests {
             let globals =
                 super::super::fixture_globals(case, &site.path().join("global"), source.path());
             let rf3_site = fixture("sites/400mr-rf3");
+            let dual_site = fixture("sites/400mr-dual");
             let runtime = if case.starts_with("400mr-rf3-") {
                 rf3_site.as_path()
+            } else if case.starts_with("400mr-dual-") {
+                dual_site.as_path()
             } else {
                 site.path()
             };

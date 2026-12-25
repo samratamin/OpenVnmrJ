@@ -625,8 +625,7 @@ console ID when generating and validating controller records.
 Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
 or `--inspect-ddr-site` to compile offline. The commands default to console
 IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
-The 400-MR VARDDS compiler has original NVPSG reference fixtures for 158
-of the 162 stock Solidspack sequence names across two tested RF topologies.
+The 400-MR VARDDS compiler has original NVPSG reference fixtures for all 162 stock Solidspack sequence names across the tested VARDDS configurations.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
 needs an RF3 profile.
@@ -678,8 +677,13 @@ calibrated RF1/RF3 centered shaped train, including unequal widths and
 signed offsets, with CW or inactive mixing. The preflight accounts for
 the per-channel quantized waveform duration.
 
-`hetcorlgcp2dxyr`, `dcp2tan3drad`, `dcptan3drad`, and `dcptan3dspc5`
-still need a verified compiler path.
+The two-receiver `hetcorlgcp2dxyr` path preserves the original `132`
+routing, paired receiver phase order, and first-increment FSLG waveform
+for positive initial FSLG duration and constant on-carrier contacts.
+The constant-contact `dcp2tan3drad`, `dcptan3drad`, and `dcptan3dspc5`
+paths cross-check the 3D array schedule, RF levels, pulse timing, and
+waveform payloads against original records. Native 3D processing and
+other saved array and contact modes remain tracked in the parity ledger.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.
 

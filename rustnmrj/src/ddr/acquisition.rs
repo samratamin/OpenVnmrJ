@@ -178,6 +178,10 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-dual-hetcorxyr-positive.par", 8),
+    ("400mr-dual-hetcorxyr-single.par", 2),
+    ("400mr-dual-hetcorxyr-off.par", 2),
+    ("400mr-dual-hetcorxyr-tilt-offset.par", 8),
     ("400mr-rf3-passive.par", 1),
     ("400mr-rf3-trapdorycpx-cw.par", 2),
     ("400mr-rf3-trapdorycpx-tppm.par", 1),
@@ -196,6 +200,15 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-fsredor-quantized-x.par", 1),
     ("400mr-rf3-fsredor-quantized-xy.par", 1),
     ("400mr-rf3-fsredor-unequal-xy.par", 1),
+    ("400mr-rf3-dcp2tan3drad.par", 24),
+    ("400mr-rf3-dcp2tan3drad-calibration.par", 4),
+    ("400mr-rf3-dcptan3drad-plane.par", 8),
+    ("400mr-rf3-dcptan3drad.par", 24),
+    ("400mr-rf3-dcptan3drad-cw.par", 24),
+    ("400mr-rf3-dcptan3drad-zero.par", 1),
+    ("400mr-rf3-dcptan3dspc5.par", 24),
+    ("400mr-rf3-dcptan3dspc5-calibration.par", 4),
+    ("400mr-rf3-dcptan3dspc5-offset.par", 24),
     ("400mr-rf3-dcptan-tppm.par", 1),
     ("400mr-rf3-dcptan-cw.par", 1),
     ("400mr-rf3-dcptan-off.par", 1),
@@ -519,8 +532,10 @@ impl Program {
             1
         };
         ensure!(
-            matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr"))
-                && params.text("rfchannel") == Some("132")
+            matches!(
+                params.text("seqfil"),
+                Some("onepulxyr" | "tancpxyr" | "hetcorlgcp2dxyr")
+            ) && params.text("rfchannel") == Some("132")
                 && elements.is_multiple_of(2)
                 && u64::from(elements / 2) * u64::from(uploads) <= 64
                 && width == 4
@@ -2628,6 +2643,61 @@ mod tests {
     }
 
     #[test]
+    fn paired_hetcor_matches_original_waveforms_and_controller_records() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-dual");
+        for case in ["positive", "single", "off", "tilt-offset"] {
+            eprintln!("Original paired HETCOR {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-dual-hetcorxyr-{case}.par"),
+                &site,
+            );
+        }
+    }
+
+    #[test]
+    fn paired_hetcor_preflight_checks_fixed_fslg_and_physical_rf3_limit() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-dual");
+        let global = fixtures.join("global");
+        let file = |case: &str| fixtures.join(format!("400mr-dual-hetcorxyr-{case}.par/procpar"));
+        let load = |case: &str, global: &Path| {
+            Program::from_mr_site(&file(case), &site, global, &BTreeMap::new(), None)
+        };
+        let zero = load("zero", &global).err().unwrap();
+        assert!(format!("{zero:#}").contains("no FSLG events"), "{zero:#}");
+        let single = load("single", &global).unwrap();
+        let saved = Parameters::load_bytes(&single.procpar).unwrap();
+        assert_eq!(saved.number("arrayelemts"), Some(0.0));
+        let positive = load("positive", &global).unwrap();
+        let positive_saved = Parameters::load_bytes(&positive.procpar).unwrap();
+        assert_eq!(positive_saved.number("arrayelemts"), Some(2.0));
+        assert_eq!(saved.number("d2acqret"), Some(-0.000300));
+        assert_eq!(saved.number("d2dwret"), Some(0.000444));
+        assert_eq!(saved.text("chHfslg"), Some("dec"));
+        assert_eq!(saved.text("chHtilt"), Some("dec"));
+        assert_eq!(saved.text("chHtppm"), Some("dec2"));
+        assert_eq!(saved.text("rfchannel"), Some("132"));
+        let root = tempfile::tempdir().unwrap();
+        let mut limited = fs::read(&global).unwrap();
+        limited.extend_from_slice(
+            b"
+rf3elimit 1 1 100 0 0 2 1 0 1 64
+1 0.00000001
+0
+",
+        );
+        let limited_global = root.path().join("global");
+        fs::write(&limited_global, limited).unwrap();
+        let error = load("off", &limited_global).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn paired_contact_honors_rf3_fine_edits_and_the_site_thermal_limit() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
         let procpar = fixtures.join("400mr-dual-tancpxyr.par/procpar");
@@ -2890,6 +2960,50 @@ mod tests {
             eprintln!("INEPT reference {seq}");
             compare_rf3_records(&format!("400mr-rf3-{seq}.par"));
         }
+    }
+
+    #[test]
+    fn dual_contact_rad_volumes_match_original_controller_records() {
+        for name in [
+            "dcp2tan3drad",
+            "dcptan3drad",
+            "dcptan3drad-cw",
+            "dcptan3drad-zero",
+            "dcp2tan3drad-calibration",
+            "dcptan3drad-plane",
+            "dcptan3dspc5",
+            "dcptan3dspc5-offset",
+            "dcptan3dspc5-calibration",
+        ] {
+            eprintln!("3D RAD reference {name}");
+            compare_rf3_records(&format!("400mr-rf3-{name}.par"));
+        }
+    }
+
+    #[test]
+    fn rad_volume_checks_duty_at_later_indirect_points() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let path = fixtures.join("400mr-rf3-dcptan3drad.par/procpar");
+        let site = fixtures.join("sites/400mr-rf3");
+        let globals = fixtures.join("global");
+        let first = BTreeMap::from([
+            ("d1".into(), 0.103),
+            ("ni".into(), 1.0),
+            ("ni2".into(), 1.0),
+        ]);
+        let first = Program::from_mr_site(&path, &site, &globals, &first, None)
+            .expect("the four States scans at the first delay pass duty");
+        assert_eq!(first.elements, 4);
+        let error = Program::from_mr_site(
+            &path,
+            &site,
+            &globals,
+            &BTreeMap::from([("d1".into(), 0.103)]),
+            None,
+        )
+        .err()
+        .expect("an element later in the original volume exceeds 10% duty");
+        assert!(format!("{error:#}").contains("duty"), "{error:#}");
     }
 
     #[test]
@@ -4015,6 +4129,19 @@ mod tests {
                 .find(|(_, _, name, _)| *name == fixture_name);
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
+            let volume = fixture_name.starts_with("400mr-rf3-dcp") && fixture_name.contains("3d");
+            let abort_block = if volume {
+                match fixture_name {
+                    "400mr-rf3-dcp2tan3drad.par" => 5,
+                    "400mr-rf3-dcptan3drad.par" => 9,
+                    "400mr-rf3-dcptan3drad-cw.par" => 17,
+                    "400mr-rf3-dcptan3dspc5.par" => 4,
+                    "400mr-rf3-dcptan3dspc5-offset.par" => 10,
+                    _ => 1,
+                }
+            } else {
+                1
+            };
             let abort_mid_block = abort && fixture_name.starts_with("400mr-repdfs");
             let abort_before_fid = abort
                 && !abort_mid_block
@@ -4027,6 +4154,8 @@ mod tests {
                                 | "400mr-dual-tancpxyr.par"
                                 | "400mr-dual-tancpxyr-cw.par"
                                 | "400mr-dual-tancpxyr-off.par"
+                                | "400mr-dual-hetcorxyr-single.par"
+                                | "400mr-dual-hetcorxyr-off.par"
                         )
                     || profile.is_some_and(|(_, _, _, elements)| *elements == 1)
                     || matches!(
@@ -4574,7 +4703,13 @@ mod tests {
                 let mut status_requested = false;
                 let mut client_finished = false;
                 let mut skipped_query = false;
-                let initial_slots = if streamed { PARSE_AHEAD_COUNT + 2 } else { 24 };
+                let initial_slots = if streamed {
+                    PARSE_AHEAD_COUNT + 2
+                } else if volume {
+                    PARSE_AHEAD_COUNT + 3
+                } else {
+                    24
+                };
                 let mut slots = vec![0; nodes.len()];
                 let mut queried = BTreeSet::new();
                 let mut pending = BTreeSet::new();
@@ -4890,7 +5025,7 @@ mod tests {
                         let uploads = if abort_mid_block {
                             1
                         } else {
-                            let blocks = if abort { 1 } else { elements as u32 };
+                            let blocks = if abort { abort_block } else { elements as u32 };
                             blocks * traces.uploads()
                         };
                         let simulate_trace_updates =
@@ -4936,7 +5071,7 @@ mod tests {
                     } else if dual {
                         message.starts_with("Saved DDR pair 1 ")
                     } else {
-                        message.starts_with("Saved DDR FID 1")
+                        message.starts_with(&format!("Saved DDR FID {abort_block} "))
                     }
             };
             let log = |message: String| {
@@ -5131,7 +5266,7 @@ mod tests {
             let blocks = if abort_at_uplink_limit {
                 u64::from(window)
             } else if abort {
-                if dual { 2 } else { 1 }
+                if dual { 2 } else { u64::from(abort_block) }
             } else {
                 elements as u64
             };
@@ -5241,19 +5376,68 @@ mod tests {
             if !dual && !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
             }
-            if !abort && saved.number("ni").unwrap_or_default() >= 2.0 {
-                let spectrum = crate::two_d::transform(
-                    &dataset,
-                    &dataset.params,
-                    &crate::two_d::Options {
-                        weighted: true,
-                        archive_coefficients: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                assert!(spectrum.f1.count >= 3);
-                assert!(spectrum.f2.count >= 64);
+            if volume {
+                for name in ["ni", "ni2", "d2", "d3", "sw1", "sw2"] {
+                    assert_eq!(dataset.params.number(name), saved.number(name), "{name}");
+                }
+                assert_eq!(dataset.params.values("phase2"), saved.values("phase2"));
+                let explicit_axes = if saved.text("array") == Some("phase,phase2") {
+                    2
+                } else {
+                    0
+                };
+                let indirect_axes = ["ni", "ni2"]
+                    .iter()
+                    .filter(|name| saved.number(name).is_some_and(|value| value > 1.0))
+                    .count();
+                assert_eq!(
+                    dataset.params.number("arrayelemts"),
+                    Some((explicit_axes + indirect_axes) as f64)
+                );
+
+                if saved.number("ni2") == Some(3.0) {
+                    assert_eq!(dataset.params.number("d2acqret"), Some(70e-6));
+                    assert_eq!(dataset.params.number("d3acqret"), Some(85e-6));
+                    assert_eq!(dataset.params.number("d3dwret"), Some(80e-6));
+                }
+                assert_eq!(
+                    dataset.trace(blocks - 1).unwrap().points[0].re,
+                    41.0 + blocks as f32
+                );
+            }
+            if !volume && !abort && saved.number("ni").unwrap_or_default() >= 2.0 {
+                let mut params = dataset.params.clone();
+                let mut selectors = vec![None];
+                if fixture_name.starts_with("400mr-dual-hetcorxyr-") {
+                    // The verified receiver coefficients pick X or Y from the
+                    // four FIDs per States increment. Keep this combined
+                    // loopback test small; full grids have separate oracles.
+                    params.set("fn", "1024".into());
+                    params.set("fn1", "16".into());
+                    selectors = vec![
+                        Some([
+                            1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
+                        ]),
+                        Some([
+                            0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0.,
+                        ]),
+                    ];
+                }
+                for coefficients in selectors {
+                    let spectrum = crate::two_d::transform(
+                        &dataset,
+                        &params,
+                        &crate::two_d::Options {
+                            weighted: true,
+                            archive_coefficients: true,
+                            four_trace_coefficients: coefficients,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(spectrum.f1.count >= 3);
+                    assert!(spectrum.f2.count >= 64);
+                }
             }
         }
         assert!(tested > 0, "No DDS simulator case matched {selection:?}");

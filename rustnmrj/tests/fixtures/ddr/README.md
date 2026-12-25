@@ -21,6 +21,16 @@ waveforms, rotor timing, fine power, unequal widths, and abort.
 `400mr-hostrxphase*.par` captures custom receiver step size and phase in
 implicit and explicit sampling windows across saved d2 increments.
 
+`400mr-dual-hetcorxyr-*.par` contains original paired HETCOR controller
+records for positive indirect delay, a signed offset, and single elements.
+The zero-start array carries only its input because the original stops
+before writing a valid controller program.
+
+The original `400mr-rf3-dcp2tan3drad*.par` and
+`400mr-rf3-dcptan3d*.par` controller fixtures cover phase ordering, rotor
+mixing, SPC5 waveforms, and the verified CW, programmed and inactive
+decoupling modes.
+
 `400mr-hostforceinit.par` captures a custom C PSG compiled by original NVPSG.
 It exercises `F_initval` with positive and negative fractional operands, a
 clipped positive value, and a real-time loop count, alongside legacy pulse

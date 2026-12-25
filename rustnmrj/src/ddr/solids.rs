@@ -22,6 +22,8 @@ pub(super) use coherent_train::Train as CoherentTrain;
 mod codex;
 #[path = "solids/dcptan.rs"]
 mod dcptan;
+#[path = "solids/dcptan_rad.rs"]
+mod dcptan_rad;
 #[path = "solids/decorcptan2d.rs"]
 mod decorcptan2d;
 #[path = "solids/decoupling.rs"]
@@ -153,12 +155,21 @@ pub(super) fn supports_quadrupolar_observe(name: &str) -> bool {
 pub(super) fn whole_echo(name: &str) -> bool {
     qmas::supports_whole_echo(name)
 }
+#[path = "solids/hetcorxyr.rs"]
+mod hetcorxyr;
 #[path = "solids/presto.rs"]
 mod presto;
 #[path = "solids/ramp.rs"]
 pub(super) mod ramp;
 #[path = "solids/recoupling.rs"]
 mod recoupling;
+pub(super) use recoupling::Programs as VolumePrograms;
+
+pub(super) fn volume_spc5(params: &Parameters) -> Result<Option<Arc<VolumePrograms>>> {
+    (params.text("seqfil") == Some("dcptan3dspc5"))
+        .then(|| recoupling::build(params, "spc5").map(Arc::new))
+        .transpose()
+}
 #[path = "solids/redor.rs"]
 mod redor;
 #[path = "solids/redor2.rs"]
@@ -454,10 +465,12 @@ pub(super) struct Onepul {
     decoupling: AcquisitionDecoupling,
     third_decoupling: Option<AcquisitionDecoupling>,
     decor: Option<decorcptan2d::Decor>,
+    rad: Option<dcptan_rad::Rad>,
     double_contact: Option<dcptan::DoubleContact>,
     dual_pulse: Option<onepulxyr::DualPulse>,
     ineptxy: Option<ineptxy::Inept>,
     paired_contact: Option<tancpxyr::PairedContact>,
+    paired_hetcor: Option<hetcorxyr::PairedHetcor>,
     redor: Option<redor::Redor>,
     redor2: Option<redor2::Symmetric>,
     spin: Option<spin::Spin>,
@@ -693,6 +706,7 @@ pub(super) struct IndirectAssets {
     mas_hsqc: Option<Arc<mas_hsqc::Settings>>,
     offset_hetcor: Option<Arc<offset_hetcor::Settings>>,
     detected_hetcor: Option<Arc<detected_hetcor::Settings>>,
+    paired_hetcor: Option<Arc<hetcorxyr::Settings>>,
 }
 
 impl IndirectAssets {
@@ -727,6 +741,9 @@ impl IndirectAssets {
                 .filter(|name| OFFSET_HETCOR.contains(name))
                 .map(|name| offset_hetcor::Settings::read(params, name).map(Arc::new))
                 .transpose()?,
+            paired_hetcor: (params.text("seqfil") == Some("hetcorlgcp2dxyr"))
+                .then(|| hetcorxyr::Settings::read(params, maximum).map(Arc::new))
+                .transpose()?,
             detected_hetcor: matches!(params.text("seqfil"), Some("idHetcor" | "idInept"))
                 .then(|| detected_hetcor::Settings::read(params).map(Arc::new))
                 .transpose()?,
@@ -760,6 +777,7 @@ impl Onepul {
             params,
             None,
             None,
+            None,
             IndirectAssets {
                 sweeps,
                 ..IndirectAssets::default()
@@ -779,18 +797,37 @@ impl Onepul {
             params,
             Some((evolution, maximum, increment, quadrature)),
             None,
+            None,
             assets,
         )
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay), IndirectAssets::default())
+        Self::read_for_scan(params, None, Some(delay), None, IndirectAssets::default())
+    }
+
+    pub fn read_rad(
+        params: &Parameters,
+        element: super::indirect_volume::VolumeElement,
+        programs: Option<Arc<VolumePrograms>>,
+    ) -> Result<Self> {
+        Self::read_for_scan(
+            params,
+            None,
+            None,
+            Some((element, programs)),
+            IndirectAssets::default(),
+        )
     }
 
     fn read_for_scan(
         params: &Parameters,
         indirect: Option<(f64, f64, u32, bool)>,
         relaxation: Option<f64>,
+        volume: Option<(
+            super::indirect_volume::VolumeElement,
+            Option<Arc<VolumePrograms>>,
+        )>,
         assets: IndirectAssets,
     ) -> Result<Self> {
         let IndirectAssets {
@@ -808,6 +845,7 @@ impl Onepul {
             mas_hsqc: hsqc_settings,
             offset_hetcor: offset_hetcor_settings,
             detected_hetcor: detected_hetcor_settings,
+            paired_hetcor: paired_hetcor_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -824,7 +862,7 @@ impl Onepul {
                         .and_then(super::startup::quadrupolar_frequency)
                         .is_some())
                 && params.text("dn") == Some("H1")
-                || (matches!(sequence, Some("onepulxyr" | "tancpxyr"))
+                || (matches!(sequence, Some("onepulxyr" | "tancpxyr" | "hetcorlgcp2dxyr"))
                     && params.text("tn") == Some("C13")
                     && params.text("dn") == Some("N15")
                     && params.text("dn2") == Some("H1"))
@@ -867,6 +905,9 @@ impl Onepul {
             trapdor.is_none() || matches!(params.text("Hseq"), Some("tppm" | "spinal")),
             "400-MR trapdorycpx supports RF2 TPPM or SPINAL decoupling"
         );
+        let rad = volume
+            .map(|(element, programs)| dcptan_rad::Rad::read(params, element, programs))
+            .transpose()?;
         let double_contact = (sequence == Some("dcptan"))
             .then(|| dcptan::DoubleContact::read(params))
             .transpose()?;
@@ -882,6 +923,12 @@ impl Onepul {
         let paired_contact = (sequence == Some("tancpxyr"))
             .then(|| tancpxyr::PairedContact::read(params))
             .transpose()?;
+        let paired_hetcor =
+            paired_hetcor_settings
+                .zip(indirect)
+                .map(|(settings, (_, _, increment, second))| {
+                    hetcorxyr::PairedHetcor::new(settings, increment, second)
+                });
         let redor = matches!(sequence, Some("redor1onepul" | "redor1tancp"))
             .then(|| redor::Redor::read(params))
             .transpose()?;
@@ -1004,12 +1051,14 @@ impl Onepul {
             || rotational_resonance.is_some()
             || masapt.is_some()
             || trapdor.is_some()
+            || rad.is_some()
             || double_contact.is_some()
             || redor.is_some()
             || redor2.is_some()
             || dual_pulse.is_some()
             || ineptxy.is_some()
             || paired_contact.is_some()
+            || paired_hetcor.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -1083,10 +1132,14 @@ impl Onepul {
             (experiment.x_power, 0.0)
         } else if jmas_xy_settings.is_some() {
             (0, 0.0)
+        } else if let Some(experiment) = &rad {
+            (experiment.contact.x_yx, 0.0)
         } else if let Some(contact) = &double_contact {
             (contact.x_yx, 0.0)
         } else if let Some(contact) = &paired_contact {
             (contact.x_power, 0.0)
+        } else if paired_hetcor.is_some() {
+            (power("aXhx")?, 0.0)
         } else if let Some(pulse) = &dual_pulse {
             (pulse.x_power, microseconds("pwX90", 0.05, 100.0)?)
         } else if decor.is_some() {
@@ -1123,6 +1176,9 @@ impl Onepul {
         if let Some(contact) = &paired_contact {
             tx += contact.duty_seconds;
         }
+        if let Some(experiment) = &paired_hetcor {
+            tx += experiment.duty();
+        }
         if let Some(experiment) = &fsredor {
             tx += experiment.duty();
         }
@@ -1141,6 +1197,11 @@ impl Onepul {
         }
         if let Some(experiment) = &ineptxy {
             tx += experiment.duty(decoupling.bounded_dseq_power().is_some()) as f64 / super::CLOCK;
+        }
+        if let Some(experiment) = &rad {
+            let (active, idle) = experiment.duty(decoupling.bounded_dseq_power().is_some());
+            tx += active;
+            off += idle;
         }
         if let Some(contact) = &double_contact {
             tx += contact.duty_seconds;
@@ -1764,10 +1825,12 @@ impl Onepul {
             decoupling,
             third_decoupling,
             decor,
+            rad,
             double_contact,
             dual_pulse,
             ineptxy,
             paired_contact,
+            paired_hetcor,
             redor,
             redor2,
             spin,
@@ -1851,9 +1914,11 @@ impl Onepul {
     pub fn uses_decoupler(&self) -> bool {
         self.jmas_xy.is_some()
             || self.contact.is_some()
+            || self.rad.is_some()
             || self.double_contact.is_some()
             || self.ineptxy.as_ref().is_some_and(ineptxy::Inept::mixes)
             || self.paired_contact.is_some()
+            || self.paired_hetcor.is_some()
             || self.redor.as_ref().is_some_and(|experiment| {
                 experiment.cycles != 0 && experiment.mixing_power.is_some()
             })
@@ -1882,10 +1947,12 @@ impl Onepul {
             .is_some_and(pboxpulse::FrequencySelective::starts_rf3)
             || self.jmas_xy.is_some()
             || self.trapdor.is_some()
+            || self.rad.is_some()
             || self.double_contact.is_some()
             || self.dual_pulse.is_some()
             || self.ineptxy.is_some()
             || self.paired_contact.is_some()
+            || self.paired_hetcor.is_some()
             || self
                 .redor
                 .as_ref()
@@ -1935,6 +2002,9 @@ impl Onepul {
         if let Some(experiment) = &self.fsredor {
             return Some(experiment.power(self, self.contact.as_ref()?, h_acq));
         }
+        if let Some(experiment) = &self.rad {
+            return Some(experiment.power(h_acq, self.decoupling.bounded_dseq_power().is_some()));
+        }
         if let Some(contact) = &self.double_contact {
             return Some([
                 (self.observe_power, contact.yx_ticks),
@@ -1964,6 +2034,9 @@ impl Onepul {
         }
         if let Some(contact) = &self.paired_contact {
             return Some(contact.power(h_acq));
+        }
+        if let Some(experiment) = &self.paired_hetcor {
+            return Some(experiment.power(h_acq));
         }
         if let Some(experiment) = &self.redor {
             let count = u64::from(experiment.cycles);
@@ -2187,6 +2260,7 @@ impl Onepul {
                 .trapdor
                 .as_ref()
                 .map_or(0, |trapdor| trapdor.duty_ticks() + trapdor.recovery)
+            + self.rad.as_ref().map_or(0, dcptan_rad::Rad::elapsed)
             + self
                 .double_contact
                 .as_ref()
@@ -2196,6 +2270,10 @@ impl Onepul {
                 .paired_contact
                 .as_ref()
                 .map_or(0, tancpxyr::PairedContact::ticks)
+            + self
+                .paired_hetcor
+                .as_ref()
+                .map_or(0, hetcorxyr::PairedHetcor::ticks)
             + self.redor.as_ref().map_or(0, redor::Redor::ticks)
             + self.redor2.as_ref().map_or(0, redor2::Symmetric::ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
@@ -2327,6 +2405,12 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf1"
+            && let Some(rad) = &self.rad
+        {
+            rad.patterns(self, records);
+        }
+
         if node == "rf3"
             && let Some(AcquisitionDecoupling::PhaseModulated(program)) = &self.third_decoupling
         {
@@ -2334,6 +2418,11 @@ impl Onepul {
         }
         if let Some(experiment) = &self.detected_hetcor {
             experiment.settings.records(node, records);
+        }
+        if node == "rf3"
+            && let Some(experiment) = &self.paired_hetcor
+        {
+            records.extend(experiment.records());
         }
         if node == "rf2"
             && let Some(experiment) = &self.offset_hetcor
@@ -2519,6 +2608,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if self.paired_hetcor.is_some() {
+            return hetcorxyr::ACQUISITION_PATTERN;
+        }
         if let Some(experiment) = &self.codex {
             return experiment.acquisition_id(self);
         }
@@ -2726,6 +2818,11 @@ impl Onepul {
             fifo.flush();
             return Ok(fifo.code);
         }
+        if let Some(experiment) = &self.rad {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
         if let Some(contact) = &self.double_contact {
             contact.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
@@ -2743,6 +2840,11 @@ impl Onepul {
         }
         if let Some(contact) = &self.paired_contact {
             contact.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.paired_hetcor {
+            experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

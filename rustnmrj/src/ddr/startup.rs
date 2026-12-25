@@ -82,8 +82,13 @@ impl Startup {
                     | "jmasnco2d"
                     | "fsredor"
             )
+        ) || params
+            .text("seqfil")
+            .is_some_and(super::indirect_volume::is_volume_contact);
+        let dual_sequence = matches!(
+            params.text("seqfil"),
+            Some("onepulxyr" | "tancpxyr" | "hetcorlgcp2dxyr")
         );
-        let dual_sequence = matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr"));
         let paired = dual_sequence
             && console_id == ConsoleId::Mr
             && rf == Some(3.0)
@@ -121,7 +126,9 @@ impl Startup {
                     | "jmasnco2d"
                     | "fsredor"
             )
-        );
+        ) || params
+            .text("seqfil")
+            .is_some_and(super::indirect_volume::is_volume_contact);
         let mapping = (params.text("tn"), params.text("dn"));
         let third = rf == Some(3.0)
             && console_id == ConsoleId::Mr
@@ -237,10 +244,14 @@ impl Startup {
                 && params.text("alock").is_none_or(|v| v == "n")
                 && params.text("homo").is_none_or(|v| v == "n")
                 && [
-                    "ct", "celem", "ss", "ss2", "ni2", "ni3", "loc", "psi", "phi", "theta"
+                    "ct", "celem", "ss", "ss2", "ni3", "loc", "psi", "phi", "theta"
                 ]
                 .into_iter()
                 .all(|name| params.number(name).unwrap_or_default() == 0.0)
+                && (params.number("ni2").unwrap_or_default() == 0.0
+                    || params
+                        .text("seqfil")
+                        .is_some_and(super::indirect_volume::is_volume_contact))
                 && (!params.is_active("spin") || params.number("spin") == Some(0.0))
                 && site.number("loc").unwrap_or_default() == 0.0,
             "400-MR startup supports fresh float data with no shim, sample, spin or interleave changes"

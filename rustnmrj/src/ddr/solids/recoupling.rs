@@ -26,10 +26,10 @@ pub(super) const NAMES: &[&str] = &[
 ];
 
 pub(in super::super) struct Programs {
-    power: u32,
+    pub(super) power: u32,
     offset: f64,
-    first: Program,
-    second: Program,
+    pub(super) first: Program,
+    pub(super) second: Program,
 }
 
 pub(super) struct Program {
@@ -71,7 +71,7 @@ pub(in super::super) fn programs(params: &Parameters) -> Result<Option<Arc<Progr
     build(params, suffix).map(|program| Some(Arc::new(program)))
 }
 
-fn build(params: &Parameters, suffix: &str) -> Result<Programs> {
+pub(super) fn build(params: &Parameters, suffix: &str) -> Result<Programs> {
     let pulse = seconds(params, &format!("pwX{suffix}"), 0.05e-6, 0.01)?;
     let offset = value(params, &format!("ofX{suffix}"), -200_000.0, 200_000.0)?;
     let power = fine(params, &format!("aX{suffix}"))?;
@@ -296,7 +296,7 @@ impl Program {
         u64::from(self.states) * u64::from(ramp::STEP_TICKS)
     }
 
-    fn play(&self, scan: &Onepul, fifo: &mut Fifo, id: u32, elapsed: u64) {
+    pub(super) fn play(&self, scan: &Onepul, fifo: &mut Fifo, id: u32, elapsed: u64) {
         decoupling::start_program(
             fifo,
             id,

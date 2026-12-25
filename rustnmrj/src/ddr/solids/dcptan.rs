@@ -215,7 +215,7 @@ impl DoubleContact {
         Ok(())
     }
 
-    fn excite(
+    pub(super) fn excite(
         &self,
         scan: &Onepul,
         fifo: &mut Fifo,
@@ -233,7 +233,7 @@ impl DoubleContact {
         }
     }
 
-    fn contact(
+    pub(super) fn contact(
         &self,
         scan: &Onepul,
         fifo: &mut Fifo,
