@@ -191,7 +191,10 @@ in the new acquisition's parameter copy.
   presaturation. Shaped presaturation,
   WET-time C13 irradiation, and shaped or rotor-synchronized gradients
   remain pending.
-  Use `wft2da` to apply the saved F1 coefficients.
+  `HOMO2DJ` and `HETERO2DJ` use absolute-value acquisition. The latter
+  uses the saved RF1 refocusing shape and a centered carbon pulse.
+  After `ft2d` or `wft2d`, use `rotate` (45° by default) and `foldj`
+  for J-resolved spectra. Use `wft2da` to apply the saved F1 coefficients.
 - Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
   scalar-only programs compile directly in Rust. Other C sources use

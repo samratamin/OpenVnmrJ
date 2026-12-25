@@ -29,6 +29,7 @@ pub(crate) struct Spectrum {
     magnitude: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct FrequencyAxis {
     pub count: usize,
     reference: f64,
@@ -121,12 +122,14 @@ pub(crate) fn transform(
     let paired = array == "phase" && phase.is_some_and(|values| values == ["1", "2"]);
     let magnitude = matches!(
         params.text("seqfil"),
-        Some("COSY" | "cosy" | "gCOSY" | "gcosy")
+        Some(
+            "COSY" | "cosy" | "gCOSY" | "gcosy" | "HOMO2DJ" | "homo2dj" | "HETERO2DJ" | "hetero2dj"
+        )
     ) && array.is_empty()
         && phase.is_none_or(|values| values == ["1"]);
     ensure!(
         paired || magnitude,
-        "2D processing requires paired quadrature traces or absolute-value COSY"
+        "2D processing requires paired quadrature traces or a supported absolute-value sequence"
     );
     let phases = if paired { 2 } else { 1 };
     ensure!(
@@ -181,7 +184,7 @@ pub(crate) fn transform(
     } else {
         ensure!(
             options.coefficients.is_none(),
-            "Absolute-value COSY has one trace per increment"
+            "Absolute-value acquisition has one trace per increment"
         );
         (
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -433,6 +436,57 @@ fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize)
 }
 
 impl Spectrum {
+    pub fn rotate(&mut self, degrees: f64) {
+        let n1 = self.f1.count;
+        let n2 = self.f2.count;
+        // VNMR rotate shifts each F2 row by an integer number of points.
+        let theta = degrees.to_radians();
+        let step =
+            (self.f1.sweep / (n1 - 1) as f64) * ((n2 - 1) as f64 / self.f2.sweep) * theta.sin()
+                / theta.cos();
+        let mut shift = -step * n1 as f64 / 2.0;
+        let mut original = vec![[Complex32::default(); 2]; n2];
+        for y in 0..n1 {
+            let offset = shift.round() as isize;
+            if offset != 0 {
+                for (column, sample) in self.points.chunks_exact(n1).zip(&mut original) {
+                    *sample = column[y];
+                }
+                for (x, column) in self.points.chunks_exact_mut(n1).enumerate() {
+                    column[y] = x
+                        .checked_add_signed(-offset)
+                        .and_then(|source| original.get(source))
+                        .copied()
+                        .unwrap_or_default();
+                }
+            }
+            shift += step;
+        }
+    }
+
+    pub fn fold_j(&mut self) {
+        let n1 = self.f1.count;
+        for column in self.points.chunks_exact_mut(n1) {
+            let (lower, upper) = column.split_at_mut(n1 / 2);
+            for (first, second) in lower[1..].iter_mut().zip(upper.iter_mut().rev()) {
+                let square = |[even, odd]: [Complex32; 2]| even.norm_sqr() + odd.norm_sqr();
+                let a = square(*first);
+                let b = square(*second);
+                let (larger, ratio) = if a > b {
+                    (first, b / a)
+                } else if b > a {
+                    (second, a / b)
+                } else {
+                    continue;
+                };
+                let amplitude = f64::from(ratio).sqrt() as f32;
+                for component in larger {
+                    *component *= amplitude;
+                }
+            }
+        }
+    }
+
     pub fn absorbed(&self, x: usize, y: usize) -> f32 {
         let [even, odd] = self.points[x * self.f1.count + y];
         if self.magnitude {
@@ -448,6 +502,45 @@ impl Spectrum {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn j_resolved_rotate_and_fold_follow_the_vnmr_grid() {
+        let axis = FrequencyAxis {
+            count: 4,
+            reference: 0.0,
+            sweep: 2000.0,
+            divisor: 1.0,
+        };
+        let mut spectrum = Spectrum {
+            f1: axis.clone(),
+            f2: axis,
+            points: (1..=16)
+                .map(|value| [Complex32::new(value as f32, 0.0), Complex32::default()])
+                .collect(),
+            phase: [Vec::new(), Vec::new()],
+            magnitude: true,
+        };
+        spectrum.rotate(45.0);
+        let rows = (0..4)
+            .map(|y| (0..4).map(|x| spectrum.absorbed(x, y)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                [9.0, 13.0, 0.0, 0.0],
+                [6.0, 10.0, 14.0, 0.0],
+                [3.0, 7.0, 11.0, 15.0],
+                [0.0, 4.0, 8.0, 12.0],
+            ]
+        );
+        spectrum.fold_j();
+        for (x, magnitude) in [0.0, 4.0, 8.0, 0.0].into_iter().enumerate() {
+            assert!((spectrum.absorbed(x, 1) - magnitude).abs() < 1e-6);
+            assert!((spectrum.absorbed(x, 3) - magnitude).abs() < 1e-6);
+            assert_eq!(spectrum.absorbed(x, 0), rows[0][x]);
+            assert_eq!(spectrum.absorbed(x, 2), rows[2][x]);
+        }
+    }
 
     #[test]
     fn azithromycin_reference() {

@@ -296,6 +296,7 @@ impl App {
                 self.abort_acquisition()?;
                 return Ok(Some(Vec::new()));
             }
+            "rotate" if !args.is_empty() => native::rotation(Some(one()?.real()?))?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" | "rtp" | "RTP" => {
                 let path = one()?.text()?;

@@ -19,7 +19,7 @@ struct Segment {
 }
 
 impl Contours {
-    pub fn from_spectrum(spectrum: Spectrum) -> Self {
+    pub fn from_spectrum(spectrum: &Spectrum) -> Self {
         let nx = spectrum.f2.count.min(SAMPLES);
         let ny = spectrum.f1.count.min(SAMPLES);
         let mut grid = vec![0.0_f32; nx * ny];
@@ -37,8 +37,8 @@ impl Contours {
             }
         }
         let mut result = Self {
-            f2: spectrum.f2,
-            f1: spectrum.f1,
+            f2: spectrum.f2.clone(),
+            f1: spectrum.f1.clone(),
             segments: Vec::new(),
         };
         if maximum == 0.0 || !maximum.is_finite() {

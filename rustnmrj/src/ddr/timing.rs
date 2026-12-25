@@ -926,6 +926,8 @@ mod tests {
             "400mr-ghsqc.par",
             "400mr-ghsqcad.par",
             "400mr-ghsqcad-edit.par",
+            "400mr-homo2dj.par",
+            "400mr-hetero2dj.par",
             "400mr-hmqc.par",
             "400mr-hmqc-bird.par",
             "400mr-hmqc-wet.par",

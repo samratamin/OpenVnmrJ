@@ -11,6 +11,9 @@ use cpmg::Cpmg;
 #[path = "heteronuclear.rs"]
 mod heteronuclear;
 use heteronuclear::{Correlation, Heteronuclear};
+#[path = "jresolved.rs"]
+mod jresolved;
+use jresolved::JResolved;
 #[path = "noesy.rs"]
 mod noesy;
 use noesy::Noesy;
@@ -30,6 +33,7 @@ use wet::Wet4;
 pub(super) enum Sequence {
     S2pul,
     Cosy(Cosy),
+    JResolved(JResolved),
     Onepul,
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery { delays: Vec<f64>, uses_d2: bool },
@@ -524,6 +528,8 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
+            Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
+            Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
             Some("gCOSY" | "gcosy") => Ok(Self::Cosy(Cosy::read(params, false, true)?)),
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
@@ -621,7 +627,10 @@ impl Sequence {
     }
 
     pub fn allows_status_decoupling(&self) -> bool {
-        matches!(self, Self::Custom(_) | Self::Heteronuclear(_))
+        matches!(
+            self,
+            Self::Custom(_) | Self::Heteronuclear(_) | Self::JResolved(_)
+        )
     }
 
     pub fn is_solid(&self) -> bool {
@@ -634,6 +643,7 @@ impl Sequence {
     pub fn count(&self) -> u32 {
         let increments = match self {
             Self::Cosy(cosy) => cosy.increments,
+            Self::JResolved(resolved) => resolved.plan.increments,
             Self::Custom(Custom {
                 indirect: Some(plan),
                 ..
@@ -761,6 +771,11 @@ impl Sequence {
                     initial_phase: Vec::new(),
                     solid: None,
                 });
+            }
+            Self::JResolved(resolved) => {
+                for index in 0..resolved.plan.increments {
+                    elements.push(resolved.element(params, scan, runtime, patterns, index)?);
+                }
             }
             Self::Cosy(cosy) => {
                 let pulse_seconds = params.number("pw").context("Missing COSY pulse width")? * 1e-6;

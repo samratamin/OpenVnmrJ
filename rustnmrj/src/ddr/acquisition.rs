@@ -1317,6 +1317,10 @@ mod tests {
             (0, ConsoleFamily::Mr, true, "400mr-tancpxt1rho.par"),
             (0, ConsoleFamily::Mr, false, "400mr-ghsqcad-edit.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqcad-edit.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-homo2dj.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-homo2dj.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hetero2dj.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hetero2dj.par"),
             (0, ConsoleFamily::Mr, false, "400mr-ghsqcad.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ghsqcad.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepulhrr.par"),
@@ -1473,6 +1477,8 @@ mod tests {
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par"
+                    | "400mr-homo2dj.par"
+                    | "400mr-hetero2dj.par"
                     | "400mr-tancpxt1.par"
                     | "400mr-twopul.par"
                     | "400mr-tancpht1.par"

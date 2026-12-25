@@ -2,7 +2,7 @@ use crate::{magic::Value, two_d::Options};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -17,6 +17,8 @@ pub enum Command {
     Full,
     Contour,
     TwoD(Options),
+    Rotate(f64),
+    FoldJ,
     Query(String),
     Set { parameter: String, value: f64 },
 }
@@ -33,9 +35,22 @@ pub fn parse(line: &str) -> Result<Command> {
         "wft" => Ok(Command::Fourier { weighted: true }),
         "ds" => Ok(Command::Spectrum),
         "f" | "full" => Ok(Command::Full),
+        "foldj" | "foldj()" => Ok(Command::FoldJ),
+        "rotate" | "rotate()" => rotation(None),
         "dconi" => Ok(Command::Contour),
         "ft2d" | "wft2d" | "ft2da" | "wft2da" => two_d(line, &[]),
         _ => {
+            if let Some(angle) = line
+                .strip_prefix("rotate(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                return rotation(Some(
+                    angle
+                        .trim()
+                        .parse()
+                        .context("Use rotate(theta) in degrees")?,
+                ));
+            }
             if let Some(argument) = line.strip_prefix("rt(").and_then(|s| s.strip_suffix(')')) {
                 let argument = argument.trim();
                 let quote = argument
@@ -99,6 +114,15 @@ pub fn parse(line: &str) -> Result<Command> {
     }
 }
 
+pub(crate) fn rotation(angle: Option<f64>) -> Result<Command> {
+    let angle = angle.unwrap_or(45.0);
+    ensure!(
+        angle.abs() < 89.9,
+        "The VNMR rotation angle must have a magnitude below 89.9 degrees"
+    );
+    Ok(Command::Rotate(angle))
+}
+
 pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
     let mut options = Options {
         weighted: name.starts_with('w'),
@@ -155,6 +179,10 @@ mod tests {
         assert_eq!(parse("wft").unwrap(), Command::Fourier { weighted: true });
         assert_eq!(parse("go").unwrap(), Command::Go(None));
         assert_eq!(parse("aa").unwrap(), Command::Abort);
+        assert_eq!(parse("rotate").unwrap(), Command::Rotate(45.0));
+        assert_eq!(parse("rotate(-30)").unwrap(), Command::Rotate(-30.0));
+        assert_eq!(parse("foldj").unwrap(), Command::FoldJ);
+        assert!(parse("rotate(90)").is_err());
         assert!(parse("fn=1000").is_err());
         assert!(parse("lb=nan").is_err());
     }

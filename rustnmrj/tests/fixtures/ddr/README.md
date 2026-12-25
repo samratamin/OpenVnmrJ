@@ -179,3 +179,6 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-hostpairtab.par` verifies firmware table lookups for centered
   hard and shaped pulses, including distinct tables on the two RF
   channels, reused tables, and a single active channel.
+- `400mr-homo2dj.par` and `400mr-hetero2dj.par` compare three magnitude-mode
+  J-resolved increments. HETERO2DJ covers the centered two-channel
+  refocusing waveform and the saved power restoration before acquisition.

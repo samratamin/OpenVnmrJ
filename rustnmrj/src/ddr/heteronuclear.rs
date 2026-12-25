@@ -495,7 +495,7 @@ impl Heteronuclear {
     }
 }
 
-fn append_phase_tables(code: &mut Vec<u32>, tables: &[(u32, u32, &[u32])]) {
+pub(super) fn append_phase_tables(code: &mut Vec<u32>, tables: &[(u32, u32, &[u32])]) {
     for &(index, register, phases) in tables {
         let len = phases.len() as u32;
         code.extend([TABLE, 0x4000_0000 | index, len, 0, 1, 0, 32, len + 7]);

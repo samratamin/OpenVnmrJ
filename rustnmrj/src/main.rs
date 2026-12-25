@@ -292,6 +292,11 @@ struct LoadedTrace {
     notes: String,
 }
 
+struct Processed2d {
+    spectrum: two_d::Spectrum,
+    contours: contour::Contours,
+}
+
 struct App {
     workspace: WorkspaceUi,
     profile: Profile,
@@ -301,7 +306,8 @@ struct App {
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
-    two_d_task: Option<Receiver<Result<contour::Contours, String>>>,
+    two_d_task: Option<Receiver<Result<Processed2d, String>>>,
+    two_d_spectrum: Option<two_d::Spectrum>,
     contours: Option<contour::Contours>,
     contour_visible: bool,
     contour_id: usize,
@@ -359,6 +365,7 @@ impl App {
             loaded: None,
             data_task: None,
             two_d_task: None,
+            two_d_spectrum: None,
             contours: None,
             contour_visible: false,
             contour_id: 0,
@@ -414,6 +421,7 @@ impl App {
                     self.recipe.clear();
                     self.recipe_active.clear();
                     self.loaded = None;
+                    self.two_d_spectrum = None;
                     self.contours = None;
                     self.contour_visible = false;
                     self.curve = Curve::default();
@@ -805,6 +813,7 @@ impl App {
                                     params.number("lp").unwrap_or_default() as f32;
                                 self.recipe.clear();
                                 self.recipe_active.clear();
+                                self.two_d_spectrum = None;
                                 self.contours = None;
                                 self.contour_visible = false;
                                 self.line_broadening = None;
@@ -847,9 +856,10 @@ impl App {
         }
         if let Some(task) = &self.two_d_task {
             match task.try_recv() {
-                Ok(Ok(contours)) => {
+                Ok(Ok(processed)) => {
                     self.two_d_task = None;
-                    self.contours = Some(contours);
+                    self.two_d_spectrum = Some(processed.spectrum);
+                    self.contours = Some(processed.contours);
                     self.contour_visible = true;
                     self.contour_id = self.contour_id.wrapping_add(1);
                     self.notice = Some("2D transform complete".into());
@@ -934,11 +944,33 @@ impl App {
         thread::spawn(move || {
             let result = Dataset::open(&path)
                 .and_then(|data| two_d::transform(&data, &parameters, &options))
-                .map(contour::Contours::from_spectrum)
+                .map(|spectrum| Processed2d {
+                    contours: contour::Contours::from_spectrum(&spectrum),
+                    spectrum,
+                })
                 .map_err(|error| format!("{error:#}"));
             let _ = send.send(result);
         });
         Ok("Processing F2 and F1…".into())
+    }
+
+    fn update_2d(
+        &mut self,
+        apply: impl FnOnce(&mut two_d::Spectrum) + Send + 'static,
+    ) -> anyhow::Result<String> {
+        use anyhow::Context;
+        let mut spectrum = self
+            .two_d_spectrum
+            .take()
+            .context("Run ft2d or wft2d first")?;
+        let (send, receive) = mpsc::channel();
+        self.two_d_task = Some(receive);
+        thread::spawn(move || {
+            apply(&mut spectrum);
+            let contours = contour::Contours::from_spectrum(&spectrum);
+            let _ = send.send(Ok(Processed2d { spectrum, contours }));
+        });
+        Ok("Updating the 2D spectrum…".into())
     }
 
     fn data_error(&mut self, error: String) {
@@ -1087,6 +1119,8 @@ impl App {
                 Ok(String::new())
             }
             Command::TwoD(options) => self.process_2d(options),
+            Command::Rotate(angle) => self.update_2d(move |spectrum| spectrum.rotate(angle)),
+            Command::FoldJ => self.update_2d(two_d::Spectrum::fold_j),
             Command::Contour => {
                 ensure!(
                     self.contours.is_some(),
