@@ -48,12 +48,20 @@ impl Acquisition {
             Method::WindowedPmlg => "wpmlg",
             Method::Pips => "pips",
         };
-        let get = |prefix, min, max| number(params, &format!("{prefix}{axis}{suffix}"), min, max);
+        Self::read_with_suffix(params, method, &format!("{axis}{suffix}"))
+    }
+
+    pub(super) fn read_with_suffix(
+        params: &Parameters,
+        method: Method,
+        suffix: &str,
+    ) -> Result<Self> {
+        let get = |prefix, min, max| number(params, &format!("{prefix}{suffix}"), min, max);
         let level = get("a", 0.0, 4095.0)?;
         let gated = method == Method::Pips;
         let power = (level * (65535.0 / 4095.0)) as u32;
         let offset = get("of", -200_000.0, 200_000.0)?;
-        let width = if params.is_pulse(&format!("pw{axis}{suffix}")) {
+        let width = if params.is_pulse(&format!("pw{suffix}")) {
             get("pw", 0.2, 10_000.0)? * 1e-6
         } else {
             get("pw", 0.2e-6, 0.01)?
@@ -206,6 +214,13 @@ impl Acquisition {
             power,
             gated,
         })
+    }
+
+    pub(super) fn into_program(self) -> Result<(u32, Program)> {
+        let waveform = self
+            .waveform
+            .context("Missing 400-MR multipulse waveform")?;
+        Ok((self.power, waveform))
     }
 
     pub(super) fn evolution(

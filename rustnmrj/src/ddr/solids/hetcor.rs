@@ -133,10 +133,6 @@ impl Fslg {
         })
     }
 
-    pub(super) fn cycle_ticks(&self) -> u64 {
-        u64::from(self.cycle)
-    }
-
     pub(in crate::ddr::acquisition::timing) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
         (ramp::STEP_TICKS, self.cycle / ramp::STEP_TICKS, self.words)
     }

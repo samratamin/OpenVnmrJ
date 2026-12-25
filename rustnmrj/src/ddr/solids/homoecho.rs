@@ -2,6 +2,7 @@
 // Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
+use super::multipulse;
 use super::{
     AcquisitionDecoupling, CTSS, Fifo, Fslg, Onepul, PHASE_OPH, PHASE_ZERO, Record, TASSIGN,
     TICKS_2US, decoupling, delay_ticks, observe_phase, ramp, table, transfers,
@@ -19,10 +20,130 @@ pub(super) struct HomoEcho {
     initial: (u32, u64),
     echo: (u32, u64),
     intervals: [u64; 2],
-    spinlock: Option<Fslg>,
+    spinlock: Option<HomoProgram>,
     cycle: u64,
     short: u64,
     short_power: u32,
+}
+
+struct HomoProgram {
+    power: u32,
+    state_ticks: u32,
+    states: u32,
+    words: Vec<u32>,
+}
+
+impl HomoProgram {
+    fn ticks(&self) -> u64 {
+        u64::from(self.state_ticks) * u64::from(self.states)
+    }
+
+    fn start(&self, fifo: &mut Fifo, scans: u32) {
+        fifo.pending.extend([0x0800_6006, 0x1c00_0000 | self.power]);
+        decoupling::start_program(
+            fifo,
+            1,
+            self.state_ticks,
+            self.ticks() as u32,
+            self.words.len() as u32 / self.states,
+            scans,
+        );
+    }
+}
+
+fn sam_program(
+    power: u32,
+    width: f64,
+    cycles: u32,
+    repeats: u32,
+    offset: f64,
+) -> Result<HomoProgram> {
+    // getsamn calculates its cosine grid at 16 ticks before MPinitializer
+    // resets the playback step to eight ticks on this controller profile.
+    let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
+    let pairs = 2 * cycles;
+    let states_per_rotor = pairs * (width / f64::from(pairs) / step + 0.5).floor() as u32;
+    let states = states_per_rotor * repeats;
+    ensure!(
+        (1..=250_000).contains(&states),
+        "400-MR SAM waveform exceeds its supported size"
+    );
+    let state_ticks = 8;
+    let increment = if offset.abs() > 1.0 {
+        360.0 * offset * f64::from(state_ticks) * ramp::TICK
+    } else {
+        0.0
+    };
+    let mut words = Vec::with_capacity(states as usize * 2);
+    let mut last_amplitude = None;
+    let mut last_phase = None;
+    let mut offset_phase = 0.0;
+    for index in 0..states {
+        let angle =
+            std::f64::consts::TAU * (f64::from(index % states_per_rotor) + 0.5) * f64::from(cycles)
+                / f64::from(states_per_rotor);
+        let signed = 1023.0 * angle.cos();
+        let amplitude = (64.0 * signed.abs() + 0.5).floor() / 64.0;
+        let amplitude_word =
+            0x1800_0000 | (amplitude * (4095.0 / 1023.0) * (65535.0 / 4095.0)) as u32;
+        let phase = if signed < 0.0 { 180.0 } else { 0.0 };
+        let phase_word = decoupling::phase_word_precise(phase + offset_phase + increment / 2.0);
+        let different_amplitude = last_amplitude != Some(amplitude_word);
+        if different_amplitude {
+            words.push(amplitude_word);
+            last_amplitude = Some(amplitude_word);
+        }
+        if last_phase != Some(phase_word) || !different_amplitude {
+            words.push(phase_word);
+            last_phase = Some(phase_word);
+        } else {
+            *words.last_mut().unwrap() |= 0x8000_0000;
+        }
+        offset_phase += increment;
+    }
+    Ok(HomoProgram {
+        power,
+        state_ticks,
+        states,
+        words,
+    })
+}
+
+fn spinal_program(
+    power: u32,
+    width: f64,
+    pulses: u32,
+    table_size: u32,
+    phases: [f64; 2],
+    offset: f64,
+) -> Result<HomoProgram> {
+    let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
+    let pulse_states = (width / step + 0.5).floor() as u32;
+    let states = pulse_states * pulses;
+    ensure!(
+        (1..=250_000).contains(&states),
+        "400-MR SPINAL pattern exceeds its supported size"
+    );
+    let signs = [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0];
+    let increments = [0.0, 0.0, 1.0, -1.0, 2.0, -2.0, 1.0, -1.0];
+    let segments = (0..pulses).map(|pulse| {
+        let index = (pulse % table_size) as usize;
+        let position = index % 8;
+        let alternating = if position % 2 == 0 { 1.0 } else { -1.0 };
+        let phase = signs[index / 8] * (alternating * phases[0] + increments[position] * phases[1]);
+        super::recoupling::Segment {
+            states: pulse_states,
+            phase,
+            gate: None,
+        }
+    });
+    let waveform = super::recoupling::Program::build(segments, offset, &mut 0.0, states);
+    Ok(HomoProgram {
+        power,
+        state_ticks: ramp::STEP_TICKS,
+        states,
+        words: waveform.words,
+    })
 }
 
 impl HomoEcho {
@@ -54,15 +175,87 @@ impl HomoEcho {
         let spinlock = match params.text("dmHhdec1") {
             Some("n") => None,
             Some("y") => {
-                ensure!(
-                    params.text("seqHhdec1") == Some("fslg"),
-                    "400-MR homonuclear echo currently requires FSLG when RF1 decoupling is enabled"
-                );
-                Some(Fslg::read_with_suffix(
-                    params,
-                    "Hhdec1",
-                    "homonuclear echo",
-                )?)
+                let power = fine("aHhdec1")?;
+                let program = match params.text("seqHhdec1") {
+                    Some("fslg") => {
+                        let (state_ticks, states, words) =
+                            Fslg::read_with_suffix(params, "Hhdec1", "homonuclear echo")?
+                                .into_waveform();
+                        HomoProgram {
+                            power,
+                            state_ticks,
+                            states,
+                            words,
+                        }
+                    }
+                    Some("pmlg") => {
+                        let (power, waveform) = multipulse::Acquisition::read_with_suffix(
+                            params,
+                            multipulse::Method::Pmlg,
+                            "Hhdec1",
+                        )?
+                        .into_program()?;
+                        HomoProgram {
+                            power,
+                            state_ticks: ramp::STEP_TICKS,
+                            states: waveform.states,
+                            words: waveform.words,
+                        }
+                    }
+                    Some("sam") => {
+                        let cycles = number("qHhdec1")?;
+                        let repeats = number("nHhdec1")?;
+                        let offset = number("ofHhdec1")?;
+                        ensure!(
+                            (1.0..=128.0).contains(&cycles)
+                                && cycles.fract() == 0.0
+                                && (1.0..=128.0).contains(&repeats)
+                                && repeats.fract() == 0.0
+                                && (-50_000.0..=50_000.0).contains(&offset),
+                            "400-MR SAM needs bounded cycle and repeat counts and offset"
+                        );
+                        sam_program(
+                            power,
+                            time("pwHhdec1", 0.2e-6, 0.01)?,
+                            cycles as u32,
+                            repeats as u32,
+                            offset,
+                        )?
+                    }
+                    Some("tppm" | "spinal") => {
+                        let pulses = number("qHhdec1")?;
+                        let table_size = number("nHhdec1")?;
+                        let phases = [number("ph1Hhdec1")?, number("ph2Hhdec1")?];
+                        let offset = number("ofHhdec1")?;
+                        ensure!(
+                            (1.0..=8192.0).contains(&pulses)
+                                && pulses.fract() == 0.0
+                                && (1.0..=64.0).contains(&table_size)
+                                && table_size.fract() == 0.0
+                                && phases.iter().all(|phase| (-360.0..=360.0).contains(phase))
+                                && (-50_000.0..=50_000.0).contains(&offset),
+                            "400-MR SPINAL needs bounded pulse count, phase values and offset"
+                        );
+                        let table_size = match table_size as u32 {
+                            1..=2 => 2,
+                            3..=16 => 16,
+                            17..=32 => 32,
+                            _ => 64,
+                        };
+                        spinal_program(
+                            power,
+                            time("pwHhdec1", 0.2e-6, 100e-6)?,
+                            pulses as u32,
+                            table_size,
+                            phases,
+                            offset,
+                        )?
+                    }
+                    _ => anyhow::bail!(
+                        "400-MR homonuclear echo uses FSLG, PMLG, SAM, TPPM, or SPINAL"
+                    ),
+                };
+                Some(program)
             }
             _ => anyhow::bail!("400-MR homonuclear echo dmHhdec1 must be y or n"),
         };
@@ -78,7 +271,7 @@ impl HomoEcho {
             - number("rd")? * 1e-6
             - number("ad")? * 1e-6)
             .max(0.0);
-        let period = spinlock.as_ref().map_or(0, Fslg::cycle_ticks);
+        let period = spinlock.as_ref().map_or(0, HomoProgram::ticks);
         let cycle = if period == 0 {
             0
         } else {
@@ -102,7 +295,9 @@ impl HomoEcho {
     }
 
     pub(super) fn pattern(&self) -> Option<Record> {
-        self.spinlock.as_ref().map(|program| program.record(1))
+        self.spinlock
+            .as_ref()
+            .map(|program| super::super::pattern::record(1, program.words.clone()))
     }
 
     pub(super) fn active_ticks(&self) -> u64 {
@@ -223,11 +418,11 @@ impl HomoEcho {
                 }
                 fifo.pending.push(AMP_OBSERVE);
                 fifo.phase(PHASE_ZERO);
-                spinlock.start(fifo, 1, scan.scans);
+                spinlock.start(fifo, scan.scans);
                 decoupling::stop_on_channel(
                     fifo,
                     1,
-                    ramp::STEP_TICKS,
+                    spinlock.state_ticks,
                     self.cycle,
                     [0x0803_f03f, 0x0800_f000, AMP_OBSERVE],
                 );

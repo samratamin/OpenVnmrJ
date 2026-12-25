@@ -352,3 +352,6 @@ capacity reply and requires the host to retry the query before download.
   optional prelock, and the finite decoupling window.
 - The proton Hahn echo compares paired RF1 FSLG periods, optional
   short compensation pulses, and the heteronuclear RF2 readout.
+- The Hahn echo also covers the default PMLG and SAM programs.
+  The TPPM and SPINAL reference corrects an out-of-bounds pulse-width
+  index and initializes the existing RF2 readout after waveform generation.
