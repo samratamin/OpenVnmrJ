@@ -576,10 +576,10 @@ impl Sequence {
             Some(
                 "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
                 | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
-                | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
-                | "onepulhrr" | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest"
-                | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp"
-                | "rotorsynctest",
+                | "tancpxblew" | "tancpxdumbo" | "tancpxpmlg" | "tancpxpips" | "tancpxfslg"
+                | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr" | "onepulhrr"
+                | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest" | "trapdor1d"
+                | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest",
             ) => Ok(Self::Onepul),
             Some(name) if solids::is_gradient_experiment(name) => Ok(Self::Onepul),
             Some(name) if solids::is_carbon_transfer(name) => {

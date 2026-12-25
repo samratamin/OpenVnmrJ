@@ -13,7 +13,7 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
-const STATE_SECONDS: f64 = (ramp::STEP_TICKS as f64) * ramp::TICK;
+pub(super) const STATE_SECONDS: f64 = (ramp::STEP_TICKS as f64) * ramp::TICK;
 const FINE_PHASE: u32 = 0xacd0_012f;
 
 pub(super) const NAMES: &[&str] = &[
@@ -32,15 +32,15 @@ pub(in super::super) struct Programs {
     second: Program,
 }
 
-struct Program {
-    words: Vec<u32>,
-    states: u32,
+pub(super) struct Program {
+    pub(super) words: Vec<u32>,
+    pub(super) states: u32,
 }
 
-struct Segment {
-    states: u32,
-    phase: f64,
-    gate: Option<bool>,
+pub(super) struct Segment {
+    pub(super) states: u32,
+    pub(super) phase: f64,
+    pub(super) gate: Option<bool>,
 }
 
 pub(super) struct Recoupling {
@@ -160,7 +160,7 @@ fn supercycle(count: usize, increment: f64) -> Vec<f64> {
 }
 
 impl Program {
-    fn build(
+    pub(super) fn build(
         segments: impl Iterator<Item = Segment>,
         offset: f64,
         accumulated: &mut f64,
@@ -239,7 +239,7 @@ impl Program {
         Self { words, states }
     }
 
-    fn ticks(&self) -> u64 {
+    pub(super) fn ticks(&self) -> u64 {
         u64::from(self.states) * u64::from(ramp::STEP_TICKS)
     }
 
@@ -551,6 +551,6 @@ fn fine(params: &Parameters, name: &str) -> Result<u32> {
     value(params, name, 0.0, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32)
 }
 
-fn states(seconds: f64) -> u32 {
+pub(super) fn states(seconds: f64) -> u32 {
     (seconds / STATE_SECONDS + 0.5).floor() as u32
 }

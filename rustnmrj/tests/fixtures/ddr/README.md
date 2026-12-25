@@ -271,3 +271,5 @@ capacity reply and requires the host to retry the query before download.
   SC14, and SPC5 waveforms, States acquisition, rotor timing, and RF2
   handoff. The C7 and BABA offset variants also cover an offset ramped
   contact, fine phase correction, and zero-phase SPINAL.
+- The multipulse CP fixtures compare the saved BLEW, DUMBO, negative
+  PMLG, and rotor-timed PIPS waveforms, including acquisition with PIPS off.

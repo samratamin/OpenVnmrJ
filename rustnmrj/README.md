@@ -303,6 +303,9 @@ in the new acquisition's parameter copy.
   applies a carbon spin lock and proton CW after CP. `tancpht1rho` applies
   a proton spin lock before CP. Both use the saved `tlock` value or array.
   `tancpxfslg` uses proton FSLG through receiver recovery and sampling.
+  `tancpxblew`, `tancpxdumbo`, `tancpxpmlg`, and `tancpxpips` use the
+  saved proton decoupling waveforms during sampling. PIPS uses the saved
+  rotor rate and can acquire with the pulse train off.
   `tancpxflip` applies the saved carbon flipback pulse under proton decoupling.
   `onepulHrr`
   quantizes the rotary-resonance intervals at the saved MAS rate and

@@ -44,6 +44,8 @@ pub(super) use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs}
 mod inad;
 #[path = "solids/inversion.rs"]
 mod inversion;
+#[path = "solids/multipulse.rs"]
+mod multipulse;
 #[path = "solids/qmas.rs"]
 mod qmas;
 pub(super) use qmas::Sweeps as QuadrupolarSweeps;
@@ -260,6 +262,25 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aXlock",
     "aHlock",
     "aHrr",
+    "aHblew",
+    "pwHblew",
+    "ofHblew",
+    "nHblew",
+    "aHdumbo",
+    "pwHdumbo",
+    "ofHdumbo",
+    "nHdumbo",
+    "phHdumbo",
+    "aHpmlg",
+    "pwHpmlg",
+    "ofHpmlg",
+    "nHpmlg",
+    "qHpmlg",
+    "aHpips",
+    "pwHpips",
+    "ofHpips",
+    "nHpips",
+    "qHpips",
     "pwXtoss",
     "aXtoss",
     "rd",
@@ -305,6 +326,7 @@ pub(super) struct Onepul {
 enum AcquisitionDecoupling {
     PhaseModulated(Decoupler),
     Fslg(Fslg),
+    Multipulse(multipulse::Acquisition),
     Cpm(cpm::Cpm),
 }
 
@@ -524,6 +546,8 @@ impl Onepul {
             || uses_recoupling
         {
             qmas::decoupling(params)?
+        } else if let Some(name) = sequence.and_then(multipulse::method) {
+            AcquisitionDecoupling::Multipulse(multipulse::Acquisition::read(params, name)?)
         } else if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
         } else if matches!(sequence, Some("onepulcpm" | "tancpxcpm")) {
@@ -533,6 +557,7 @@ impl Onepul {
         };
         let cross_polarization = transfer_name.is_some()
             || uses_recoupling
+            || sequence.and_then(multipulse::method).is_some()
             || matches!(
                 sequence,
                 Some(
@@ -588,7 +613,9 @@ impl Onepul {
             }
         } else {
             let sampling = receiver_delay + acquisition_delay + acquisition;
-            if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
+            if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
+                || matches!(&decoupling, AcquisitionDecoupling::Multipulse(program) if !program.enabled())
+            {
                 off += sampling;
             } else {
                 tx += sampling;
@@ -1171,6 +1198,7 @@ impl Onepul {
         match &self.decoupling {
             AcquisitionDecoupling::PhaseModulated(decoupler) => Some(decoupler.record(id)),
             AcquisitionDecoupling::Fslg(fslg) => Some(fslg.record(id)),
+            AcquisitionDecoupling::Multipulse(program) => program.record(id),
             AcquisitionDecoupling::Cpm(cpm) => cpm.record(id),
         }
     }
@@ -1789,6 +1817,10 @@ impl Onepul {
                     fifo.pending.push(0x0802_8028);
                     observe_phase(fifo, proton_table);
                 }
+                if let AcquisitionDecoupling::Multipulse(program) = &self.decoupling {
+                    program.play(self, fifo, proton_table);
+                    return Ok(());
+                }
                 self.program_decoupler(fifo);
             }
             "lock1" => {
@@ -1976,7 +2008,9 @@ impl Onepul {
                 decoupler.start(fifo, id, self.scans)
             }
             AcquisitionDecoupling::Fslg(fslg) => fslg.start(fifo, id, self.scans),
-            AcquisitionDecoupling::Cpm(_) => unreachable!("CPM has its own acquisition path"),
+            AcquisitionDecoupling::Cpm(_) | AcquisitionDecoupling::Multipulse(_) => {
+                unreachable!("This decoupler has its own acquisition path")
+            }
         }
     }
 
@@ -1987,7 +2021,9 @@ impl Onepul {
             AcquisitionDecoupling::Fslg(_) => {
                 decoupling::stop_program(fifo, id, ramp::STEP_TICKS, ticks)
             }
-            AcquisitionDecoupling::Cpm(_) => unreachable!("CPM has its own acquisition path"),
+            AcquisitionDecoupling::Cpm(_) | AcquisitionDecoupling::Multipulse(_) => {
+                unreachable!("This decoupler has its own acquisition path")
+            }
         }
     }
 
