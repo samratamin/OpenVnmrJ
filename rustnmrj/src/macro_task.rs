@@ -147,23 +147,25 @@ impl App {
         }
     }
 
-    fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
+    pub(crate) fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
         let params = self
             .current_parameters()
             .context("Open an experiment first")?;
         if index == 1 {
-            let updated = match name {
-                "rp" => Some(self.phase as f64),
-                "lp" => Some(self.first_order_phase as f64),
-                "lb" => self.line_broadening,
-                "fn" => self.fourier_points.map(|p| (p * 2) as f64),
-                _ => None,
-            };
-            if let Some(value) = updated {
-                return Ok(Value::Real(value));
-            }
             if let Some(value) = self.recipe.get(name) {
                 return Ok(value.clone());
+            }
+            if self.loaded.is_some() {
+                let updated = match name {
+                    "rp" => Some(self.phase as f64),
+                    "lp" => Some(self.first_order_phase as f64),
+                    "lb" => self.line_broadening,
+                    "fn" => self.fourier_points.map(|p| (p * 2) as f64),
+                    _ => None,
+                };
+                if let Some(value) = updated {
+                    return Ok(Value::Real(value));
+                }
             }
         }
         let value = params
@@ -232,7 +234,10 @@ impl App {
             self.recipe.insert(name.to_owned(), value);
             return Ok(());
         }
-        ensure!(self.loaded.is_some(), "Open an experiment first");
+        ensure!(
+            self.current_parameters().is_some(),
+            "Open an experiment first"
+        );
         match name {
             "rp" | "lp" | "lb" | "fn" => {
                 let command = native::parse(&format!("{name}={}", value.real()?))?;
@@ -314,6 +319,11 @@ impl App {
             }
             "rotate" if !args.is_empty() => native::rotation(Some(one()?.real()?))?,
             "dc2d" => native::drift(one()?.text()?)?,
+            "dc" if !args.is_empty() => {
+                let points = one()?.real()?;
+                ensure!(points.is_finite(), "Choose a finite drift window size");
+                Command::FitBaseline((points >= 1.0).then_some(points as usize))
+            }
             "ft" | "wft" => native::fourier(name, args)?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" | "rtp" | "RTP" => {

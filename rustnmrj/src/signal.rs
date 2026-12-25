@@ -1,6 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Drift correction adapted from OpenVnmrJ by the University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 use crate::{Component, Domain, LoadedTrace};
+use anyhow::{Result, ensure};
 use egui_plot::PlotPoint;
 use rustfft::num_complex::Complex32;
+use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Axis {
@@ -69,6 +75,17 @@ impl Axis {
         }
     }
 
+    pub(crate) fn spectral_window(self, points: usize, range: Option<[f64; 2]>) -> Range<usize> {
+        let Some([low, high]) = range else {
+            return 0..points;
+        };
+        let first = self.at(0, points);
+        let width = first - self.at(1, points);
+        let start = (((first - high) / width + 0.01) as usize).min(points.saturating_sub(5));
+        let count = ((high - low) / width + 0.01) as usize;
+        start..start.saturating_add(count).saturating_add(1).min(points)
+    }
+
     pub(crate) fn saved_range(self, trace: &LoadedTrace) -> Option<[f64; 2]> {
         let Self::Spectrum {
             sweep,
@@ -89,6 +106,84 @@ impl Axis {
         let min = (start / divisor).max(self.at(count - 1, count));
         let max = ((start + width) / divisor).min((sweep - offset) / divisor);
         (min < max).then_some([min, max])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Baseline {
+    pub(crate) level: f64,
+    pub(crate) tilt: f64,
+}
+
+impl Baseline {
+    const SCALE: f64 = 10_000.0;
+
+    pub(crate) fn fit(
+        spectrum: &[Complex32],
+        range: Range<usize>,
+        edge: Option<usize>,
+        component: Component,
+        rp: f32,
+        lp: f32,
+    ) -> Result<Self> {
+        let count = range.len();
+        let edge = edge.unwrap_or_else(|| 1 + 2 * (count / 40)).min(351);
+        ensure!(
+            edge != 0 && edge < count,
+            "Choose a drift window shorter than the displayed spectrum"
+        );
+        let mean = |points: Range<usize>| {
+            points
+                .map(|index| {
+                    amplitude(
+                        spectrum[index],
+                        index,
+                        spectrum.len(),
+                        Domain::Spectrum,
+                        component,
+                        rp,
+                        lp,
+                    )
+                })
+                .sum::<f32>()
+                / edge as f32
+        };
+        let spacing = count - edge;
+        let left = mean(range.start..range.start + edge);
+        let right = mean(range.end - edge..range.end);
+        let slope = (left - right) / spacing as f32;
+        let level = -left - slope * (range.start + edge / 2) as f32;
+        ensure!(
+            level.is_finite() && slope.is_finite(),
+            "The spectrum contains non-finite baseline values"
+        );
+        Ok(Self {
+            level: f64::from(level) * Self::SCALE,
+            tilt: f64::from(slope) * spectrum.len() as f64 * Self::SCALE,
+        })
+    }
+}
+
+fn amplitude(
+    sample: Complex32,
+    index: usize,
+    length: usize,
+    domain: Domain,
+    component: Component,
+    rp: f32,
+    lp: f32,
+) -> f32 {
+    let rotated = if domain == Domain::Spectrum && component != Component::Magnitude {
+        // OpenVnmrJ rotate2 phases from rp + lp at the left edge to rp at the right.
+        let fraction = index as f32 / (length - 1).max(1) as f32;
+        sample * Complex32::from_polar(1.0, -(rp + lp * (1.0 - fraction)).to_radians())
+    } else {
+        sample
+    };
+    match component {
+        Component::Real => rotated.re,
+        Component::Imaginary => rotated.im,
+        Component::Magnitude => rotated.norm(),
     }
 }
 
@@ -126,6 +221,7 @@ impl Curve {
         component: Component,
         rp: f32,
         lp: f32,
+        baseline: Baseline,
     ) {
         let axis = Axis::for_trace(trace, domain);
         let data = match domain {
@@ -133,6 +229,14 @@ impl Curve {
             Domain::Fid => &trace.fid.points,
         };
         self.points.clear();
+        let (mut correction, increment) = if domain == Domain::Spectrum {
+            (
+                (baseline.level / Baseline::SCALE) as f32,
+                (baseline.tilt / Baseline::SCALE / data.len().max(1) as f64) as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
 
         // Keep both extrema in each bucket, in data order, so downsampling retains narrow peaks.
         let stride = data.len().div_ceil(12_000).max(1);
@@ -141,18 +245,9 @@ impl Curve {
             let mut low = (0, f32::INFINITY);
             for (offset, &sample) in points.iter().enumerate() {
                 let index = bucket * stride + offset;
-                let rotated = if domain == Domain::Spectrum && component != Component::Magnitude {
-                    // OpenVnmrJ rotate2 phases from rp + lp at the left edge to rp at the right.
-                    let fraction = index as f32 / (data.len() - 1).max(1) as f32;
-                    sample * Complex32::from_polar(1.0, -(rp + lp * (1.0 - fraction)).to_radians())
-                } else {
-                    sample
-                };
-                let amplitude = match component {
-                    Component::Real => rotated.re,
-                    Component::Imaginary => rotated.im,
-                    Component::Magnitude => rotated.norm(),
-                };
+                let amplitude =
+                    amplitude(sample, index, data.len(), domain, component, rp, lp) + correction;
+                correction += increment;
                 if amplitude.is_finite() {
                     if amplitude > high.1 {
                         high = (index, amplitude);
@@ -182,6 +277,43 @@ mod tests {
     use super::*;
     use crate::fid::{self, Dataset};
     use std::path::Path;
+
+    #[test]
+    fn direct_spectral_drift_matches_openvnmrj() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
+        let dataset = Dataset::open(&path).unwrap();
+        let fid = dataset.trace(0).unwrap();
+        let spectrum = fid::Processing {
+            params: dataset.params.clone(),
+            weighted: false,
+            dc: Some(false),
+        }
+        .transform(&fid, Some(16_384), dataset.header.status & 0x80 != 0)
+        .unwrap();
+        let axis = Axis::Spectrum {
+            sweep: 8012.82051282,
+            offset: 1008.20125636,
+            divisor: 1.0,
+        };
+        let zoom = axis.spectral_window(spectrum.len(), Some([299.555216496, 3799.295425826]));
+        for (window, edge, level, tilt) in [
+            (0..spectrum.len(), Some(31), 36.6706695076, 0.229833585763),
+            (0..spectrum.len(), None, 33.2754893995, 6.43640290946),
+            (zoom, None, -175.381796444, 691.527277231),
+        ] {
+            let actual =
+                Baseline::fit(&spectrum, window, edge, Component::Real, -17.3, 23.5).unwrap();
+            assert!(
+                (actual.level - level).abs() < 0.01,
+                "{actual:?}, expected level {level}"
+            );
+            assert!(
+                (actual.tilt - tilt).abs() < 0.01,
+                "{actual:?}, expected tilt {tilt}"
+            );
+        }
+        assert!(Baseline::fit(&spectrum, 12..15, Some(5), Component::Real, 0.0, 0.0).is_err());
+    }
 
     #[test]
     fn matches_vnmr_reference_formula_and_window_on_fid1d() {

@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), svp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dc2d('f1'), dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), svp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dc, cdc, dc2d('f1'), dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -30,6 +30,8 @@ pub enum Command {
     Rotate(f64),
     FoldJ,
     Drift(Dimension),
+    FitBaseline(Option<usize>),
+    CancelBaseline,
     Query(String),
     Set { parameter: String, value: f64 },
 }
@@ -46,6 +48,8 @@ pub fn parse(line: &str) -> Result<Command> {
         "df" => Ok(Command::Fid),
         "ft" | "wft" => fourier(line, &[]),
         "ds" => Ok(Command::Spectrum),
+        "dc" | "dc()" => Ok(Command::FitBaseline(None)),
+        "cdc" | "cdc()" => Ok(Command::CancelBaseline),
         "f" | "full" => Ok(Command::Full),
         "foldj" | "foldj()" => Ok(Command::FoldJ),
         "rotate" | "rotate()" => rotation(None),

@@ -1087,12 +1087,20 @@ impl App {
 
     fn build_plot(&mut self) {
         let Some(trace) = &self.loaded else { return };
+        let baseline_value = |name: &str| match self.recipe.get(name) {
+            Some(Value::Real(value)) => *value,
+            _ => trace.dataset.params.number(name).unwrap_or_default(),
+        };
         self.curve.rebuild(
             trace,
             self.domain,
             self.component,
             self.phase,
             self.first_order_phase,
+            signal::Baseline {
+                level: baseline_value("lvl"),
+                tilt: baseline_value("tlt"),
+            },
         );
     }
 
@@ -1239,6 +1247,44 @@ impl App {
                 self.update_2d(move |spectrum| spectrum.remove_spectral_drift(axis, &params))
             }
 
+            Command::FitBaseline(edge) => {
+                let view = self
+                    .loaded
+                    .as_ref()
+                    .context("Open a spectrum before using dc")?;
+                let spectrum = view.spectrum.as_deref().context("Run ft before using dc")?;
+                ensure!(!self.contour_visible, "Use dc2d for the contour display");
+                let range = Axis::for_trace(view, Domain::Spectrum).spectral_window(
+                    spectrum.len(),
+                    if self.domain == Domain::Spectrum {
+                        self.curve.x_range
+                    } else {
+                        self.other_domain_range
+                    },
+                );
+                let baseline = signal::Baseline::fit(
+                    spectrum,
+                    range,
+                    edge,
+                    self.component,
+                    self.phase,
+                    self.first_order_phase,
+                )?;
+                self.recipe
+                    .insert("lvl".into(), Value::Real(baseline.level));
+                self.recipe.insert("tlt".into(), Value::Real(baseline.tilt));
+                self.recipe.insert("dcg".into(), Value::Text(String::new()));
+                self.build_plot();
+                Ok(String::new())
+            }
+            Command::CancelBaseline => {
+                ensure!(self.loaded.is_some(), "Open an experiment before using cdc");
+                self.recipe.insert("lvl".into(), Value::Real(0.0));
+                self.recipe.insert("tlt".into(), Value::Real(0.0));
+                self.recipe.insert("dcg".into(), Value::Text("cdc".into()));
+                self.build_plot();
+                Ok(String::new())
+            }
             Command::Contour => {
                 ensure!(
                     self.contours.is_some(),
@@ -1291,26 +1337,8 @@ impl App {
                 })
             }
             Command::Query(name) => {
-                if let Some(value) = self.recipe.get(&name) {
-                    return Ok(format!("{name} = {}", value.display()));
-                }
-                let override_value = match name.as_str() {
-                    "rp" => Some(self.phase as f64),
-                    "lp" => Some(self.first_order_phase as f64),
-                    "lb" => self.line_broadening,
-                    "fn" => self.fourier_points.map(|size| (size * 2) as f64),
-                    _ => None,
-                };
-                if let Some(value) = override_value {
-                    return Ok(format!("{name} = {value}"));
-                }
-                let params = self
-                    .current_parameters()
-                    .context("Open an experiment first")?;
-                let value = params.text(&name).with_context(|| {
-                    format!("There is no parameter named {name} in this experiment")
-                })?;
-                Ok(format!("{name} = {value}"))
+                let value = self.read_parameter(&name, 1)?;
+                Ok(format!("{name} = {}", value.display()))
             }
             Command::MasReference(reference) => {
                 let mut params = self
@@ -1332,7 +1360,14 @@ impl App {
                 Ok(message)
             }
             Command::Set { parameter, value } => {
-                ensure!(self.loaded.is_some(), "Open an experiment first");
+                ensure!(
+                    self.current_parameters().is_some(),
+                    "Open an experiment first"
+                );
+                if self.loaded.is_none() {
+                    self.recipe.insert(parameter.clone(), Value::Real(value));
+                    return Ok(format!("{parameter} = {value}"));
+                }
                 match parameter.as_str() {
                     "rp" => {
                         self.phase = ((value + 180.0).rem_euclid(360.0) - 180.0) as f32;

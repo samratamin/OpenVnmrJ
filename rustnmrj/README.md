@@ -64,6 +64,9 @@ Use the usual spelling for the native commands currently available:
   and Gaussian weighting and reports weighting functions that are still
   missing. Both use saved FID point shifts, FID phase, and frequency shifts.
   `ft('dodc')` and `ft('nodc')` select the direct time-domain DC correction.
+- `dc` fits a 1D baseline to the edges of the displayed spectral region.
+  Use `dc(n)` to set the edge window in points and `cdc` to clear the correction.
+  The FID stays intact and `svf` stores the fitted `lvl` and `tlt`.
 - `ds` displays the spectrum. `rp=`, `lp=`, and `fn=` set phase and transform
   parameters for the current display or the next transform, as appropriate.
 - A query such as `sw?` or `seqfil?` shows the current VNMR parameter value.
