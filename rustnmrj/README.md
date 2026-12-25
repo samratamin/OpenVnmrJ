@@ -576,14 +576,23 @@ the transfer is still in progress. Complete COSY and DQCOSY runs test native
 
 ### Mercury-VX and Mercuryplus
 
-The Mercury-VX / Mercuryplus profile speaks the original TCP broker and
-firmware acquisition protocol. Use **Test console heartbeat** to verify the
-broker. For a simulator acquisition, supply the original Mercury PSG
-`.Code`, `.RTpars`, `procpar`, and optional `.Tables` and `.RF` files using
-`go('bundle directory')` or **Select Compiled PSG Bundle**. The loader checks
-the Mercury interpreter revision and real-time table before downloading.
-`rustnmrj --inspect-mercury-bundle DIRECTORY` validates the assets offline. The
-earliest Mercury/Acqproc systems require a separate transport.
+The Mercury-VX / Mercuryplus profile uses the original firmware TCP broker.
+Set **VNMR installation** to the site directory containing `conpar` and
+**VNMR globals** to the site's `global` file. Use **Test console heartbeat**
+to verify the broker connection. Open a calibrated `s2pul` and enter `go`
+for the verified 300 MHz, two-channel analog site with H1 observe, the
+low-band transmitter in standby, and a single receiver. The compiler uses
+the saved RF power, carrier and pulse timings, receiver gain, and lock
+settings. Use `aa` to abort.
+
+`rustnmrj --inspect-mercury-experiment EXPERIMENT VNMR_SYSTEM GLOBALS`
+compiles the saved parameters offline. The simulator compares the original
+KPSG A-code, phase tables, and real-time parameters and checks FIDs and abort.
+Use `go('bundle directory')` or **Select Compiled PSG Bundle** for other
+Mercury-VX / Mercuryplus experiments with compatible `.Code`, `.RTpars`,
+`procpar`, and optional `.Tables` and `.RF` files.
+`rustnmrj --inspect-mercury-bundle DIRECTORY` validates a bundle offline.
+Earlier Mercury systems that use Acqproc need a separate transport.
 
 ### Hardware qualification
 
@@ -642,7 +651,7 @@ data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
 the remaining C PSG API and pulse sequences, broader native DDR compilation,
-native Mercury compilation, automated sample handling, additional board configurations,
+broader native Mercury compilation, automated sample handling, additional board configurations,
 and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)

@@ -119,14 +119,16 @@ impl Job {
                         } => {
                             log(format!("Rust PSG compiling {}", procpar.display()));
                             log(format!(
-                                "INOVA calibration {} and {}",
+                                "{family} calibration {} and {}",
                                 runtime.join("conpar").display(),
                                 globals.display()
                             ));
                             let flags = flags
                                 .iter()
                                 .map(|(name, value)| (name.as_str(), value.as_str()));
-                            Program::from_experiment(&procpar, &runtime, &globals, edits, flags)
+                            Program::from_experiment(
+                                console, &procpar, &runtime, &globals, edits, flags,
+                            )
                         }
                         Source::DdsExperiment(experiment) => {
                             return crate::ddr::run_dds_experiment(
@@ -206,13 +208,15 @@ pub(crate) fn inspect_experiment(
     experiment: &Path,
     runtime: &Path,
     globals: &Path,
+    console: ConsoleFamily,
 ) -> Result<String> {
     let procpar = if experiment.is_dir() {
         experiment.join("procpar")
     } else {
         experiment.to_owned()
     };
-    let program = Program::from_experiment(&procpar, runtime, globals, BTreeMap::new(), [])?;
+    let program =
+        Program::from_experiment(console, &procpar, runtime, globals, BTreeMap::new(), [])?;
     Ok(format!(
         "Rust PSG compiled {} A-code blocks, {} phase tables, {} samples per FID",
         program.acodes.len(),
@@ -249,6 +253,7 @@ struct Program {
 
 impl Program {
     fn from_experiment<'a>(
+        console: ConsoleFamily,
         procpar: &Path,
         runtime: &Path,
         globals: &Path,
@@ -286,9 +291,13 @@ impl Program {
         let parameters = apply_numeric_overrides(parameters, &dimensions)?;
         let params = Parameters::load_bytes(&parameters)?;
         let layout = upload::Layout::from_parameters(&params)?;
-        let pulse = crate::psg::compile(&params, runtime, globals, &calibration)?;
+        let pulse = if console == ConsoleFamily::Mercury {
+            crate::psg::compile_mercury(&params, runtime, globals, &calibration)?
+        } else {
+            crate::psg::compile(&params, runtime, globals, &calibration)?
+        };
         Ok(Self {
-            console: ConsoleFamily::Inova,
+            console,
             procpar: parameters,
             layout,
             buffer_size: pulse
@@ -580,7 +589,7 @@ impl Program {
                 match upload.early_end {
                     Some((16, _)) if reader.abort_sent => (
                         completed,
-                        format!("INOVA confirmed abort (16); saved {completed} complete FIDs"),
+                        format!("{family} confirmed abort (16); saved {completed} complete FIDs"),
                         false,
                     ),
                     Some((done, error)) => (
@@ -592,7 +601,7 @@ impl Program {
                     ),
                     None => (
                         completed,
-                        format!("INOVA acquisition complete; saved {completed} FIDs"),
+                        format!("{family} acquisition complete; saved {completed} FIDs"),
                         false,
                     ),
                 }
@@ -1335,8 +1344,15 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value))
         .collect();
         let source = root.join("s2pul.par/procpar");
-        let program =
-            Program::from_experiment(&source, &root, &root.join("global"), changes, []).unwrap();
+        let program = Program::from_experiment(
+            ConsoleFamily::Inova,
+            &source,
+            &root,
+            &root.join("global"),
+            changes,
+            [],
+        )
+        .unwrap();
         let golden = tempfile::tempdir().unwrap();
         fs::write(golden.path().join("procpar"), &program.procpar).unwrap();
         for asset in ["run.Code", "run.RTpars"] {
@@ -1349,6 +1365,7 @@ mod tests {
         .unwrap();
         let expected = Program::open_for(golden.path(), ConsoleFamily::Inova).unwrap();
         let (_destination, dataset) = acquire_reference(program, expected, false);
+        let dataset = dataset.unwrap();
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
         assert_eq!(dataset.params.number("d1"), Some(1.25));
         assert_eq!(dataset.params.number("pw"), Some(11.11));
@@ -1361,6 +1378,7 @@ mod tests {
         let settings = root.join("global");
         let before = fs::read(&settings).unwrap();
         let program = Program::from_experiment(
+            ConsoleFamily::Inova,
             &root.join("s2pul.par/procpar"),
             &root,
             &settings,
@@ -1404,6 +1422,7 @@ mod tests {
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
+                ConsoleFamily::Inova,
                 &fixture.join("procpar"),
                 &root,
                 &root.join("global"),
@@ -1413,6 +1432,7 @@ mod tests {
             .unwrap();
             let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
             let (_destination, dataset) = acquire_reference(program, expected, false);
+            let dataset = dataset.unwrap();
             assert_eq!(dataset.header.trace_count(), 3);
             assert_eq!(dataset.params.number("ni"), Some(3.0));
             for index in 0..3 {
@@ -1445,6 +1465,7 @@ mod tests {
         }
         fs::write(&source, parameters).unwrap();
         let program = Program::from_experiment(
+            ConsoleFamily::Inova,
             &source,
             &root,
             &root.join("global"),
@@ -1454,6 +1475,7 @@ mod tests {
         .unwrap();
         let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
         let (_destination, dataset) = acquire_reference(program, expected, true);
+        let dataset = dataset.unwrap();
         assert_eq!(dataset.header.trace_count(), 1);
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
     }
@@ -1471,6 +1493,7 @@ mod tests {
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
+                ConsoleFamily::Inova,
                 &fixture.join("procpar"),
                 &root,
                 &root.join("global"),
@@ -1480,6 +1503,7 @@ mod tests {
             .unwrap();
             let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
             let (_destination, dataset) = acquire_reference(program, expected, false);
+            let dataset = dataset.unwrap();
             assert_eq!(dataset.header.trace_count(), 1);
             assert_eq!(dataset.params.text("seqfil"), Some(sequence));
             assert_eq!(dataset.params.text("tn"), Some(nucleus));
@@ -1494,15 +1518,72 @@ mod tests {
         let program = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
         let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
         let (_destination, dataset) = acquire_reference(program, expected, false);
+        let dataset = dataset.unwrap();
         assert_eq!(dataset.header.trace_count(), 1);
         assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+    }
+
+    #[test]
+    fn mercury_s2pul_compiles_acquires_and_aborts_without_a_bundle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury/native");
+        for name in [
+            "base.par",
+            "timing.par",
+            "power.par",
+            "receiver.par",
+            "carrier.par",
+            "fixed-gain.par",
+        ] {
+            let fixture = root.join(name);
+            let program = Program::from_experiment(
+                ConsoleFamily::Mercury,
+                &fixture.join("procpar"),
+                &root,
+                &root.join("global"),
+                BTreeMap::new(),
+                [],
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+            let received = &program.acodes[0];
+            let original = &expected.acodes[0];
+            assert_eq!(program.rtpars, expected.rtpars, "{name} RTparams");
+            assert_eq!(program.tables, expected.tables, "{name} tables");
+            if let Some(offset) = received.iter().zip(original).position(|(x, y)| x != y) {
+                let start = offset.saturating_sub(8) & !1;
+                let end = (offset + 9).min(received.len()).min(original.len());
+                panic!(
+                    "{name} A-code byte {offset}, actual {:02x?}, original {:02x?}",
+                    &received[start..end],
+                    &original[start..end]
+                );
+            }
+            assert_eq!(received.len(), original.len(), "{name} A-code length");
+            let (_destination, dataset) = acquire_reference(program, expected, false);
+            let dataset = dataset.unwrap();
+            assert_eq!(dataset.header.trace_count(), 1);
+            assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+        }
+        let fixture = root.join("fixed-gain.par");
+        let program = Program::from_experiment(
+            ConsoleFamily::Mercury,
+            &fixture.join("procpar"),
+            &root,
+            &root.join("global"),
+            BTreeMap::new(),
+            [],
+        )
+        .unwrap();
+        let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+        let (_destination, dataset) = acquire_reference(program, expected, true);
+        assert!(dataset.is_none());
     }
 
     fn acquire_reference(
         program: Program,
         expected: Program,
         abort: bool,
-    ) -> (tempfile::TempDir, Dataset) {
+    ) -> (tempfile::TempDir, Option<Dataset>) {
         let cancel = Arc::new(AtomicBool::new(false));
         let in_console = cancel.clone();
         let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1601,22 +1682,22 @@ mod tests {
             let samples = expected.layout.samples();
             let bytes = samples * 4;
             let mut data = vec![0; bytes as usize];
-            for index in 0..count as u32 {
+            let to_send = if abort { usize::from(count > 1) } else { count };
+            for index in 0..to_send as u32 {
                 uplink.write_all(b"UPLINK").unwrap();
                 for value in [index + 1, 0, 8, 8, samples, bytes, 0, 0, 0, 11, 0, 0] {
                     uplink.write_all(&value.to_be_bytes()).unwrap();
                 }
                 data[..4].copy_from_slice(&(42 + index).to_be_bytes());
                 uplink.write_all(&data).unwrap();
-                if abort {
-                    in_console.store(true, Ordering::Release);
-                    assert_eq!(text(&fixed::<512>(&mut control)), "4\n");
-                    uplink.write_all(b"ENDDAT").unwrap();
-                    let mut terminal = [0; 48];
-                    terminal[36..40].copy_from_slice(&16_u32.to_be_bytes());
-                    uplink.write_all(&terminal).unwrap();
-                    break;
-                }
+            }
+            if abort {
+                in_console.store(true, Ordering::Release);
+                assert_eq!(text(&fixed::<512>(&mut control)), "4\n");
+                uplink.write_all(b"ENDDAT").unwrap();
+                let mut terminal = [0; 48];
+                terminal[36..40].copy_from_slice(&16_u32.to_be_bytes());
+                uplink.write_all(&terminal).unwrap();
             }
         });
         let destination = tempfile::tempdir().unwrap();
@@ -1635,7 +1716,7 @@ mod tests {
                 .message
                 .contains(if abort { "confirmed abort" } else { "complete" })
         );
-        let dataset = Dataset::open(&outcome.archive.unwrap()).unwrap();
+        let dataset = outcome.archive.map(|path| Dataset::open(&path).unwrap());
         (destination, dataset)
     }
 

@@ -66,7 +66,7 @@ pub struct Parameters {
     active: BTreeSet<String>,
     strings: BTreeSet<String>,
     pulses: BTreeSet<String>,
-    limits: BTreeMap<String, (f64, f64, bool)>,
+    limits: BTreeMap<String, (f64, f64, Option<f64>, bool)>,
 }
 
 fn i32_at(bytes: &[u8], offset: usize) -> i32 {
@@ -251,7 +251,7 @@ impl Parameters {
         let mut pulses = BTreeSet::new();
         let mut limits = BTreeMap::new();
         while let Some(name) = tokens.next()? {
-            let (mut min, mut max, mut indexed) = (None, None, false);
+            let (mut min, mut max, mut step, mut indexed) = (None, None, None, false);
             for index in 0..10 {
                 let value = tokens
                     .next()?
@@ -265,6 +265,7 @@ impl Parameters {
                 match index {
                     2 => max = value.parse::<f64>().ok(),
                     3 => min = value.parse::<f64>().ok(),
+                    4 => step = value.parse::<f64>().ok(),
                     7 => indexed = value.parse::<u32>().is_ok_and(|bits| bits & 8192 != 0),
                     _ => {}
                 }
@@ -273,7 +274,7 @@ impl Parameters {
                 }
             }
             if let Some((min, max)) = min.zip(max) {
-                limits.insert(name.clone(), (min, max, indexed));
+                limits.insert(name.clone(), (min, max, step, indexed));
             }
             let count = tokens.count(&name)?;
             let mut values = Vec::new();
@@ -300,19 +301,34 @@ impl Parameters {
     }
 
     pub(crate) fn bounds(&self, name: &str, system: &Self) -> Option<(f64, f64)> {
-        let &(min, max, indexed) = self.limits.get(name)?;
-        let resolve = |key, index: f64| -> Option<f64> {
-            if index < 1.0 || index.fract() != 0.0 {
-                return None;
-            }
-            system.values(key)?.get(index as usize - 1)?.parse().ok()
-        };
+        let &(min, max, _, indexed) = self.limits.get(name)?;
         let (min, max) = if indexed {
-            (resolve("parmin", min)?, resolve("parmax", max)?)
+            (
+                system.indexed_value("parmin", min)?,
+                system.indexed_value("parmax", max)?,
+            )
         } else {
             (min, max)
         };
         (min.is_finite() && max.is_finite() && min <= max).then_some((min, max))
+    }
+
+    pub(crate) fn step(&self, name: &str, system: &Self) -> Option<f64> {
+        let &(_, _, step, indexed) = self.limits.get(name)?;
+        let step = step?;
+        let value = if indexed {
+            system.indexed_value("parstep", step)?
+        } else {
+            step
+        };
+        value.is_finite().then_some(value)
+    }
+
+    fn indexed_value(&self, name: &str, index: f64) -> Option<f64> {
+        if index < 1.0 || index.fract() != 0.0 {
+            return None;
+        }
+        self.values(name)?.get(index as usize - 1)?.parse().ok()
     }
 
     pub fn values(&self, key: &str) -> Option<&[String]> {

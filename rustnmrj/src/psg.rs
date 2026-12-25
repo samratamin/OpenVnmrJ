@@ -5,6 +5,7 @@
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
 pub(crate) mod custom;
 mod emit;
+mod mercury;
 mod waveform;
 pub(crate) use waveform::shape_source;
 
@@ -43,6 +44,32 @@ pub(crate) fn editable_parameter(name: &str) -> bool {
             | "pad"
             | "tpwr"
             | "dpwr"
+    )
+}
+
+pub(crate) fn mercury_editable_parameter(name: &str) -> bool {
+    matches!(
+        name,
+        "nt" | "np"
+            | "sw"
+            | "fb"
+            | "gain"
+            | "bs"
+            | "d1"
+            | "d2"
+            | "p1"
+            | "pw"
+            | "rof1"
+            | "rof2"
+            | "alfa"
+            | "pad"
+            | "tpwr"
+            | "dpwr"
+            | "tpwrm"
+            | "tpwrf"
+            | "dpwrm"
+            | "dpwrf"
+            | "dmf"
     )
 }
 
@@ -348,6 +375,22 @@ pub(crate) fn compile(
 
 // Unarrayed acquisition uses the first saved value. This path also
 // supports the VNMR form array='d1' or array='d2', in saved order.
+pub(crate) fn compile_mercury(
+    params: &Parameters,
+    runtime: &Path,
+    globals: &Path,
+    calibration: &[(&str, f64)],
+) -> Result<CompiledPulse> {
+    let system =
+        Parameters::open(&runtime.join("conpar")).context("Read the Mercury system parameters")?;
+    let mut globals =
+        Parameters::open(globals).context("Read the Mercury lock and shim settings")?;
+    for (name, value) in calibration {
+        globals.set(name, value.to_string());
+    }
+    mercury::compile(params, &system, &globals)
+}
+
 fn array_delays(params: &Parameters, sequence: &Sequence) -> Result<Vec<(f64, f64)>> {
     let d1 = bounded(params, "d1", 0.0, 8190.0)?;
     let d2 = bounded(params, "d2", 0.0, 8190.0)?;

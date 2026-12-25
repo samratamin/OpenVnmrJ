@@ -145,14 +145,21 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect-inova-experiment")) {
+    if let Some(command @ ("--inspect-inova-experiment" | "--inspect-mercury-experiment")) =
+        first.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
+        let console = if command == "--inspect-inova-experiment" {
+            ConsoleFamily::Inova
+        } else {
+            ConsoleFamily::Mercury
+        };
         let paths: Vec<_> = args.map(PathBuf::from).collect();
         let result = match paths.as_slice() {
             [experiment, runtime, globals] => {
-                native_acquisition::inspect_experiment(experiment, runtime, globals)
+                native_acquisition::inspect_experiment(experiment, runtime, globals, console)
             }
             _ => Err(anyhow::anyhow!(
-                "Usage: rustnmrj --inspect-inova-experiment EXPERIMENT VNMR_SYSTEM GLOBALS"
+                "Usage: rustnmrj {command} EXPERIMENT VNMR_SYSTEM GLOBALS"
             )),
         };
         match result {
@@ -590,6 +597,8 @@ impl App {
             let editable = |name| {
                 if console.is_dds() {
                     ddr::editable_parameter(name)
+                } else if console == ConsoleFamily::Mercury {
+                    psg::mercury_editable_parameter(name)
                 } else {
                     psg::editable_parameter(name)
                 }
@@ -617,11 +626,6 @@ impl App {
                 self.compiled_program = Some(bundle.clone());
                 native_acquisition::Source::Bundle(bundle)
             } else {
-                ensure!(
-                    console == ConsoleFamily::Inova || console.is_dds(),
-                    "{} requires matching console PSG assets in this build. Use go('bundle directory').",
-                    console.label()
-                );
                 let procpar = self
                     .current_procpar()
                     .context("Open a VNMR experiment or parameter set before go")?;
