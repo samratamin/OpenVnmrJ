@@ -5,7 +5,7 @@
 // 400-MR scan code for a calibrated two-channel, six-controller profile.
 // Opcodes and FIFO word formats follow nvpsg/ACode32.h, Controller.cpp,
 // RFController.cpp and nvacq/A32Interp.c.
-use super::{COMBO_BYTES, Program, Record, acquisition_timeout, read};
+use super::{COMBO_BYTES, ConsoleId, Program, Record, acquisition_timeout, read};
 use crate::fid::{Parameters, apply_numeric_overrides, apply_scalar_overrides};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path};

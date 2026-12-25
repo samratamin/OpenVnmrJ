@@ -526,10 +526,18 @@ in the new acquisition's parameter copy.
   the TOSS decoupling window and the EXSY proton mixing interval when that
   RF gate is on.
 
-`rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
-compiles the native input offline for the two-channel VARDDS and single
-DDR receiver 400-MR configuration. This profile has original NVPSG
-reference fixtures for 142 of the 162 stock Solidspack sequence names.
+For `go`, RustNMRJ reads the firmware console ID before compiling, as
+OpenVnmrJ does. The original VNMRS and 400-MR use VARDDS attenuator
+codes. DD2 and 400-MR DD2 use the iCAT half-dB table. Native `s2pul`
+is verified for all four IDs with the two-transmitter, 400 MHz,
+single-receiver site configuration. Other sequences on VNMRS and the DD2
+variants currently require a matching compiled bundle.
+
+Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
+or `--inspect-ddr-site` to compile offline. The commands default to console
+IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
+The 400-MR VARDDS profile has original NVPSG reference fixtures for 142
+of the 162 stock Solidspack sequence names.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
 needs an RF3 profile.
@@ -628,8 +636,8 @@ site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
-the remaining C PSG API and pulse sequences, native compilation for DDR
-and Mercury, automated sample handling, additional board configurations,
+the remaining C PSG API and pulse sequences, broader native DDR compilation,
+native Mercury compilation, automated sample handling, additional board configurations,
 and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)

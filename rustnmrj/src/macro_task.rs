@@ -215,7 +215,9 @@ impl App {
         }
         let acquisition = match self.profile.console {
             crate::instrument::ConsoleFamily::Inova => crate::psg::editable_parameter(name),
-            crate::instrument::ConsoleFamily::Mr => crate::ddr::editable_parameter(name),
+            crate::instrument::ConsoleFamily::Mr | crate::instrument::ConsoleFamily::Ddr => {
+                crate::ddr::editable_parameter(name)
+            }
             _ => false,
         };
         if acquisition {

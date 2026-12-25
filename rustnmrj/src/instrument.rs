@@ -50,8 +50,11 @@ impl ConsoleFamily {
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
             "inova" => Some(Self::Inova),
-            "mr" | "400mr" | "mr400" | "400mrdd2" | "mr400dd2" | "400-mr" => Some(Self::Mr),
-            "ddr" | "vnmrs" | "vnmr s" | "vnmrsdd2" | "dd2" | "propulse" => Some(Self::Ddr),
+            "mr" | "400mr" | "mr400" | "400mrdd2" | "mr400dd2" | "400-mr" | "400-mr dd2"
+            | "400-mr_dd2" => Some(Self::Mr),
+            "ddr" | "vnmrs" | "vnmr s" | "vnmrs dd2" | "vnmrsdd2" | "dd2" | "propulse" => {
+                Some(Self::Ddr)
+            }
             name if name.starts_with("merc") => Some(Self::Mercury),
             _ => None,
         }

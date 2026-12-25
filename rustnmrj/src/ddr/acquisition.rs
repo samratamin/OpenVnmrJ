@@ -26,7 +26,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
+use wire::{CodeDownload, ConsoleId, DataUpload, MonitorCommand, crc32};
 
 #[path = "timing.rs"]
 mod timing;
@@ -63,6 +63,7 @@ struct Record {
 }
 
 struct Program {
+    console_id: Option<ConsoleId>,
     procpar: Vec<u8>,
     points: u32,
     width: u32,
@@ -603,7 +604,18 @@ impl Program {
         }
         // S_DDR, S_DATA, S_OLD_COMPLEX and, for dp='y', IEEE-754 S_FLOAT.
         let receiver_mode = 0x00c1 | if width == 4 { 8 } else { 0 };
+        let console_id = params
+            .text("consoleIdNumber")
+            .map(|value| {
+                value
+                    .parse::<i16>()
+                    .ok()
+                    .and_then(ConsoleId::read)
+                    .with_context(|| format!("Unsupported saved DDS console ID {value}"))
+            })
+            .transpose()?;
         Ok(Self {
+            console_id,
             procpar,
             points,
             width,
@@ -717,7 +729,8 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn open(participant: DomainParticipant, program: &Program) -> Result<Self> {
+    fn open(monitor: Monitor, program: &Program) -> Result<Self> {
+        let participant = &monitor.domain;
         let qos = reliable();
         let subscriber = participant.create_subscriber(&qos)?;
         let publisher = participant.create_publisher(&qos)?;
@@ -737,7 +750,7 @@ impl Transfer {
             )?,
             data: subscriber
                 .create_datareader_cdr(&topic("upload/strm".into(), "Data_Upload")?, None)?,
-            monitor: Monitor::open(participant)?,
+            monitor,
             control,
         })
     }
@@ -1149,8 +1162,21 @@ pub(crate) fn inspect_mr_experiment(
     Ok(describe(&program))
 }
 
-pub(crate) fn inspect_mr_site(procpar: &Path, runtime: &Path, globals: &Path) -> Result<String> {
-    let program = Program::from_mr_site(procpar, runtime, globals, &BTreeMap::new(), None)?;
+pub(crate) fn inspect_dds_site(
+    procpar: &Path,
+    runtime: &Path,
+    globals: &Path,
+    console_id: i16,
+) -> Result<String> {
+    let console_id = ConsoleId::read(console_id).context("Choose a DDS console ID from 0 to 3")?;
+    let program = Program::from_dds_site(
+        procpar,
+        runtime,
+        globals,
+        &BTreeMap::new(),
+        None,
+        console_id,
+    )?;
     Ok(describe(&program))
 }
 
@@ -1189,37 +1215,57 @@ pub(crate) fn run(
     acquisition.run(participant(0, interface)?, family)
 }
 
-pub(crate) fn run_mr_experiment(
+pub(crate) fn run_dds_experiment(
     interface: Ipv4Addr,
-    experiment: &MrExperiment,
+    family: ConsoleFamily,
+    experiment: &DdsExperiment,
     folder: &Path,
     cancel: &AtomicBool,
     log: &impl Fn(String),
     observe: &impl Fn(Snapshot),
 ) -> Result<Outcome> {
+    let canceled = || Outcome {
+        archive: None,
+        message: format!("{} acquisition canceled · 0 FID(s)", family.label()),
+        failed: false,
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(canceled());
+    }
     log(format!(
-        "Compiling saved 400-MR experiment {}\nUsing site conpar at {} and VNMR globals at {}",
+        "Discovering {} on {interface} before RF compilation",
+        family.label()
+    ));
+    let mut monitor = Monitor::open(participant(0, interface)?)?;
+    let (master, status) = monitor.initial_status()?;
+    let console_id = ready_console(&status, family)?;
+    monitor.verify_master(master)?;
+    observe(Snapshot::from_ddr(&status));
+    if cancel.load(Ordering::Acquire) {
+        return Ok(canceled());
+    }
+    log(format!(
+        "Console ID {} selected the RF profile for {}\nUsing site conpar at {} and VNMR globals at {}",
+        console_id as i16,
         experiment.procpar.display(),
         experiment.runtime.join("conpar").display(),
         experiment.globals.display(),
     ));
-    let program = Program::from_mr_site(
+    let program = Program::from_dds_site(
         &experiment.procpar,
         &experiment.runtime,
         &experiment.globals,
         &experiment.edits,
         experiment.decoupling.as_deref(),
+        console_id,
     )?;
     if cancel.load(Ordering::Acquire) {
-        return Ok(Outcome {
-            archive: None,
-            message: "400-MR acquisition canceled · 0 FID(s)".into(),
-            failed: false,
-        });
+        return Ok(canceled());
     }
     let parameters = Parameters::load_bytes(&program.procpar)?;
     log(format!(
-        "Compiled 400-MR {}\n{}",
+        "Compiled {} {}\n{}",
+        family.label(),
         parameters.text("seqfil").unwrap_or("experiment"),
         describe(&program)
     ));
@@ -1230,10 +1276,10 @@ pub(crate) fn run_mr_experiment(
         log,
         observe,
     }
-    .run(participant(0, interface)?, ConsoleFamily::Mr)
+    .run_on(monitor, family, Some(master))
 }
 
-pub(crate) struct MrExperiment {
+pub(crate) struct DdsExperiment {
     pub procpar: PathBuf,
     pub runtime: PathBuf,
     pub globals: PathBuf,
@@ -1241,18 +1287,49 @@ pub(crate) struct MrExperiment {
     pub decoupling: Option<String>,
 }
 
+fn ready_console(status: &wire::ConsoleStatus, family: ConsoleFamily) -> Result<ConsoleId> {
+    let console_id = ConsoleId::read(status.console_id)
+        .with_context(|| format!("Unknown DDS console ID {}", status.console_id))?;
+    ensure!(
+        console_id.family() == family && status.state == 10,
+        "DDS go requires the configured {} console in idle state. Received console ID {}, state {}",
+        family.label(),
+        status.console_id,
+        status.state
+    );
+    Ok(console_id)
+}
+
 impl Acquisition<'_> {
     fn run(&self, domain: DomainParticipant, family: ConsoleFamily) -> Result<Outcome> {
-        let mut transfer = Transfer::open(domain, self.program)?;
-        let (master, status) = transfer.monitor.initial_status()?;
+        self.run_on(Monitor::open(domain)?, family, None)
+    }
+
+    fn run_on(
+        &self,
+        mut monitor: Monitor,
+        family: ConsoleFamily,
+        compiled_for: Option<GUID>,
+    ) -> Result<Outcome> {
+        let (master, status) = monitor.initial_status()?;
+        let console_id = ready_console(&status, family)?;
         ensure!(
-            status.family() == Some(family) && status.state == 10,
-            "DDS go requires the configured {} console in idle state. Received console ID {}, state {}",
-            family.label(),
-            status.console_id,
-            status.state
+            compiled_for.is_none_or(|expected| master == expected),
+            "The DDS master changed during compilation"
         );
+        ensure!(
+            self.program
+                .console_id
+                .is_none_or(|expected| expected == console_id),
+            "DDS A-codes target console ID {}, but the firmware reports {}",
+            self.program
+                .console_id
+                .map_or(-1, |expected| expected as i16),
+            status.console_id
+        );
+        monitor.verify_master(master)?;
         (self.observe)(Snapshot::from_ddr(&status));
+        let mut transfer = Transfer::open(monitor, self.program)?;
         let status_before = status.operations;
         let (data_writer, controllers) = transfer.peers(master)?;
         (self.log)(format!(
@@ -1795,6 +1872,11 @@ mod tests {
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
+            (0, ConsoleFamily::Ddr, false, "vnmrs-s2pul.par"),
+            (0, ConsoleFamily::Ddr, false, "dd2-s2pul.par"),
+            (0, ConsoleFamily::Ddr, true, "dd2-s2pul.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-dd2-s2pul.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dd2-s2pul.par"),
             (0, ConsoleFamily::Mr, false, "400mr-site-edited.par"),
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
@@ -2223,7 +2305,9 @@ mod tests {
                 && (solid_elements == Some(1)
                     || matches!(
                         fixture_name,
-                        "400mr-hostrotor.par"
+                        "dd2-s2pul.par"
+                            | "400mr-dd2-s2pul.par"
+                            | "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
                             | "400mr-hostvartxpower.par"
@@ -2410,98 +2494,124 @@ mod tests {
                     | "400mr-hostdseq-cw.par"
                     | "400mr-hostdseq-off.par"
             );
-            let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
+            let profile = match fixture_name {
+                "vnmrs-s2pul.par" => Some((0, "VNMRS")),
+                "dd2-s2pul.par" => Some((2, "VNMRS DD2")),
+                "400mr-dd2-s2pul.par" => Some((3, "400-MR DD2")),
+                _ => None,
+            };
+            let family_id = profile.map_or_else(
+                || if family == ConsoleFamily::Mr { 1 } else { 0 },
+                |(id, _)| id,
+            );
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
             let original = fixtures.join(fixture_name);
-            let (source, nodes, points, elements) = if family == ConsoleFamily::Mr {
-                let (points, elements) = match fixture_name {
-                    "400mr-cosy.par" => (128, 3),
-                    "400mr-cosy-five.par" => (1024, 5),
-                    "400mr-cosy-streaming.par" => (1024, 70),
-                    "400mr-dqcosy.par" => (1024, 4),
-                    "400mr-dqcosy-states.par" => (1024, 8),
-                    "400mr-dqcosy-pfg.par"
-                    | "400mr-gdqcosy.par"
-                    | "400mr-gdqcosy-prep.par"
-                    | "400mr-gdqcosy-pfg.par"
-                    | "400mr-gdqcosy-wetc13.par"
-                    | "400mr-hmqc-wetc13.par"
-                    | "400mr-ghmbcad.par"
-                    | "400mr-cpinad2d-tppm.par"
-                    | "400mr-cpinad2d-spinal.par"
-                    | "400mr-hetcorlgcp2d.par"
-                    | "400mr-hetcorlgcp2d-lg-fr.par"
-                    | "400mr-hetcorlgcp2d-lg-to.par"
-                    | "400mr-noesy.par"
-                    | "400mr-noesy-zq.par"
-                    | "400mr-noesy-cpmg.par"
-                    | "400mr-ghsqc.par"
-                    | "400mr-ghsqc-tango.par"
-                    | "400mr-ghsqcad.par"
-                    | "400mr-ghsqcad-edit.par"
-                    | "400mr-hsqc.par"
-                    | "400mr-hmqc-bird.par"
-                    | "400mr-hmqc-wet.par"
-                    | "400mr-ghmqc.par"
-                    | "400mr-noesy-wet.par"
-                    | "400mr-noesy-sat-both.par"
-                    | "400mr-noesy-sat-mix.par"
-                    | "400mr-ghmbc.par"
-                    | "400mr-roesy-cw.par"
-                    | "400mr-roesy-troesy.par"
-                    | "400mr-roesy-flip.par"
-                    | "400mr-roesy-dante.par"
-                    | "400mr-tocsy-mlev17c.par"
-                    | "400mr-tocsy-mlev17.par"
-                    | "400mr-tocsy-dipsi2.par"
-                    | "400mr-tocsy-dipsi3.par"
-                    | "400mr-ztocsy.par"
-                    | "400mr-tocsy-sat.par"
-                    | "400mr-roesy-sat.par"
-                    | "400mr-hetcor.par"
-                    | "400mr-hetcor-observe.par"
-                    | "400mr-hostbranch.par"
-                    | "400mr-hosttabmath.par"
-                    | "400mr-wise.par"
-                    | "400mr-hostwinacq.par"
-                    | "400mr-hostprog2d.par"
-                    | "400mr-exsy-tppm.par"
-                    | "400mr-exsy-spinal.par"
-                    | "400mr-hostduplex2d.par"
-                    | "400mr-hostelements.par"
-                    | "400mr-hostgroupedarray.par"
-                    | "400mr-hosthmqc-states.par"
-                    | "400mr-hostgradient2d.par" => (1024, 6),
-                    "400mr-gcosy.par"
-                    | "400mr-homo2dj.par"
-                    | "400mr-hetero2dj.par"
-                    | "400mr-tancpxt1.par"
-                    | "400mr-twopul.par"
-                    | "400mr-tancpht1.par"
-                    | "400mr-satrec1d.par"
-                    | "400mr-onepult1rho.par"
-                    | "400mr-tancpxt1rho.par"
-                    | "400mr-tancpht1rho.par" => (1024, 3),
-                    "400mr-grad_rec.par"
-                    | "400mr-grad_rec-off.par"
-                    | "400mr-grad_profile.par"
-                    | "400mr-grad_profile-cw.par"
-                    | "400mr-onepulhspl.par"
-                    | "400mr-onepulhspl-cw.par" => (512, 1),
-                    "400mr-site-edited.par" => (2048, 1),
-                    _ => (1024, solid_elements.unwrap_or(1) as i32),
-                };
-                (
-                    original.as_path(),
-                    &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
-                    points,
-                    elements,
+            let runtime = if let Some((_, name)) = profile {
+                let conpar = fs::read_to_string(fixtures.join("conpar"))
+                    .unwrap()
+                    .replace("\"400-MR DD2\"", &format!("\"{name}\""));
+                let runtime = synthetic.path().join("site");
+                fs::create_dir_all(runtime.join("nuctables")).unwrap();
+                fs::write(runtime.join("conpar"), conpar).unwrap();
+                fs::copy(
+                    fixtures.join("nuctables/lockfreqtab"),
+                    runtime.join("nuctables/lockfreqtab"),
                 )
+                .unwrap();
+                runtime
             } else {
-                fixture(synthetic.path());
-                (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
+                fixtures.clone()
             };
+            let (source, nodes, points, elements) =
+                if family == ConsoleFamily::Mr || profile.is_some() {
+                    let (points, elements) = match fixture_name {
+                        "400mr-cosy.par" => (128, 3),
+                        "400mr-cosy-five.par" => (1024, 5),
+                        "400mr-cosy-streaming.par" => (1024, 70),
+                        "400mr-dqcosy.par" => (1024, 4),
+                        "400mr-dqcosy-states.par" => (1024, 8),
+                        "400mr-dqcosy-pfg.par"
+                        | "400mr-gdqcosy.par"
+                        | "400mr-gdqcosy-prep.par"
+                        | "400mr-gdqcosy-pfg.par"
+                        | "400mr-gdqcosy-wetc13.par"
+                        | "400mr-hmqc-wetc13.par"
+                        | "400mr-ghmbcad.par"
+                        | "400mr-cpinad2d-tppm.par"
+                        | "400mr-cpinad2d-spinal.par"
+                        | "400mr-hetcorlgcp2d.par"
+                        | "400mr-hetcorlgcp2d-lg-fr.par"
+                        | "400mr-hetcorlgcp2d-lg-to.par"
+                        | "400mr-noesy.par"
+                        | "400mr-noesy-zq.par"
+                        | "400mr-noesy-cpmg.par"
+                        | "400mr-ghsqc.par"
+                        | "400mr-ghsqc-tango.par"
+                        | "400mr-ghsqcad.par"
+                        | "400mr-ghsqcad-edit.par"
+                        | "400mr-hsqc.par"
+                        | "400mr-hmqc-bird.par"
+                        | "400mr-hmqc-wet.par"
+                        | "400mr-ghmqc.par"
+                        | "400mr-noesy-wet.par"
+                        | "400mr-noesy-sat-both.par"
+                        | "400mr-noesy-sat-mix.par"
+                        | "400mr-ghmbc.par"
+                        | "400mr-roesy-cw.par"
+                        | "400mr-roesy-troesy.par"
+                        | "400mr-roesy-flip.par"
+                        | "400mr-roesy-dante.par"
+                        | "400mr-tocsy-mlev17c.par"
+                        | "400mr-tocsy-mlev17.par"
+                        | "400mr-tocsy-dipsi2.par"
+                        | "400mr-tocsy-dipsi3.par"
+                        | "400mr-ztocsy.par"
+                        | "400mr-tocsy-sat.par"
+                        | "400mr-roesy-sat.par"
+                        | "400mr-hetcor.par"
+                        | "400mr-hetcor-observe.par"
+                        | "400mr-hostbranch.par"
+                        | "400mr-hosttabmath.par"
+                        | "400mr-wise.par"
+                        | "400mr-hostwinacq.par"
+                        | "400mr-hostprog2d.par"
+                        | "400mr-exsy-tppm.par"
+                        | "400mr-exsy-spinal.par"
+                        | "400mr-hostduplex2d.par"
+                        | "400mr-hostelements.par"
+                        | "400mr-hostgroupedarray.par"
+                        | "400mr-hosthmqc-states.par"
+                        | "400mr-hostgradient2d.par" => (1024, 6),
+                        "400mr-gcosy.par"
+                        | "400mr-homo2dj.par"
+                        | "400mr-hetero2dj.par"
+                        | "400mr-tancpxt1.par"
+                        | "400mr-twopul.par"
+                        | "400mr-tancpht1.par"
+                        | "400mr-satrec1d.par"
+                        | "400mr-onepult1rho.par"
+                        | "400mr-tancpxt1rho.par"
+                        | "400mr-tancpht1rho.par" => (1024, 3),
+                        "400mr-grad_rec.par"
+                        | "400mr-grad_rec-off.par"
+                        | "400mr-grad_profile.par"
+                        | "400mr-grad_profile-cw.par"
+                        | "400mr-onepulhspl.par"
+                        | "400mr-onepulhspl-cw.par" => (512, 1),
+                        "400mr-site-edited.par" => (2048, 1),
+                        _ => (1024, solid_elements.unwrap_or(1) as i32),
+                    };
+                    (
+                        original.as_path(),
+                        &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
+                        points,
+                        elements,
+                    )
+                } else {
+                    fixture(synthetic.path());
+                    (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
+                };
             let mut expected = BTreeMap::new();
             for &node in nodes {
                 let init = fs::read(source.join(format!("run.init.{node}"))).unwrap();
@@ -2929,12 +3039,27 @@ mod tests {
                         ),
                         _ => (fixture_name, &[], None),
                     };
+                let procpar = fixtures.join(procpar).join("procpar");
+                let procpar = if profile.is_some() {
+                    // VNMR selects its RF profile from the console's current ID.
+                    // The same saved file can have an old ID from another console.
+                    let archived = crate::fid::apply_numeric_overrides(
+                        fs::read(procpar).unwrap(),
+                        &BTreeMap::from([("consoleIdNumber".to_owned(), 1.0)]),
+                    )
+                    .unwrap();
+                    let path = synthetic.path().join("procpar");
+                    fs::write(&path, archived).unwrap();
+                    path
+                } else {
+                    procpar
+                };
                 let job = Job::start(
                     Ipv4Addr::LOCALHOST,
                     family,
-                    Source::MrExperiment(MrExperiment {
-                        procpar: fixtures.join(procpar).join("procpar"),
-                        runtime: fixtures.clone(),
+                    Source::DdsExperiment(DdsExperiment {
+                        procpar,
+                        runtime,
                         globals,
                         edits: edited
                             .iter()
@@ -2981,6 +3106,12 @@ mod tests {
                 continue;
             }
             let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+            if let Some((id, _)) = profile {
+                assert_eq!(
+                    dataset.params.number("consoleIdNumber"),
+                    Some(f64::from(id))
+                );
+            }
             let blocks = if abort { 1 } else { elements as u64 };
             assert_eq!(dataset.header.traces_per_block, u64::from(traces.per_block));
             assert_eq!(

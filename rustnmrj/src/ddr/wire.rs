@@ -78,14 +78,41 @@ pub(crate) struct ConsoleStatus {
     pub console_id: i16,
 }
 
-impl ConsoleStatus {
-    pub fn family(&self) -> Option<crate::instrument::ConsoleFamily> {
-        use crate::instrument::ConsoleFamily;
-        match self.console_id {
-            1 | 3 => Some(ConsoleFamily::Mr),
-            0 | 2 => Some(ConsoleFamily::Ddr),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConsoleId {
+    Vnmrs = 0,
+    Mr = 1,
+    Dd2 = 2,
+    MrDd2 = 3,
+}
+
+impl ConsoleId {
+    pub(super) fn read(raw: i16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Vnmrs),
+            1 => Some(Self::Mr),
+            2 => Some(Self::Dd2),
+            3 => Some(Self::MrDd2),
             _ => None,
         }
+    }
+
+    pub(super) fn family(self) -> crate::instrument::ConsoleFamily {
+        use crate::instrument::ConsoleFamily;
+        match self {
+            Self::Mr | Self::MrDd2 => ConsoleFamily::Mr,
+            Self::Vnmrs | Self::Dd2 => ConsoleFamily::Ddr,
+        }
+    }
+
+    pub(super) fn uses_icat(self) -> bool {
+        matches!(self, Self::Dd2 | Self::MrDd2)
+    }
+}
+
+impl ConsoleStatus {
+    pub fn family(&self) -> Option<crate::instrument::ConsoleFamily> {
+        ConsoleId::read(self.console_id).map(ConsoleId::family)
     }
 
     pub fn probe(&self) -> String {

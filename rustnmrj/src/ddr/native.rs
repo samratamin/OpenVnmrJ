@@ -2,9 +2,9 @@ use super::solids::Onepul;
 // Generate the resident A-code records from the VNMR parameter trees.
 // No compiler executable or previously compiled acquisition runs here.
 use super::{
-    CLOCK, CONTROLLERS, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO, INITSCAN,
-    NEXTCODESET, NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence, acquisition_timeout,
-    apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse,
+    CLOCK, CONTROLLERS, ConsoleId, DURATION, ENDOFSCAN, Element, Event, Fifo, ID2, IFZERO,
+    INITSCAN, NEXTCODESET, NEXTSCAN, Patterns, Program, RTINIT, Record, Scan, Sequence,
+    acquisition_timeout, apply_numeric_overrides, apply_scalar_overrides, emit_rf_pulse,
     pattern::Decoupling,
     read,
     startup::{Startup, sync},
@@ -14,12 +14,24 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 impl Program {
+    #[cfg(test)]
     pub(in crate::ddr::acquisition) fn from_mr_site(
         procpar: &Path,
         runtime: &Path,
         globals: &Path,
         edits: &BTreeMap<String, f64>,
         decoupling: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_dds_site(procpar, runtime, globals, edits, decoupling, ConsoleId::Mr)
+    }
+
+    pub(in crate::ddr::acquisition) fn from_dds_site(
+        procpar: &Path,
+        runtime: &Path,
+        globals: &Path,
+        edits: &BTreeMap<String, f64>,
+        decoupling: Option<&str>,
+        console_id: ConsoleId,
     ) -> Result<Self> {
         let bytes = read(procpar, 8 * 1024 * 1024)?;
         let mut bytes =
@@ -31,6 +43,9 @@ impl Program {
             .filter(|name| params.values(name).is_some() && params.number(name) != Some(0.0))
             .map(|name| (name.to_owned(), 0.0))
             .collect();
+        if params.values("consoleIdNumber").is_some() {
+            changes.insert("consoleIdNumber".to_owned(), f64::from(console_id as i16));
+        }
         if edits.contains_key("np")
             || edits.contains_key("sw")
             || params.text("seqfil") == Some("phtran")
@@ -67,6 +82,11 @@ impl Program {
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
+        ensure!(
+            console_id == ConsoleId::Mr || matches!(sequence, Sequence::S2pul),
+            "Native console ID {} currently supports s2pul. Use a matching compiled bundle for other sequences.",
+            console_id as i16
+        );
         let low_band_rf_events = sequence.allows_low_band_rf_events()
             && params.text("tn").is_some_and(|nucleus| {
                 nucleus == "C13" || super::startup::quadrupolar_frequency(nucleus).is_some()
@@ -79,6 +99,7 @@ impl Program {
             sequence.allows_status_decoupling(),
             quadrupolar,
             sequence.allows_custom_adc(),
+            console_id,
         )?;
         let nucleus = params
             .text("tn")
@@ -254,6 +275,7 @@ impl Program {
         )
         .max(acquisition_timeout(&params, scan.nt));
         Ok(Self {
+            console_id: Some(console_id),
             procpar: bytes,
             points: startup.points,
             width: 4,

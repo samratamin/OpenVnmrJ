@@ -5,7 +5,7 @@
 // Native startup for the standard 400-MR with two VARDDS RF controllers,
 // one DDR receiver and the z-only PFG. See nvpsg/Console.cpp, ACode32.h,
 // MasterController.cpp, RFController.cpp and DDRController.cpp.
-use super::{CLOCK, DLOAD, DURATION, Fifo, Record, Scan, delay_ticks};
+use super::{CLOCK, ConsoleId, DLOAD, DURATION, Fifo, Record, Scan, delay_ticks};
 use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::Path};
@@ -54,6 +54,7 @@ impl Startup {
         status_decoupling: bool,
         quadrupolar: bool,
         custom_adc: bool,
+        console_id: ConsoleId,
     ) -> Result<Self> {
         let conpar = runtime.join("conpar");
         let system = Parameters::open(&conpar)
@@ -76,10 +77,22 @@ impl Startup {
             system: &system,
             globals: &globals,
         };
+        let family_name = system
+            .text("consoletype")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let family_matches = match console_id {
+            ConsoleId::Mr | ConsoleId::MrDd2 => {
+                matches!(family_name.as_str(), "400-mr" | "400-mr dd2" | "400-mr_dd2")
+            }
+            ConsoleId::Vnmrs | ConsoleId::Dd2 => matches!(
+                family_name.as_str(),
+                "vnmrs" | "dd2" | "vnmrs dd2" | "vnmrs/dd2" | "vnmrsdd2"
+            ),
+        };
         ensure!(
-            system
-                .text("consoletype")
-                .is_some_and(|value| matches!(value, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
+            family_matches
                 && system.number("h1freq") == Some(400.0)
                 && system.number("rfinterface") == Some(1.0)
                 && system.text("rftype") == Some("dd")
@@ -88,7 +101,8 @@ impl Startup {
                 && system
                     .values("ptsval")
                     .is_some_and(|values| values.starts_with(&["600".into(), "600".into()])),
-            "Native 400-MR startup requires RF1/RF2 VARDDS, one DDR, and the standard z-only PFG"
+            "Native console ID {} requires matching conpar, two 400 MHz RF channels, one DDR and the standard z-only PFG",
+            console_id as i16
         );
         ensure!(
             params.text("rfchannel").is_none_or(|v| v == "12")
@@ -163,8 +177,8 @@ impl Startup {
             "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
         );
         let channels = [
-            Rf::read(params, &site, 0, observe)?,
-            Rf::read(params, &site, 1, decouple)?,
+            Rf::read(params, &site, 0, observe, console_id)?,
+            Rf::read(params, &site, 1, decouple, console_id)?,
         ];
         let shared_rf = channels[1].high_amp;
         let gain = integral(params, "gain", 0, 60)?;
@@ -552,6 +566,7 @@ pub(super) struct Rf {
     temperature_compensation: u32,
     attenuator: u32,
     max_power: f64,
+    console_id: ConsoleId,
     tuning: [u32; TUNING_WORDS],
     frequency_base: f64,
     band: [f64; 2],
@@ -559,7 +574,13 @@ pub(super) struct Rf {
 }
 
 impl Rf {
-    fn read(params: &Parameters, site: &Site<'_>, index: usize, nucleus: &str) -> Result<Self> {
+    fn read(
+        params: &Parameters,
+        site: &Site<'_>,
+        index: usize,
+        nucleus: &str,
+        console_id: ConsoleId,
+    ) -> Result<Self> {
         let observe = index == 0;
         let [freq, offset, power, fine, legacy_fine, tune] = if observe {
             ["sfrq", "tof", "tpwr", "tpwrf", "tpwrm", "tupwr"]
@@ -585,7 +606,8 @@ impl Rf {
             "400-MR {nucleus} offset is outside the supported band"
         );
         let frequency_base = frequency - offset / 1e6;
-        let coarse = bounded(params, power, -16.0, 63.0)?;
+        let minimum = minimum_power(console_id);
+        let coarse = bounded(params, power, minimum, 63.0)?;
         let limit_name = format!("maxattench{}", index + 1);
         let mut limit: f64 = 63.0;
         let saved = params
@@ -593,7 +615,7 @@ impl Rf {
             .filter(|_| params.is_active(&limit_name));
         for value in site.number(&limit_name).into_iter().chain(saved) {
             ensure!(
-                (-16.0..=63.0).contains(&value),
+                (minimum..=63.0).contains(&value),
                 "Invalid {limit_name} RF power limit"
             );
             limit = limit.min(value);
@@ -650,8 +672,9 @@ impl Rf {
             high_amp,
             tune_power,
             temperature_compensation,
-            attenuator: AUX | 0x600 | attenuator(coarse),
+            attenuator: AUX | 0x600 | attenuation_code(coarse, console_id),
             max_power: limit,
+            console_id,
             tuning: tuning(frequency_base + offset / 1e6 + system_if)?,
             frequency_base,
             band: [low, high],
@@ -669,12 +692,13 @@ impl Rf {
     }
 
     pub fn coarse_word(&self, power: f64) -> Result<u32> {
+        let minimum = minimum_power(self.console_id);
         ensure!(
-            (-16.0..=self.max_power).contains(&power),
-            "400-MR pulse sequence coarse power {power} is outside -16 to {}",
+            (minimum..=self.max_power).contains(&power),
+            "400-MR pulse sequence coarse power {power} is outside {minimum} to {}",
             self.max_power
         );
-        Ok(AUX | 0x600 | attenuator(power))
+        Ok(AUX | 0x600 | attenuation_code(power, self.console_id))
     }
 
     fn initialize(&self, observe: bool, shared: bool, fifo: &mut Fifo) {
@@ -731,7 +755,38 @@ impl Rf {
     }
 }
 
-fn attenuator(power: f64) -> u32 {
+// RFController::AttenuatorCodesICAT. The 0.5 dB entries are hardware
+// codes, including the nonuniform range below the VARDDS floor.
+const ICAT_ATTENUATION: [u8; 201] = [
+    0xff, 0xfe, 0xbf, 0xbe, 0xdf, 0xde, 0x9f, 0x9e, 0xef, 0xee, 0xaf, 0xae, 0xcf, 0xce, 0x8f, 0x8e,
+    0xf7, 0xf6, 0xb7, 0xb6, 0xd7, 0xd6, 0x97, 0x96, 0xe7, 0xe6, 0xa7, 0xa6, 0xc7, 0xc6, 0x87, 0x86,
+    0xfb, 0xfa, 0xbb, 0xba, 0xdb, 0xda, 0x9b, 0x9a, 0xeb, 0xea, 0xab, 0xaa, 0xcb, 0xca, 0x8b, 0x8a,
+    0xf3, 0xf2, 0xb3, 0xb2, 0xd3, 0xd2, 0x93, 0x92, 0xe3, 0xe2, 0xa3, 0xa2, 0xc3, 0xc2, 0x83, 0x82,
+    0xfd, 0xfc, 0xbd, 0xbc, 0xdd, 0xdc, 0x9d, 0x9c, 0xed, 0xec, 0xad, 0xac, 0xcd, 0xcc, 0x8d, 0x8c,
+    0xf5, 0xf4, 0xb5, 0xb4, 0xd5, 0xd4, 0x95, 0x94, 0xe5, 0xe4, 0xa5, 0xa4, 0xc5, 0xc4, 0x85, 0x84,
+    0xf9, 0xf8, 0xb9, 0xb8, 0xd9, 0xd8, 0x99, 0x98, 0xe9, 0xe8, 0xa9, 0xa8, 0xc9, 0xc8, 0x89, 0x88,
+    0xf1, 0xf0, 0xb1, 0xb0, 0xd1, 0xd0, 0x91, 0x90, 0xe1, 0xe0, 0xa1, 0xa0, 0xc1, 0xc0, 0x81, 0x80,
+    0x79, 0x78, 0x39, 0x38, 0x59, 0x58, 0x19, 0x18, 0x69, 0x68, 0x29, 0x28, 0x49, 0x48, 0x09, 0x08,
+    0x71, 0x70, 0x31, 0x30, 0x51, 0x50, 0x11, 0x10, 0x61, 0x60, 0x21, 0x20, 0x41, 0x40, 0x01, 0x43,
+    0x42, 0x35, 0x34, 0x33, 0x32, 0x3d, 0x3c, 0x2d, 0x2c, 0x2b, 0x2a, 0x4d, 0x4c, 0x25, 0x24, 0x23,
+    0x22, 0x75, 0x74, 0x1d, 0x1c, 0x1b, 0x1a, 0x55, 0x54, 0x15, 0x14, 0x13, 0x12, 0x65, 0x64, 0x0d,
+    0x0c, 0x0b, 0x0a, 0x45, 0x44, 0x05, 0x04, 0x03, 0x02,
+];
+
+fn minimum_power(console_id: ConsoleId) -> f64 {
+    if console_id.uses_icat() { -37.0 } else { -16.0 }
+}
+
+fn attenuation_code(power: f64, console_id: ConsoleId) -> u32 {
+    if console_id.uses_icat() {
+        let index = (630 - (power * 10.0) as i32) / 5;
+        return u32::from(ICAT_ATTENUATION[index as usize]);
+    }
+    let code = vardds_attenuator(power);
+    code & 0xff
+}
+
+fn vardds_attenuator(power: f64) -> u32 {
     let loss = 63 - power as i32;
     let (loss, pad) = if loss > 63 {
         (loss - 16, 0x80)

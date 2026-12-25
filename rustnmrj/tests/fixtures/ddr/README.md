@@ -376,3 +376,13 @@ capacity reply and requires the host to retry the query before download.
 - The custom Fourier DUMBO fixtures use the original NVPSG with the supplied
   C source and saved coefficients. They cover a 32-step cycle and the full
   512-step cycle with a 1,024-entry table, ADC windows, and original timing.
+
+
+The `vnmrs-s2pul.par`, `dd2-s2pul.par`, and `400mr-dd2-s2pul.par`
+captures use the original NVPSG stock `s2pul` with `consoleIdNumber`
+set to 0, 2, and 3, respectively, as the original `go` command supplies
+it. The sequence includes both hard pulses and the intervening delay.
+Both iCAT references use fractional RF powers of 45.5 dB and 18.5 dB
+to exercise the original attenuator table. The simulator advertises
+the matching console ID and compares the records for all six controllers.
+The files contain controller instructions and saved parameters.

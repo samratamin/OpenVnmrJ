@@ -59,7 +59,7 @@ pub(crate) enum Source {
         globals: PathBuf,
         edits: BTreeMap<String, f64>,
     },
-    MrExperiment(crate::ddr::MrExperiment),
+    DdsExperiment(crate::ddr::DdsExperiment),
     Bundle(PathBuf),
 }
 
@@ -123,18 +123,10 @@ impl Job {
                             ));
                             Program::from_experiment(&procpar, &runtime, &globals, edits)
                         }
-                        Source::MrExperiment(experiment) => {
-                            log(format!(
-                                "Rust 400-MR PSG compiling {}",
-                                experiment.procpar.display()
-                            ));
-                            log(format!(
-                                "400-MR site parameters {} and {}",
-                                experiment.runtime.join("conpar").display(),
-                                experiment.globals.display()
-                            ));
-                            return crate::ddr::run_mr_experiment(
+                        Source::DdsExperiment(experiment) => {
+                            return crate::ddr::run_dds_experiment(
                                 address,
+                                console,
                                 &experiment,
                                 &folder,
                                 &cancellation,

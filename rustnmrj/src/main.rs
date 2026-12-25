@@ -188,25 +188,37 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if let Some(command @ ("--inspect-mr-experiment" | "--inspect-mr-site")) =
-        first.as_deref().and_then(std::ffi::OsStr::to_str)
+    if let Some(
+        command @ ("--inspect-mr-experiment" | "--inspect-mr-site" | "--inspect-ddr-site"),
+    ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
     {
         let result = (|| {
             let (Some(experiment), Some(second)) = (args.next(), args.next()) else {
                 anyhow::bail!(
-                    "Usage: rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS"
+                    "Usage: rustnmrj {command} EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]"
                 );
             };
             let mut procpar = PathBuf::from(experiment);
             if procpar.is_dir() {
                 procpar.push("procpar");
             }
-            if command == "--inspect-mr-site" {
+            if command != "--inspect-mr-experiment" {
                 let globals = args
                     .next()
                     .map(PathBuf::from)
                     .ok_or_else(|| anyhow::anyhow!("Specify the VNMR global parameter file"))?;
-                return ddr::inspect_mr_site(&procpar, &PathBuf::from(second), &globals);
+                let default = if command == "--inspect-mr-site" { 1 } else { 0 };
+                let console_id = args
+                    .next()
+                    .map(|value| value.to_string_lossy().parse::<i16>())
+                    .transpose()?
+                    .unwrap_or(default);
+                return ddr::inspect_dds_site(
+                    &procpar,
+                    &PathBuf::from(second),
+                    &globals,
+                    console_id,
+                );
             }
             let runtime = args
                 .next()
@@ -576,7 +588,7 @@ impl App {
         if self.profile.console.uses_tcp_broker() || self.profile.console.is_dds() {
             let console = self.profile.console;
             let editable = |name| {
-                if console == ConsoleFamily::Mr {
+                if console.is_dds() {
                     ddr::editable_parameter(name)
                 } else {
                     psg::editable_parameter(name)
@@ -602,7 +614,7 @@ impl App {
                 native_acquisition::Source::Bundle(bundle)
             } else {
                 ensure!(
-                    matches!(console, ConsoleFamily::Inova | ConsoleFamily::Mr),
+                    console == ConsoleFamily::Inova || console.is_dds(),
                     "{} requires matching console PSG assets in this build. Use go('bundle directory').",
                     console.label()
                 );
@@ -619,8 +631,8 @@ impl App {
                         _ => None,
                     })
                     .collect();
-                if console == ConsoleFamily::Mr {
-                    native_acquisition::Source::MrExperiment(ddr::MrExperiment {
+                if console.is_dds() {
+                    native_acquisition::Source::DdsExperiment(ddr::DdsExperiment {
                         procpar,
                         runtime: self.profile.runtime.clone(),
                         globals: self.profile.vnmr_globals_file()?,
