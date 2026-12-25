@@ -282,3 +282,5 @@ capacity reply and requires the host to retry the query before download.
 - The two SUPER cases compare the native time-synchronous F1 waveform,
   rotor-delay table and TOSS4 train with and without a saved transmitter
   offset. Each case acquires six States FIDs.
+- The two RFDR fixtures compare the finite-pulse and constant-time
+  PiThirds gates, including phase continuity across opposite offsets.

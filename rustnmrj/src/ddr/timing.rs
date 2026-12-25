@@ -2020,6 +2020,43 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_super_and_rfdr_unsafe_timing_and_power() {
+        let globals = fixture("global");
+        for (case, name, value, diagnostic) in [
+            ("400mr-super2d.par", "aXsuper", 4096.0, "SUPER aXsuper"),
+            (
+                "400mr-super2d.par",
+                "t1Xsuper",
+                0.0000125,
+                "refocusing pulses do not fit",
+            ),
+            (
+                "400mr-tancp1dptrfdr.par",
+                "tXtotal",
+                0.0,
+                "tXtotal is shorter",
+            ),
+            (
+                "400mr-tancp1dfprfdr.par",
+                "aXfprfdr",
+                4096.0,
+                "RFDR aXfprfdr",
+            ),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(case).join("procpar"),
+                &fixture(""),
+                &globals,
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe solids setting must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_recoupling_power_and_cycle_violations_before_dds() {
         let globals = fixture("global");
         for (case, name, value) in [

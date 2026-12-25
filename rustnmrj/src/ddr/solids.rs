@@ -74,6 +74,8 @@ pub(super) mod ramp;
 mod recoupling;
 #[path = "solids/relaxation.rs"]
 mod relaxation;
+#[path = "solids/rfdr.rs"]
+mod rfdr;
 #[path = "solids/saturation.rs"]
 mod saturation;
 #[path = "solids/toss.rs"]
@@ -85,6 +87,10 @@ use recoupling::{Programs as RecouplingPrograms, programs as recoupling_programs
 mod super2d;
 #[path = "solids/transfers.rs"]
 mod transfers;
+
+pub(super) fn is_rfdr(name: &str) -> bool {
+    rfdr::NAMES.contains(&name)
+}
 
 pub(super) fn is_carbon_transfer(name: &str) -> bool {
     transfers::NAMES.contains(&name) || recoupling::NAMES.contains(&name) || name == "super2d"
@@ -247,6 +253,15 @@ pub(super) const PARAMETERS: &[&str] = &[
     "ofXsuper",
     "t1Xsuper",
     "t2Xsuper",
+    "aXfprfdr",
+    "pwXfprfdr",
+    "ofXfprfdr",
+    "qXfprfdr",
+    "aXptrfdr",
+    "pwXptrfdr",
+    "ofXptrfdr",
+    "qXptrfdr",
+    "tXtotal",
     "ipap",
     "aHmixspinal",
     "pwHmixspinal",
@@ -330,6 +345,7 @@ pub(super) struct Onepul {
     transfer: Option<transfers::Transfer>,
     recoupling: Option<recoupling::Recoupling>,
     super2d: Option<super2d::Super>,
+    rfdr: Option<rfdr::Rfdr>,
 }
 
 enum AcquisitionDecoupling {
@@ -578,6 +594,7 @@ impl Onepul {
         let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
         let transfer_name = sequence.filter(|name| transfers::NAMES.contains(name));
         let uses_recoupling = recoupling_programs.is_some();
+        let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if quadrupolar_sequence
@@ -587,6 +604,7 @@ impl Onepul {
             || transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
+            || rfdr_name.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -601,6 +619,7 @@ impl Onepul {
         let cross_polarization = transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
+            || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
             || matches!(
                 sequence,
@@ -637,6 +656,9 @@ impl Onepul {
         } else {
             (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
         };
+        let rfdr = rfdr_name
+            .map(|name| rfdr::Rfdr::read(params, name == "tancp1dptrfdr"))
+            .transpose()?;
         let receiver_delay = microseconds("rd", 0.05, 1000.0)?;
         let acquisition_delay = microseconds("ad", 2.05, 1000.0)?;
         let acquisition = bounded("at", 1e-6, (TIMER_LIMIT - 1) as f64 / super::CLOCK)?;
@@ -646,6 +668,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(rfdr) = &rfdr {
+            tx += rfdr.ticks() as f64 / super::CLOCK;
+        }
         if let Some(train) = &cpmg {
             let observed = train.observe_ticks() as f64 / super::CLOCK;
             let elapsed = train.ticks() as f64 / super::CLOCK;
@@ -1114,6 +1139,7 @@ impl Onepul {
             transfer,
             recoupling,
             super2d,
+            rfdr,
         })
     }
 
@@ -1159,6 +1185,7 @@ impl Onepul {
                 .as_ref()
                 .map_or(0, recoupling::Recoupling::ticks)
             + self.super2d.as_ref().map_or(0, super2d::Super::ticks)
+            + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1300,6 +1327,15 @@ impl Onepul {
                 );
             super2d.patterns(node, base, records);
         }
+        if let Some(rfdr) = &self.rfdr {
+            let base = self.contact_pattern_id()
+                + u32::from(
+                    self.contact
+                        .as_ref()
+                        .is_some_and(|contact| contact.ramp.is_some()),
+                );
+            rfdr.patterns(node, base, records);
+        }
         if node == "rf1"
             && let Some(recoupling) = &self.recoupling
         {
@@ -1348,6 +1384,9 @@ impl Onepul {
         if let Some(super2d) = &self.super2d {
             return super2d.acquisition_id(first);
         }
+        if let Some(rfdr) = &self.rfdr {
+            return rfdr.acquisition_id(first);
+        }
         if let Some(recoupling) = &self.recoupling {
             return recoupling.decoupler_pattern_id(first);
         }
@@ -1372,7 +1411,8 @@ impl Onepul {
                 && self.gradient.is_none()
                 && self.transfer.is_none()
                 && self.recoupling.is_none()
-                && self.super2d.is_none(),
+                && self.super2d.is_none()
+                && self.rfdr.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1537,6 +1577,8 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(super2d) = &self.super2d {
                 super2d.emit(self, contact, &mut fifo, node, receive)?;
+            } else if let Some(rfdr) = &self.rfdr {
+                rfdr.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(recoupling) = &self.recoupling {
                 recoupling.emit(self, contact, &mut fifo, node);
                 match node {

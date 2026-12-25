@@ -295,6 +295,8 @@ in the new acquisition's parameter copy.
   after cross-polarization.
   `super2d` uses the saved SUPER waveform during F1 and its rotor-delay
   table and TOSS4 train during readout.
+  `tancp1dfprfdr` and `tancp1dptrfdr` use the saved finite-pulse RFDR
+  and constant-time PiThirds mixing settings after cross-polarization.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

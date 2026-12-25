@@ -229,43 +229,7 @@ impl Super {
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<()> {
         let passive = !matches!(node, "rf1" | "rf2" | "lock1");
-        table(fifo, 11, &RECEIVER);
-        fifo.code.extend([TASSIGN, 11, CTSS, PHASE_OPH]);
-        table(fifo, 1, &CONTACT_OBSERVE);
-        if node == "rf1" {
-            observe_phase(fifo, 1);
-        }
-        publish(fifo, 0, [1, 3, 1, 3]);
-        match node {
-            "rf1" => {
-                fifo.pending
-                    .extend([0x1c00_0000 | scan.observe_power, 0x0802_9029]);
-                scan.probe_trigger(fifo);
-                fifo.delay(contact.proton_width);
-            }
-            "rf2" => {
-                observe_phase(fifo, 0);
-                fifo.pending
-                    .extend([0x1c00_0000 | contact.excitation_power, 0x0802_8028]);
-                fifo.delay(scan.d1);
-                fifo.delay(TICKS_2US);
-                fifo.delay(TICKS_2US);
-                fifo.pending.push(0x0803_8038);
-                observe_phase(fifo, 0);
-                scan.hard_pulse(fifo, contact.proton_width, 0x0800_8000);
-            }
-            "lock1" => {}
-            _ => {
-                fifo.delay(scan.d1);
-                fifo.delay(TICKS_2US);
-                fifo.delay(TICKS_2US);
-                fifo.delay(contact.proton_width);
-            }
-        }
-
-        fifo.flush();
-        publish(fifo, 2, [0; 4]);
-        scan.contact_window(fifo, node, contact, [1, 2]);
+        eight_phase_contact(scan, contact, fifo, node, [11, 1, 2], &RECEIVER);
         fifo.flush();
         publish(fifo, 3, [1; 4]);
         let acquisition_id = scan.decoupler_pattern_id();
@@ -405,4 +369,51 @@ impl Super {
             fifo.delay(self.settings.gaps[4]);
         }
     }
+}
+
+pub(super) fn eight_phase_contact(
+    scan: &Onepul,
+    contact: &Contact,
+    fifo: &mut Fifo,
+    node: &str,
+    [receiver, observe, proton]: [u32; 3],
+    receiver_phases: &[u32],
+) {
+    table(fifo, receiver, receiver_phases);
+    fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
+    table(fifo, observe, &CONTACT_OBSERVE);
+    if node == "rf1" {
+        observe_phase(fifo, observe);
+    }
+    publish(fifo, 0, [1, 3, 1, 3]);
+    match node {
+        "rf1" => {
+            fifo.pending
+                .extend([0x1c00_0000 | scan.observe_power, 0x0802_9029]);
+            scan.probe_trigger(fifo);
+            fifo.delay(contact.proton_width);
+        }
+        "rf2" => {
+            observe_phase(fifo, 0);
+            fifo.pending
+                .extend([0x1c00_0000 | contact.excitation_power, 0x0802_8028]);
+            fifo.delay(scan.d1);
+            fifo.delay(TICKS_2US);
+            fifo.delay(TICKS_2US);
+            fifo.pending.push(0x0803_8038);
+            observe_phase(fifo, 0);
+            scan.hard_pulse(fifo, contact.proton_width, 0x0800_8000);
+        }
+        "lock1" => {}
+        _ => {
+            fifo.delay(scan.d1);
+            fifo.delay(TICKS_2US);
+            fifo.delay(TICKS_2US);
+            fifo.delay(contact.proton_width);
+        }
+    }
+
+    fifo.flush();
+    publish(fifo, proton, [0; 4]);
+    scan.contact_window(fifo, node, contact, [observe, proton]);
 }
