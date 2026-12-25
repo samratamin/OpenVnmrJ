@@ -18,7 +18,7 @@ notices in the original files continue to apply where relevant.
 | INOVA and Mercury host acquisition | `src/psg`, `src/psglib`, `src/kpsg`, `src/kpsglib`, `src/vwacq`, and the workstation transfer and communications sources |
 | Liquid-state pulse programming | `src/psglib`, `src/nvpsg/chempack.h`, `src/psg/wetfuncs.c`, and the NVPSG controller sources above |
 | Solid-state pulse programming | `src/solidspack/psglib` and `src/nvpsg/solidelements.h`, `soliddutycycle.h`, `solidobjects.h`, `solidpulses.h`, `solidstates.h`, `solidmpseqs.h`, `solidhhdec.h`, `solidchoppers.h`, and `pboxpulse.h`. See the matching stock sequence for its author credits and publication citations, including D. Rice and the credited sequence contributors. |
-| VNMR commands, datasets, and processing | `src/vnmr`, `src/vnmrbg`, `src/common/maclib`, and `src/solidspack/maclib`, including the MQMAS shearing and STMAS referencing macros |
+| VNMR commands, datasets, and processing | `src/vnmr`, `src/vnmrbg`, `src/3D`, `src/common/maclib`, and `src/solidspack/maclib`, including the MQMAS shearing and STMAS referencing macros |
 | Differential test fixtures | Fixture READMEs describe the original OpenVnmrJ compilers, example inputs, and generated records. See the corresponding upstream program or asset for its notices. Test fixtures stay in the source tree. |
 
 RustNMRJ identifies its relationship to OpenVnmrJ for attribution and

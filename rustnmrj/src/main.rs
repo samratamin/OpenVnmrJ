@@ -14,6 +14,7 @@ mod native;
 mod prediction;
 mod psg;
 mod signal;
+mod three_d;
 mod time_domain;
 mod two_d;
 mod workspace;
@@ -135,6 +136,54 @@ fn main() -> eframe::Result {
                 };
                 check_console(&profile, archive.as_ref())
             });
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--ft3d")) {
+        let result = (|| -> anyhow::Result<()> {
+            let usage = || anyhow::anyhow!("Usage: rustnmrj --ft3d EXPERIMENT OUTPUT [t1t2|t2t1]");
+            let source = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let output = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let order = args
+                .next()
+                .map(|order| order.into_string().map_err(|_| usage()))
+                .transpose()?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            let dataset = Dataset::open(&source)?;
+            let volume = three_d::Volume::transform(&dataset, &dataset.params, order.as_deref())?;
+            volume.save_data(&output, false)?;
+            println!("{}", output.display());
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--make-3d-coef")) {
+        let result = (|| -> anyhow::Result<()> {
+            let usage =
+                || anyhow::anyhow!("Usage: rustnmrj --make-3d-coef PROCPAR OUTPUT [t1t2|t2t1]");
+            let source = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let output = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let order = args
+                .next()
+                .map(|order| order.into_string().map_err(|_| usage()))
+                .transpose()?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            let params = fid::Parameters::open(&source)?;
+            three_d::make_coefficient_file(&params, order.as_deref(), &output)?;
+            println!("{}", output.display());
+            Ok(())
+        })();
         if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
@@ -1273,6 +1322,55 @@ impl App {
             let _ = send.send(result);
         });
         Ok(Some(destination))
+    }
+
+    fn process_3d(
+        &mut self,
+        order: Option<String>,
+        directory: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(!self.processing(), "A VNMR data operation is still running");
+        let view = self
+            .loaded
+            .as_ref()
+            .context("Open a 3D VNMR experiment first")?;
+        let dataset = view.dataset.clone();
+        let mut processing = self.processing_parameters(&dataset.params);
+        for name in ["f1coef", "f2coef"] {
+            if let Ok(magic::Value::Text(value)) = self.read_parameter(name, 1) {
+                processing.set(name, value);
+            }
+        }
+        let default_root = directory
+            .is_none()
+            .then(instrument::native_processed_directory)
+            .transpose()?;
+        let (send, receive) = mpsc::channel();
+        self.save_task = Some(receive);
+        self.last_error = None;
+        self.notice = Some("Processing VNMR 3D Fourier data…".into());
+        thread::spawn(move || {
+            let result = (|| {
+                let volume = three_d::Volume::transform(&dataset, &processing, order.as_deref())?;
+                if let Some(directory) = directory {
+                    std::fs::create_dir_all(directory.join("data"))?;
+                    let path = directory.join("data/data1");
+                    volume.save_data(&path, true)?;
+                    Ok(path)
+                } else {
+                    let root = default_root.context("Missing native 3D output directory")?;
+                    std::fs::create_dir_all(&root)?;
+                    let folder = tempfile::Builder::new().prefix("ft3d-").tempdir_in(root)?;
+                    std::fs::create_dir(folder.path().join("data"))?;
+                    volume.save_data(&folder.path().join("data/data1"), true)?;
+                    Ok(folder.keep().join("data/data1"))
+                }
+            })()
+            .map_err(|error: anyhow::Error| format!("{error:#}"));
+            let _ = send.send(result);
+        });
+        Ok(())
     }
 
     fn process_2d(&mut self, options: two_d::Options) -> anyhow::Result<String> {
@@ -2482,6 +2580,43 @@ mod retrieval_tests {
         assert_eq!(app.read_parameter("fn1", 1).unwrap(), Value::Real(2.0));
         assert_eq!(app.contour_id, displayed);
         assert_eq!(app.loaded.as_ref().unwrap().fid.points, raw);
+    }
+
+    #[test]
+    fn ft3d_command_writes_reduced_vnmr_data_on_the_worker_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let source = library.join("dense.fid");
+        let fid_before = std::fs::read(source.join("fid")).unwrap();
+        let params_before = std::fs::read(source.join("procpar")).unwrap();
+        let output = root.path().join("datadir3d");
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(&format!("rt('{}')", source.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let command = format!(
+            "ft3d('fg','{}') echo('dense processing finished')",
+            output.display()
+        );
+        app.run_command(&command, false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("dense processing finished"));
+        let expected = std::fs::read(library.join("dense-states-reduced.data")).unwrap();
+        let written = std::fs::read(output.join("data/data1")).unwrap();
+        assert_eq!(written.len(), expected.len());
+        assert_eq!(written[..68], expected[..68]);
+        assert_eq!(std::fs::read(source.join("fid")).unwrap(), fid_before);
+        assert_eq!(
+            std::fs::read(source.join("procpar")).unwrap(),
+            params_before
+        );
+
+        app.run_command(&command, false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_some());
+        assert_eq!(std::fs::read(output.join("data/data1")).unwrap(), written);
     }
 
     #[test]

@@ -194,6 +194,23 @@ Full
 quadrature comparisons with OpenVnmrJ cover Fourier-only runs, both saved
 forward-LP recipes, and backward and autoregressive HSQC runs.
 
+### Dense 3D processing
+
+Open a full phase-sensitive experiment and run `ft3d` in the VNMR command
+line. The app writes a reduced VNMR `data/data1` volume to a new directory
+under its local processed data directory and reports the path. Use
+`ft3d('fg','/path/to/datadir3d')` to select the directory. Supply `'t1t2'`
+or `'t2t1'` when the saved array does not specify the phase order. Saved
+FIDs and an existing output file are preserved.
+
+The dense Fourier path uses saved FID lengths, block scaling and coefficient
+strings. It supports unweighted phased data with both indirect type signs
+and zero filling without axis truncation. For a four-lane reference volume use
+`rustnmrj --ft3d EXPERIMENT OUTPUT [t1t2|t2t1]`. The separate
+`--make-3d-coef PROCPAR OUTPUT [t1t2|t2t1]` command generates the original
+coefficient table. The parity ledger tracks plane extraction, reopening
+volume sidecars, weighted or phased corrections, and additional layouts.
+
 ### Native INOVA acquisition
 
 On macOS or Linux, choose **INOVA** under **Tools → Instrument Configuration**
@@ -697,8 +714,8 @@ routing, paired receiver phase order, and first-increment FSLG waveform
 for positive initial FSLG duration and constant on-carrier contacts.
 The constant-contact `dcp2tan3drad`, `dcptan3drad`, and `dcptan3dspc5`
 paths cross-check the 3D array schedule, RF levels, pulse timing, and
-waveform payloads against original records. Native 3D processing and
-other saved array and contact modes remain tracked in the parity ledger.
+waveform payloads against original records. The parity ledger tracks other
+saved array and contact modes and the remaining 3D processing options.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.
 

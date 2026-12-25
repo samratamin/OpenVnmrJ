@@ -1071,6 +1071,28 @@ impl App {
                 ensure!(points.is_finite(), "Choose a finite drift window size");
                 Command::FitBaseline((points >= 1.0).then_some(points as usize))
             }
+            "ft3d" => {
+                ensure!(wanted == 0, "ft3d has no return values");
+                let mut order = None;
+                let mut directory = None;
+                for arg in args {
+                    let value = arg.text()?;
+                    match value {
+                        "fg" | "nofdf" => {}
+                        "t1t2" | "t2t1" => {
+                            ensure!(order.is_none(), "Select one 3D phase order");
+                            order = Some(value.to_owned());
+                        }
+                        path if path.contains('/') => {
+                            ensure!(directory.is_none(), "Select one 3D output directory");
+                            directory = Some(PathBuf::from(path));
+                        }
+                        option => bail!("3D processing option {option:?} is pending"),
+                    }
+                }
+                self.process_3d(order, directory)?;
+                return Ok(Some(Vec::new()));
+            }
             "ft" | "wft" => native::fourier(name, args)?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
             "rt" | "RT" | "rtp" | "RTP" => native::retrieve(name, args)?,

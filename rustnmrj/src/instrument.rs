@@ -481,6 +481,10 @@ fn log_probe(console: ConsoleFamily, probe: impl FnOnce() -> Result<String>) -> 
     }
 }
 
+pub(crate) fn native_processed_directory() -> Result<PathBuf> {
+    Ok(project_dirs()?.data_local_dir().join("processed"))
+}
+
 pub(crate) fn native_acquisition_directory() -> Result<PathBuf> {
     Ok(project_dirs()?.data_local_dir().join("inova-data"))
 }

@@ -67,11 +67,11 @@ impl DataIdentity {
 pub struct Header {
     pub blocks: u64,
     pub traces_per_block: u64,
-    elements: u64,
+    pub(crate) elements: u64,
     element_bytes: u64,
-    trace_bytes: u64,
+    pub(crate) trace_bytes: u64,
     block_bytes: u64,
-    headers_per_block: u64,
+    pub(crate) headers_per_block: u64,
     pub status: u16,
 }
 
@@ -80,6 +80,7 @@ pub struct Trace {
     pub complex: bool,
     pub transients: i32,
     pub scale: i16,
+    pub(crate) acquired_lp: f32,
 }
 
 impl Trace {
@@ -265,6 +266,7 @@ impl Dataset {
             complex,
             transients,
             scale,
+            acquired_lp: f32::from_be_bytes(block[12..16].try_into().unwrap()),
         })
     }
 }
@@ -1287,6 +1289,7 @@ mod tests {
             complex: true,
             transients: 1,
             scale: 0,
+            acquired_lp: 0.0,
         };
         let bins = transform(&trace).unwrap();
         let peak = bins
