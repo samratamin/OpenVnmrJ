@@ -124,6 +124,14 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
+        if params.text("seqfil") == Some("onepulxyr") {
+            for name in ["chHtppm", "chHspinal"] {
+                if params.text(name) != Some("dec2") {
+                    bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, "dec2")))?;
+                }
+            }
+            params = Parameters::load_bytes(&bytes)?;
+        }
         if params.text("rfchannel") == Some("123")
             && matches!(
                 params.text("seqfil"),
@@ -258,10 +266,12 @@ impl Program {
             "400-MR observe and decoupler nuclei do not match the supported RF profile for this sequence"
         );
         let count = sequence.count();
+        let receivers = if startup.is_paired() { 2 } else { 1 };
+        let archive_blocks = count * u32::from(receivers);
         let phases = sequence.phases();
-        if count > 1 || sequence.solid_indirect_timing().is_some() {
+        if count > 1 || startup.is_paired() || sequence.solid_indirect_timing().is_some() {
             let array = [
-                ("arraydim", f64::from(count)),
+                ("arraydim", f64::from(archive_blocks)),
                 ("acqcycles", f64::from(count)),
             ];
             let indirect = sequence
@@ -293,6 +303,9 @@ impl Program {
             );
         }
         let scan = Scan::from_parameters(&params)?;
+        if startup.is_paired() {
+            Self::validate_paired_layout(&params, archive_blocks, scan.nt, 4)?;
+        }
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
         if sequence.checks_cosy_thermal_load() {
@@ -338,8 +351,12 @@ impl Program {
         let mut controllers = BTreeMap::new();
         let mut used = 0;
         let third_rf = (startup.channels.len() == 3).then_some("rf3");
-        for node in CONTROLLERS.into_iter().chain(third_rf) {
-            let mut records = vec![low_core.clone(), startup.initialize(node, scan, count)?];
+        let second_ddr = startup.is_paired().then_some("ddr2");
+        for node in CONTROLLERS.into_iter().chain(third_rf).chain(second_ddr) {
+            let mut records = vec![
+                low_core.clone(),
+                startup.initialize(node, scan, archive_blocks)?,
+            ];
             if let Some(index) = rf_channel(node) {
                 records.append(&mut waveforms[index]);
             }
@@ -436,8 +453,8 @@ impl Program {
             procpar: bytes,
             points: startup.points,
             width: 4,
-            elements: count,
-            receivers: 1,
+            elements: archive_blocks,
+            receivers,
             scans: scan.nt,
             traces: startup.receiver.traces,
             receiver_mode: 0x00c9,
@@ -500,7 +517,14 @@ fn scan_words(
     let rf = match node {
         "rf1" => Some((&startup.channels[0], 0x0802_9000)),
         "rf2" => Some((&startup.channels[1], 0x0802_8000)),
-        "rf3" => Some((&startup.channels[2], 0x0802_8000)),
+        "rf3" => Some((
+            &startup.channels[2],
+            if startup.is_paired() {
+                0x0802_9000
+            } else {
+                0x0802_8000
+            },
+        )),
         _ => None,
     };
     if node != "lock1" {
@@ -577,9 +601,9 @@ fn scan_words(
         } else {
             0x206
         },
-        2,
+        if startup.is_paired() { 6 } else { 2 },
         active,
-        0,
+        if startup.is_paired() { 2 } else { 0 },
     ]);
     if number < count {
         fifo.code.push(NEXTCODESET);

@@ -32,6 +32,7 @@ const RF_REGISTER_DEFAULTS: [u32; 3] = [0x1800_ffff, 0x1400_0000, 0x1000_0000];
 pub(super) struct Startup {
     pub points: u32,
     pub receiver: Receiver,
+    second_receiver: Option<Receiver>,
     pub pad: u64,
     pub channels: Vec<Rf>,
     pub(super) system: Parameters,
@@ -42,6 +43,7 @@ pub(super) struct Startup {
     lock_interlock: u32,
     probe_interlock: u32,
     gain: u32,
+    second_gain: u32,
     shared_rf: bool,
     pub rectangular_gradient: bool,
     pub mas_spinner: bool,
@@ -66,6 +68,23 @@ impl Startup {
             params.text("seqfil"),
             Some("trapdorycpx" | "decorcptan2d" | "dcptan")
         );
+        let dual_sequence = params.text("seqfil") == Some("onepulxyr");
+        let paired = dual_sequence
+            && console_id == ConsoleId::Mr
+            && rf == Some(3.0)
+            && receivers == Some(2.0)
+            && params.text("rfchannel") == Some("132")
+            && params.text("rcvrs") == Some("yy")
+            && params.text("tn") == Some("C13")
+            && params.text("dn") == Some("N15")
+            && params.text("dn2") == Some("H1")
+            && params
+                .text("dm2")
+                .is_some_and(|flags| flags.bytes().all(|flag| flag == b'n'));
+        ensure!(
+            !dual_sequence || paired,
+            "400-MR onepulxyr requires receivers on RF1 C13 and RF3 N15, with proton decoupling on RF2"
+        );
         let third_channel_solids = matches!(
             params.text("seqfil"),
             Some("trapdorycpx" | "onepuldec2" | "tancpxdec2" | "decorcptan2d" | "dcptan")
@@ -84,8 +103,8 @@ impl Startup {
             number.map_or_else(|| "missing or invalid".into(), |value| value.to_string())
         };
         ensure!(
-            (rf == Some(2.0) || third) && receivers == Some(1.0),
-            "400-MR conpar at {} has numrfch={} and numrcvrs={}. Use a supported two-transmitter profile or a validated three-transmitter sequence with one receiver.",
+            paired || (rf == Some(2.0) || third) && receivers == Some(1.0),
+            "400-MR conpar at {} has numrfch={} and numrcvrs={}. Use a supported two-transmitter profile or a validated three-transmitter receiver route.",
             conpar.display(),
             display_setting(rf),
             display_setting(receivers)
@@ -99,14 +118,17 @@ impl Startup {
             system: &system,
             globals: site_globals,
         };
-        if third {
+        if third || paired {
             ensure!(
-                site.text("rcvrstype")
-                    .is_none_or(|value| value.starts_with('s'))
-                    && site
-                        .text("imgwlock")
-                        .is_none_or(|value| !value.is_empty() && !value.starts_with('y')),
-                "Three-transmitter 400-MR requires the standard receiver type and lock route"
+                (if paired {
+                    site.text("rcvrstype") == Some("m")
+                } else {
+                    site.text("rcvrstype")
+                        .is_none_or(|value| value.starts_with('s'))
+                }) && site
+                    .text("imgwlock")
+                    .is_none_or(|value| !value.is_empty() && !value.starts_with('y')),
+                "Three-transmitter 400-MR requires the standard receiver type for its route and the standard lock route"
             );
             ensure!(
                 ["presig", "hblock"].into_iter().all(|name| params
@@ -147,9 +169,9 @@ impl Startup {
                 "vnmrs" | "dd2" | "vnmrs dd2" | "vnmrs/dd2" | "vnmrsdd2"
             ),
         };
-        let transmitter_codes = if third { "ddd" } else { "dd" };
-        let amplifier_codes = if third { "aaa" } else { "aa" };
-        let synthesizers = if third { 3 } else { 2 };
+        let transmitter_codes = if third || paired { "ddd" } else { "dd" };
+        let amplifier_codes = if third || paired { "aaa" } else { "aa" };
+        let synthesizers = if third || paired { 3 } else { 2 };
         ensure!(
             family_matches
                 && system.number("h1freq") == Some(400.0)
@@ -161,12 +183,13 @@ impl Startup {
                     .values("ptsval")
                     .is_some_and(|values| values.len() >= synthesizers
                         && values[..synthesizers].iter().all(|value| value == "600")),
-            "Native console ID {} requires matching conpar, the supported RF topology, one DDR and the standard z-only PFG",
+            "Native console ID {} requires matching conpar, the supported RF and DDR topology and the standard z-only PFG",
             console_id as i16
         );
         ensure!(
-            (third || params.text("rfchannel").is_none_or(|v| v == "12"))
-                && params.text("rcvrs").is_none_or(|v| v == "y")
+            (paired
+                || (third || params.text("rfchannel").is_none_or(|v| v == "12"))
+                    && params.text("rcvrs").is_none_or(|v| v == "y"))
                 && params.text("il").is_none_or(|v| v == "n")
                 && params
                     .text("hs")
@@ -187,7 +210,7 @@ impl Startup {
                 .all(|name| params.number(name).unwrap_or_default() == 0.0)
                 && (!params.is_active("spin") || params.number("spin") == Some(0.0))
                 && site.number("loc").unwrap_or_default() == 0.0,
-            "400-MR startup supports fresh, float, single-receiver data with no shim, sample, spin or interleave changes"
+            "400-MR startup supports fresh float data with no shim, sample, spin or interleave changes"
         );
         ensure!(
             site.text("blankmode").is_none_or(|mode| mode != "u")
@@ -231,21 +254,40 @@ impl Startup {
         let observe = params.text("tn").context("Missing observe nucleus tn")?;
         let decouple = params.text("dn").context("Missing decoupler nucleus dn")?;
         ensure!(
-            matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1"))
+            paired
+                || matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1"))
                 || quadrupolar && decouple == "H1" && quadrupolar_frequency(observe).is_some()
                 || super::solids::inverse_trapdor(params),
             "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
         );
-        let mut channels = vec![
-            Rf::read(params, &site, 0, observe, console_id)?,
-            Rf::read(params, &site, 1, decouple, console_id)?,
-        ];
-        if third {
-            channels.push(Rf::read(params, &site, 2, "N15", console_id)?);
-        }
+        let channels = if paired {
+            vec![
+                Rf::read(params, &site, 0, 0, "C13", true, console_id)?,
+                Rf::read(params, &site, 1, 2, "H1", false, console_id)?,
+                Rf::read(params, &site, 2, 1, "N15", true, console_id)?,
+            ]
+        } else {
+            let mut channels = vec![
+                Rf::read(params, &site, 0, 0, observe, true, console_id)?,
+                Rf::read(params, &site, 1, 1, decouple, false, console_id)?,
+            ];
+            if third {
+                channels.push(Rf::read(params, &site, 2, 2, "N15", false, console_id)?);
+            }
+            channels
+        };
         let shared_rf = channels[1].high_amp;
         let gain = integral(params, "gain", 0, 60)?;
         ensure!(gain.is_multiple_of(2), "400-MR receiver gain must be even");
+        let second_gain = if paired && params.is_active("gain2") {
+            integral(params, "gain2", 0, 60)?
+        } else {
+            gain
+        };
+        ensure!(
+            second_gain.is_multiple_of(2),
+            "400-MR second receiver gain must be even"
+        );
         let pad = if params.is_active("pad") {
             delay_ticks(bounded(params, "pad", 0.0, 600.0)?)
         } else {
@@ -327,10 +369,14 @@ impl Startup {
             spinner,
         ];
         let lock = site.lock(runtime, params)?;
-        let receiver = Receiver::read(params, &site, points, custom_adc)?;
+        let receiver = Receiver::read(params, &site, points, custom_adc, 0, paired)?;
+        let second_receiver = paired
+            .then(|| Receiver::read(params, &site, points, custom_adc, 1, true))
+            .transpose()?;
         Ok(Self {
             points,
             receiver,
+            second_receiver,
             pad,
             channels,
             lock,
@@ -340,6 +386,7 @@ impl Startup {
             lock_interlock,
             probe_interlock,
             gain,
+            second_gain,
             shared_rf,
             mas_spinner: spinner == 3,
             rectangular_gradient: site.text("gradientdisable").is_none_or(|v| v != "y")
@@ -356,7 +403,9 @@ impl Startup {
         };
         fifo.code.extend([FRTINIT, 0, 76]);
         if node == "master1" {
-            let controllers = if self.channels.len() == 3 {
+            let controllers = if self.is_paired() {
+                b"rf1 rf2 rf3 ddr1 ddr2 pfg1 \0".as_slice()
+            } else if self.channels.len() == 3 {
                 b"rf1 rf2 rf3 ddr1 pfg1 \0\0".as_slice()
             } else {
                 b"rf1 rf2 ddr1 pfg1 \0\0".as_slice()
@@ -403,21 +452,41 @@ impl Startup {
         }
         match node {
             "master1" => {
-                // Single standard receiver via TR_INTERCONNECT::packOutputBuffer.
-                fifo.code.extend([
-                    0xacd0_0193,
-                    (self.gain << 16) | 10,
-                    0x1011,
-                    0x1800 | (self.gain / 2),
-                    0x2000,
-                    0x2800,
-                    0x3000,
-                    0x4000,
-                    0x5800,
-                    0x6000,
-                    0x7000,
-                    0x0800_1000,
-                ]);
+                // MasterController::setRTGain and TR_INTERCONNECT::packOutputBuffer.
+                if self.is_paired() {
+                    fifo.code.extend([
+                        0xacd0_0193,
+                        (self.gain << 16) | 13,
+                        0x1055,
+                        0x1800 | (self.gain / 2),
+                        0x2040 | (self.second_gain / 2),
+                        0x2800,
+                        0x3000,
+                        0x4000,
+                        0x5800,
+                        0x6000,
+                        0x7000,
+                        0x0800_1000,
+                        0x0800_1800,
+                        0x0800_2000,
+                        0x0800_5800,
+                    ]);
+                } else {
+                    fifo.code.extend([
+                        0xacd0_0193,
+                        (self.gain << 16) | 10,
+                        0x1011,
+                        0x1800 | (self.gain / 2),
+                        0x2000,
+                        0x2800,
+                        0x3000,
+                        0x4000,
+                        0x5800,
+                        0x6000,
+                        0x7000,
+                        0x0800_1000,
+                    ]);
+                }
                 fifo.code.extend([
                     DLOAD,
                     6,
@@ -461,9 +530,10 @@ impl Startup {
                 0,
                 0x0001_0000,
             ]),
-            "ddr1" => self
-                .receiver
-                .initialize(scan, self.points, elements, &mut fifo),
+            "ddr1" | "ddr2" => {
+                self.receiver_for(node)
+                    .initialize(scan, self.points, elements, &mut fifo)
+            }
             "lock1" => {}
             _ => bail!("Unsupported 400-MR controller {node}"),
         }
@@ -510,6 +580,28 @@ impl Startup {
         } else {
             0
         }
+    }
+
+    pub(super) fn receiver_for(&self, node: &str) -> &Receiver {
+        if node == "ddr2" {
+            self.second_receiver
+                .as_ref()
+                .expect("Validated second DDR route")
+        } else {
+            &self.receiver
+        }
+    }
+
+    pub(super) fn coarse_parameters(&self) -> [&'static str; 3] {
+        if self.is_paired() {
+            ["tpwr", "dpwr2", "dpwr"]
+        } else {
+            ["tpwr", "dpwr", "dpwr2"]
+        }
+    }
+
+    pub(super) fn is_paired(&self) -> bool {
+        self.second_receiver.is_some()
     }
 
     pub fn is_shared_rf(&self) -> bool {
@@ -658,11 +750,12 @@ impl Rf {
         params: &Parameters,
         site: &Site<'_>,
         index: usize,
+        logical: usize,
         nucleus: &str,
+        observe: bool,
         console_id: ConsoleId,
     ) -> Result<Self> {
-        let observe = index == 0;
-        let [freq, offset, power, fine, legacy_fine, tune] = match index {
+        let [freq, offset, power, fine, legacy_fine, tune] = match logical {
             0 => ["sfrq", "tof", "tpwr", "tpwrf", "tpwrm", "tupwr"],
             1 => ["dfrq", "dof", "dpwr", "dpwrf", "dpwrm", "dutupwr"],
             _ => ["dfrq2", "dof2", "dpwr2", "dpwrf2", "dpwrm2", "dpwrt2"],
@@ -1009,7 +1102,14 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    fn read(params: &Parameters, site: &Site<'_>, points: u32, custom_adc: bool) -> Result<Self> {
+    fn read(
+        params: &Parameters,
+        site: &Site<'_>,
+        points: u32,
+        custom_adc: bool,
+        board: usize,
+        paired: bool,
+    ) -> Result<Self> {
         let explicit_recovery = params
             .text("seqfil")
             .is_some_and(super::solid_windows::uses_raw_receiver)
@@ -1088,7 +1188,22 @@ impl Receiver {
             (expected + acquired % expected, expected)
         };
         let rcvr = |name, min: f64, max: f64, default| -> Result<f64> {
-            let value = site.number(name).unwrap_or(default);
+            let value = if paired {
+                let tree = if site.globals.values(name).is_some() {
+                    site.globals
+                } else {
+                    site.system
+                };
+                tree.values(name)
+                    .filter(|_| tree.is_active(name))
+                    .and_then(|values| values.get(board))
+                    .map(|value| value.parse::<f64>())
+                    .transpose()
+                    .with_context(|| format!("Invalid 400-MR receiver correction {name}"))?
+            } else {
+                site.number(name)
+            }
+            .unwrap_or(default);
             ensure!(
                 (min..=max).contains(&value),
                 "400-MR receiver correction {name} is out of range"

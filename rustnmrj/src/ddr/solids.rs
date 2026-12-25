@@ -75,6 +75,8 @@ mod lgcp;
 mod masapt;
 #[path = "solids/moist.rs"]
 mod moist;
+#[path = "solids/onepulxyr.rs"]
+mod onepulxyr;
 #[path = "solids/pboxpulse.rs"]
 mod pboxpulse;
 pub(super) use pboxpulse::PboxOnepul;
@@ -444,6 +446,7 @@ pub(super) struct Onepul {
     third_decoupling: Option<AcquisitionDecoupling>,
     decor: Option<decorcptan2d::Decor>,
     double_contact: Option<dcptan::DoubleContact>,
+    dual_pulse: Option<onepulxyr::DualPulse>,
     spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
@@ -801,6 +804,10 @@ impl Onepul {
                         .and_then(super::startup::quadrupolar_frequency)
                         .is_some())
                 && params.text("dn") == Some("H1")
+                || (sequence == Some("onepulxyr")
+                    && params.text("tn") == Some("C13")
+                    && params.text("dn") == Some("N15")
+                    && params.text("dn2") == Some("H1"))
                 || inverse_trapdor(params)
                 || proton_homodecoupling(params)
                 || (sequence.is_some_and(|name| TUNING_NAMES.contains(&name))
@@ -842,6 +849,9 @@ impl Onepul {
         );
         let double_contact = (sequence == Some("dcptan"))
             .then(|| dcptan::DoubleContact::read(params))
+            .transpose()?;
+        let dual_pulse = (sequence == Some("onepulxyr"))
+            .then(|| onepulxyr::DualPulse::read(params))
             .transpose()?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
         let tuning = sequence
@@ -955,6 +965,7 @@ impl Onepul {
             || masapt.is_some()
             || trapdor.is_some()
             || double_contact.is_some()
+            || dual_pulse.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -1023,6 +1034,8 @@ impl Onepul {
             (0, 0.0)
         } else if let Some(contact) = &double_contact {
             (contact.x_yx, 0.0)
+        } else if let Some(pulse) = &dual_pulse {
+            (pulse.x_power, microseconds("pwX90", 0.05, 100.0)?)
         } else if decor.is_some() {
             (power("aXyx")?, 0.0)
         } else if cross_polarization {
@@ -1050,6 +1063,10 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(pulse) = &dual_pulse {
+            let realized = delay_ticks(observe_width).max(pulse.y_width);
+            tx = tx.max(realized as f64 / super::CLOCK);
+        }
         if let Some(decor) = &decor {
             let (_, maximum, _, _) = indirect.expect("Checked 2D timing");
             tx += (decor.excitation_ticks + decor.contact_ticks) as f64 / super::CLOCK;
@@ -1671,6 +1688,7 @@ impl Onepul {
             third_decoupling,
             decor,
             double_contact,
+            dual_pulse,
             spin,
             receiver_delay: delay_ticks(receiver_delay),
             acquisition_delay: delay_ticks(acquisition_delay),
@@ -1768,6 +1786,7 @@ impl Onepul {
     pub(super) fn uses_third_transmitter(&self) -> bool {
         self.trapdor.is_some()
             || self.double_contact.is_some()
+            || self.dual_pulse.is_some()
             || self.decor.is_some()
             || self
                 .third_decoupling
@@ -1807,6 +1826,13 @@ impl Onepul {
                     contact.y_excitation.max(contact.y_hy).max(contact.y_yx),
                     contact.y_width + contact.hy_ticks + contact.yx_ticks,
                 ),
+            ]);
+        }
+        if let Some(pulse) = &self.dual_pulse {
+            return Some([
+                (self.observe_power, self.observe_width),
+                h_acq,
+                (pulse.y_power, pulse.y_width),
             ]);
         }
         let y_acq = self
@@ -1870,7 +1896,12 @@ impl Onepul {
         };
         (self.d1
             + trigger_time
-            + self.observe_width
+            + self
+                .dual_pulse
+                .as_ref()
+                .map_or(self.observe_width, |pulse| {
+                    self.observe_width.max(pulse.y_width)
+                })
             + self.decor.as_ref().map_or(0, |decor| {
                 decor.excitation_ticks + decor.evolution + decor.contact_ticks
             })
@@ -2420,7 +2451,7 @@ impl Onepul {
         if let Some(tuning) = &self.tuning {
             return tuning.instructions(self, node, startup, index);
         }
-        let receiver = &startup.receiver;
+        let receiver = startup.receiver_for(node);
         ensure!(
             self.acquisition == receiver.acquire,
             "400-MR solids receiver timing disagrees with at"
@@ -2458,6 +2489,11 @@ impl Onepul {
         }
         if let Some(contact) = &self.double_contact {
             contact.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(pulse) = &self.dual_pulse {
+            pulse.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

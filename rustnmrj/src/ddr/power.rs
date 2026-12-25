@@ -173,7 +173,7 @@ pub(super) fn check_three_channel_solids(
     let sequence = params
         .text("seqfil")
         .context("Missing three-channel solids sequence")?;
-    for (channel, name) in ["tpwr", "dpwr", "dpwr2"].into_iter().enumerate() {
+    for (channel, name) in startup.coarse_parameters().into_iter().enumerate() {
         let number = channel + 1;
         let alarm = Alarm::from_site(globals, &startup.system, &format!("rf{number}"))?;
         let requested = params

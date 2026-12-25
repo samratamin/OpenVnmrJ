@@ -469,6 +469,40 @@ fn node_name(name: &str) -> bool {
 }
 
 impl Program {
+    fn validate_paired_layout(
+        params: &Parameters,
+        elements: u32,
+        scans: u32,
+        width: u32,
+    ) -> Result<()> {
+        ensure!(
+            params.values("nt").is_some_and(|counts| counts.len() == 1)
+                && params.values("bs").is_none_or(|sizes| sizes.len() == 1),
+            "Two-receiver DDS requires constant nt and block size"
+        );
+        let uploads = if params.is_active("bs") {
+            let block = params
+                .number("bs")
+                .filter(|&value| {
+                    (0.0..=f64::from(i32::MAX)).contains(&value) && value.fract() == 0.0
+                })
+                .context("Invalid two-receiver DDS block size")? as u32;
+            if block == 0 { 1 } else { scans.div_ceil(block) }
+        } else {
+            1
+        };
+        ensure!(
+            params.text("seqfil") == Some("onepulxyr")
+                && params.text("rfchannel") == Some("132")
+                && elements.is_multiple_of(2)
+                && u64::from(elements / 2) * u64::from(uploads) <= 64
+                && width == 4
+                && params.number("acqcycles") == Some(f64::from(elements / 2)),
+            "Two-receiver DDS requires the validated onepulxyr routing and at most 64 block uploads per receiver"
+        );
+        Ok(())
+    }
+
     fn open(folder: &Path) -> Result<Self> {
         let procpar = read(&folder.join("procpar"), 8 * 1024 * 1024)?;
         let params = Parameters::load_bytes(&procpar)?;
@@ -495,32 +529,7 @@ impl Program {
             _ => bail!("DDR procpar requires dp='y' or dp='n'"),
         };
         let receivers = if params.text("rcvrs") == Some("yy") {
-            ensure!(
-                params.values("nt").is_some_and(|counts| counts.len() == 1)
-                    && params.values("bs").is_none_or(|sizes| sizes.len() == 1),
-                "Two-receiver DDS replay requires constant nt and block size"
-            );
-            let uploads = if params.is_active("bs") {
-                let block = params
-                    .number("bs")
-                    .filter(|&value| {
-                        (0.0..=f64::from(i32::MAX)).contains(&value) && value.fract() == 0.0
-                    })
-                    .context("Invalid two-receiver DDS block size")?
-                    as u32;
-                if block == 0 { 1 } else { scans.div_ceil(block) }
-            } else {
-                1
-            };
-            ensure!(
-                params.text("seqfil") == Some("onepulxyr")
-                    && params.text("rfchannel") == Some("132")
-                    && elements.is_multiple_of(2)
-                    && u64::from(elements / 2) * u64::from(uploads) <= 64
-                    && width == 4
-                    && params.number("acqcycles") == Some(f64::from(elements / 2)),
-                "Two-receiver DDS replay requires the validated onepulxyr routing and at most 64 block uploads per receiver"
-            );
+            Self::validate_paired_layout(&params, elements, scans, width)?;
             2
         } else {
             ensure!(
@@ -2220,10 +2229,16 @@ mod tests {
     fn compare_native_dds_records(fixtures: &Path, name: &str, runtime: &Path) {
         let reference = fixtures.join(name);
         let original = Program::open(&reference).unwrap();
+        let fixture_globals = reference.join("global");
+        let globals = if fixture_globals.is_file() {
+            fixture_globals
+        } else {
+            fixtures.join("global")
+        };
         let native = Program::from_mr_site(
             &reference.join("procpar"),
             runtime,
-            &fixtures.join("global"),
+            &globals,
             &BTreeMap::new(),
             None,
         )
@@ -2396,6 +2411,105 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn native_dual_onepulxyr_matches_original_controller_records() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for name in [
+            "400mr-dual-onepulxyr.par",
+            "400mr-dual-onepulxyr-array.par",
+            "400mr-dual-onepulxyr-zero-equal-off.par",
+            "400mr-dual-onepulxyr-asymmetric.par",
+        ] {
+            eprintln!("Original dual receiver reference {name}");
+            compare_native_dds_records(&fixtures, name, &fixtures.join("sites/400mr-dual"));
+        }
+    }
+
+    #[test]
+    fn native_dual_onepulxyr_validates_phase_centers_and_upload_budget() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let reference = fixtures.join("400mr-dual-onepulxyr-array.par/procpar");
+        let runtime = fixtures.join("sites/400mr-dual");
+        for (parameter, value, message) in [
+            ("pwY90", 4.05, "pulse centering"),
+            ("nt", 132.0, "64 block uploads"),
+            ("gain2", 31.0, "gain must be even"),
+        ] {
+            let error = Program::from_mr_site(
+                &reference,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::from([(parameter.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("Invalid two-receiver settings must fail before DDS transfer");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn paired_ddr_corrections_use_the_selected_parameter_tree_and_board_index() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let source = fixtures.join("400mr-dual-onepulxyr.par/procpar");
+        let site = fixtures.join("sites/400mr-dual");
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path();
+        fs::create_dir(runtime.join("nuctables")).unwrap();
+        fs::copy(
+            site.join("nuctables/lockfreqtab"),
+            runtime.join("nuctables/lockfreqtab"),
+        )
+        .unwrap();
+
+        let mut conpar = fs::read(site.join("conpar")).unwrap();
+        conpar.extend_from_slice(b"\nrcvrp 1 1 360 -360 0 2 1 0 1 64\n2 14 18\n0\nrcvrf 1 1 50000 -50000 0 2 1 0 1 64\n2 15 25\n0\n");
+        fs::write(runtime.join("conpar"), conpar).unwrap();
+        let global = runtime.join("global");
+        let original = fs::read(fixtures.join("global")).unwrap();
+        let sample = |program: &Program, board: &str, index: usize, opcode: u32, offset: usize| {
+            let record = &program.controllers[board][index];
+            let words: Vec<_> = record
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes)
+                .collect();
+            let word = words.iter().position(|value| *value == opcode).unwrap() + offset;
+            f64::from_bits(u64::from(words[word]) << 32 | u64::from(words[word + 1]))
+        };
+        for (overlay, expected_phase) in [
+            (b"".as_slice(), [14.0, 18.0]),
+            (b"\nrcvrp 1 1 360 -360 0 2 1 0 1 64\n1 30\n0\n", [30.0, 0.0]),
+            (b"\nrcvrp 1 1 360 -360 0 2 1 0 0 64\n1 30\n0\n", [0.0, 0.0]),
+        ] {
+            let mut data = original.clone();
+            data.extend_from_slice(overlay);
+            fs::write(&global, data).unwrap();
+            let program =
+                Program::from_mr_site(&source, runtime, &global, &BTreeMap::new(), None).unwrap();
+            for (index, board) in ["ddr1", "ddr2"].into_iter().enumerate() {
+                assert_eq!(
+                    sample(&program, board, 1, 0xacd0_00d2, 17),
+                    expected_phase[index]
+                );
+                assert_eq!(
+                    sample(&program, board, 2, 0xacd0_00d4, 6),
+                    [15.0, 25.0][index]
+                );
+            }
+        }
+        let mut thermal = original;
+        thermal.extend_from_slice(b"\nrf2pcal 1 1 63 0 0.1 2 1 0 1 64\n1 2\n0\nrf2ptc 1 1 63 0 0.1 2 1 0 1 64\n1 10\n0\nrf2elimit 1 1 63 0 0.1 2 1 0 1 64\n1 0.0003\n0\n");
+        fs::write(&global, thermal).unwrap();
+        let error = Program::from_mr_site(&source, runtime, &global, &BTreeMap::new(), None)
+            .err()
+            .expect("RF2 decoupling should use its physical coarse power");
+        assert!(format!("{error:#}").contains("RF2 thermal"), "{error:#}");
     }
 
     #[test]
@@ -2845,6 +2959,38 @@ mod tests {
                 ConsoleFamily::Mr,
                 false,
                 "400mr-dual-onepulxyr-bad-key.par",
+            ),
+            (0, ConsoleFamily::Mr, false, "400mr-dual-onepulxyr.par"),
+            (
+                0,
+                ConsoleFamily::Mr,
+                false,
+                "400mr-dual-onepulxyr-array.par",
+            ),
+            (0, ConsoleFamily::Mr, true, "400mr-dual-onepulxyr-array.par"),
+            (
+                0,
+                ConsoleFamily::Mr,
+                false,
+                "400mr-dual-onepulxyr-zero-equal-off.par",
+            ),
+            (
+                0,
+                ConsoleFamily::Mr,
+                true,
+                "400mr-dual-onepulxyr-zero-equal-off.par",
+            ),
+            (
+                0,
+                ConsoleFamily::Mr,
+                false,
+                "400mr-dual-onepulxyr-asymmetric.par",
+            ),
+            (
+                0,
+                ConsoleFamily::Mr,
+                true,
+                "400mr-dual-onepulxyr-asymmetric.par",
             ),
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
@@ -3454,6 +3600,12 @@ mod tests {
             let abort_before_fid = abort
                 && !abort_mid_block
                 && (solid_elements == Some(1)
+                    || dual
+                        && matches!(
+                            fixture_name,
+                            "400mr-dual-onepulxyr-zero-equal-off.par"
+                                | "400mr-dual-onepulxyr-asymmetric.par"
+                        )
                     || profile.is_some_and(|(_, _, _, elements)| *elements == 1)
                     || matches!(
                         fixture_name,
@@ -3659,7 +3811,9 @@ mod tests {
                 fixture_name
             });
             let third_rf = fixture_name.starts_with("400mr-rf3-");
-            let runtime = if third_rf {
+            let runtime = if dual && rust_psg {
+                fixtures.join("sites/400mr-dual")
+            } else if third_rf {
                 fixtures.join("sites/400mr-rf3")
             } else if let Some((_, name, _, _)) = profile {
                 let conpar = fs::read_to_string(fixtures.join("conpar"))
@@ -3698,7 +3852,10 @@ mod tests {
                 let (points, elements) = match fixture_name {
                     "400mr-cosy.par" => (128, 3),
                     "400mr-dual-onepulxyr-array.par" => (1024, 4),
-                    "400mr-dual-onepulxyr.par" | "400mr-dual-onepulxyr-bad-key.par" => (1024, 2),
+                    "400mr-dual-onepulxyr.par"
+                    | "400mr-dual-onepulxyr-bad-key.par"
+                    | "400mr-dual-onepulxyr-zero-equal-off.par"
+                    | "400mr-dual-onepulxyr-asymmetric.par" => (1024, 2),
                     "400mr-cosy-five.par" => (1024, 5),
                     "400mr-cosy-streaming.par" => (1024, 70),
                     "400mr-dqcosy.par" => (1024, 4),
@@ -3833,8 +3990,13 @@ mod tests {
             let request_abort = canceled.clone();
             // Production compiles C before opening DDS sockets. Keep that
             // order here too because the in-process peer shares the host's sockets.
-            let globals =
-                fixture_globals(fixture_name, &fixtures.join("global"), destination.path());
+            let archive_global = source.join("global");
+            let global_base = if archive_global.is_file() {
+                archive_global
+            } else {
+                fixtures.join("global")
+            };
+            let globals = fixture_globals(fixture_name, &global_base, destination.path());
             let custom = external_c.then(|| {
                 Program::from_mr_site(
                     &source.join("procpar"),
@@ -4214,7 +4376,13 @@ mod tests {
                             }
                         }
                     }
-                    if dual && ready && ready2 && running && complete.len() == nodes.len() && !sent
+                    if dual
+                        && ready
+                        && ready2
+                        && running
+                        && complete.len() == nodes.len()
+                        && !sent
+                        && !abort_before_fid
                     {
                         let receiver = second_data.as_ref().unwrap();
                         if !bad_key {

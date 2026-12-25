@@ -56,6 +56,7 @@ pub(super) enum Sequence {
     JResolved(JResolved),
     Onepul,
     Trapdor(Vec<f64>),
+    OnepulXyr(Vec<f64>),
     PboxOnepul(Vec<solids::PboxOnepul>),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery {
@@ -960,7 +961,26 @@ impl Sequence {
             Some("zTOCSY" | "ztocsy") => Ok(Self::Tocsy(Tocsy::read(params, true)?)),
             Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
-            Some(name @ ("hetcorlgcp2dxyr" | "onepulxyr" | "tancpxyr")) => {
+            Some("onepulxyr") => {
+                let values = params.values("aX90").context("Missing onepulxyr aX90")?;
+                let array = params.text("array").unwrap_or_default();
+                ensure!(
+                    params.number("ni").unwrap_or_default() <= 1.0
+                        && ((array.is_empty() && values.len() == 1)
+                            || (array == "aX90" && (2..=64).contains(&values.len()))),
+                    "Native onepulxyr accepts a single experiment or a single aX90 array"
+                );
+                let powers = values
+                    .iter()
+                    .map(|value| {
+                        let power: f64 = value.parse().context("Invalid onepulxyr aX90")?;
+                        ensure!((0.0..=4095.0).contains(&power), "Invalid onepulxyr aX90");
+                        Ok(power)
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Self::OnepulXyr(powers))
+            }
+            Some(name @ ("hetcorlgcp2dxyr" | "tancpxyr")) => {
                 anyhow::bail!(
                     "Stock {name} requires a third RF transmitter and supports simultaneous acquisition with two receivers. The 400-MR profile provides two transmitters and one receiver."
                 )
@@ -1022,6 +1042,7 @@ impl Sequence {
             self,
             Self::Onepul
                 | Self::Trapdor(_)
+                | Self::OnepulXyr(_)
                 | Self::PboxOnepul(_)
                 | Self::SolidIndirect(..)
                 | Self::SolidRecovery { .. }
@@ -1047,7 +1068,7 @@ impl Sequence {
             Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
-            Self::Trapdor(powers) => powers.len() as u32,
+            Self::Trapdor(powers) | Self::OnepulXyr(powers) => powers.len() as u32,
             Self::PboxOnepul(elements) => elements.len() as u32,
             _ => 1,
         };
@@ -1076,6 +1097,7 @@ impl Sequence {
             self,
             Self::SolidRecovery { uses_d2: false, .. }
                 | Self::Trapdor(_)
+                | Self::OnepulXyr(_)
                 | Self::PboxOnepul(_)
                 | Self::Custom(Custom {
                     plan: CustomPlan::Array(_),
@@ -1107,8 +1129,8 @@ impl Sequence {
             "Use --inspect-mr-site for 400-MR inversion recovery"
         );
         ensure!(
-            !matches!(self, Self::Trapdor(_)),
-            "Use --inspect-mr-site for 400-MR trapdorycpx"
+            !matches!(self, Self::Trapdor(_) | Self::OnepulXyr(_)),
+            "Use --inspect-mr-site for a verified 400-MR third-transmitter profile"
         );
         Ok(())
     }
@@ -1277,10 +1299,15 @@ impl Sequence {
                     solid: Some(solid),
                 });
             }
-            Self::Trapdor(powers) => {
+            Self::Trapdor(powers) | Self::OnepulXyr(powers) => {
+                let power_parameter = if matches!(self, Self::Trapdor(_)) {
+                    "aYhytrap"
+                } else {
+                    "aX90"
+                };
                 let mut selected = params.clone();
                 for power in powers {
-                    selected.set("aYhytrap", power.to_string());
+                    selected.set(power_parameter, power.to_string());
                     let solid = Onepul::read(&selected)?;
                     elements.push(Element {
                         events: Vec::new(),

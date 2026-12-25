@@ -2641,10 +2641,7 @@ mod tests {
 
         for (experiment, diagnostic) in [
             ("400mr-rf3-dcptan-tppm.par", "three-transmitter"),
-            (
-                "400mr-dual-onepulxyr.par",
-                "simultaneous acquisition with two receivers",
-            ),
+            ("400mr-dual-onepulxyr.par", "receiver"),
         ] {
             let source = fixture(experiment).join("procpar");
             let error = Program::from_mr_site(

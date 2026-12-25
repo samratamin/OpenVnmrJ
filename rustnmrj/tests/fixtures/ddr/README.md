@@ -5,6 +5,9 @@ with the synthetic VARDDS setup `rcvrstype='m'`, `rcvrs='yy'`, and
 `rfchannel='132'`. Each programmed cycle produces two archive blocks. The
 loopback peer can send DDR2 first, include a block-size update, abort with an
 unpaired upload, or send a key that disagrees with the discovered writer.
+The native compiler is compared with the original scalar, array, unequal
+gain and timing, and zero-X/RF2-off programs. The paired site records are
+synthetic calibration fixtures for the offline simulator.
 
 `400mr-hostforceinit.par` captures a custom C PSG compiled by original NVPSG.
 It exercises `F_initval` with positive and negative fractional operands, a

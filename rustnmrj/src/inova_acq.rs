@@ -1374,9 +1374,24 @@ mod tests {
         if scenario == Scenario::DownloadError {
             send_alert(&mut exp_out, 15, 201);
             after_first.send(()).unwrap();
-            let terminal = fixed::<12>(&mut down_in);
+            // The notice travels on channel 1 while A-codes travel on
+            // channel 3. Allow any ordered buffers already in flight when
+            // the fragmented notice becomes readable on the client.
+            let mut terminal = fixed::<12>(&mut down_in);
+            let mut sent = 0;
+            for code in [FIRST_CODE, SECOND_CODE] {
+                if terminal != code {
+                    break;
+                }
+                sent += 1;
+                terminal = fixed::<12>(&mut down_in);
+            }
             assert_eq!(&terminal[..4], &ACODE_STATUS.to_be_bytes());
-            assert_eq!(&terminal[4..8], &DOWNLOAD_ABORTED.to_be_bytes());
+            let status = word(&terminal, 4, Endian::Big).unwrap();
+            assert!(
+                status == DOWNLOAD_ABORTED || sent == 2 && status == DOWNLOAD_COMPLETE,
+                "unexpected terminal {status} after {sent} A-code buffers"
+            );
             send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 201, 0]);
             assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
             return;
