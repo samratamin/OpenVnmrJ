@@ -79,7 +79,15 @@ impl Axis {
         let Some([low, high]) = range else {
             return 0..points;
         };
+        if points < 2 {
+            return 0..points;
+        }
         let first = self.at(0, points);
+        let low = low.max(self.at(points - 1, points));
+        let high = high.min(first);
+        if low > high {
+            return 0..0;
+        }
         let width = first - self.at(1, points);
         let start = (((first - high) / width + 0.01) as usize).min(points.saturating_sub(5));
         let count = ((high - low) / width + 0.01) as usize;
@@ -277,6 +285,18 @@ mod tests {
     use super::*;
     use crate::fid::{self, Dataset};
     use std::path::Path;
+
+    #[test]
+    fn drift_window_excludes_plot_padding_and_handles_panning_outside_the_data() {
+        let axis = Axis::Spectrum {
+            sweep: 100.0,
+            offset: 0.0,
+            divisor: 1.0,
+        };
+        assert_eq!(axis.spectral_window(100, Some([64.0, 120.0])), 0..37);
+        assert_eq!(axis.spectral_window(100, Some([-10.0, 120.0])), 0..100);
+        assert_eq!(axis.spectral_window(100, Some([120.0, 180.0])), 0..0);
+    }
 
     #[test]
     fn direct_spectral_drift_matches_openvnmrj() {

@@ -1257,7 +1257,7 @@ impl App {
                 let range = Axis::for_trace(view, Domain::Spectrum).spectral_window(
                     spectrum.len(),
                     if self.domain == Domain::Spectrum {
-                        self.curve.x_range
+                        self.curve.x_range.or(self.curve.drawn_bounds_x)
                     } else {
                         self.other_domain_range
                     },
