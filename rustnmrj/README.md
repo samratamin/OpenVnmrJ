@@ -318,6 +318,8 @@ in the new acquisition's parameter copy.
   pulse widths and the saved acquisition windows.
   `hssmall` preserves the eight-pulse small-angle diagnostic and the
   signed phase offsets used during windowed acquisition.
+  `pisema2d` preserves the two simultaneous FSLG spinlocks, the
+  proton tilt, and programmed or continuous-wave decoupling during readout.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

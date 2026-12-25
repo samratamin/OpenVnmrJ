@@ -38,6 +38,8 @@ mod exsy;
 mod hetcor;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
+#[path = "solids/pisema.rs"]
+mod pisema;
 pub(super) use hetcor::Fslg;
 use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
 #[path = "solids/idref.rs"]
@@ -356,6 +358,11 @@ pub(super) const PARAMETERS: &[&str] = &[
     "nHdumbo",
     "phHdumbo",
     "aHpmlg",
+    "aXfslg",
+    "pwXfslg",
+    "nXfslg",
+    "ofXfslg",
+    "ofdXfslg",
     "pwHpmlg",
     "ofHpmlg",
     "nHpmlg",
@@ -411,6 +418,7 @@ pub(super) struct Onepul {
     transfer: Option<transfers::Transfer>,
     recoupling: Option<recoupling::Recoupling>,
     super2d: Option<super2d::Super>,
+    pisema: Option<pisema::Pisema>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
 }
@@ -547,6 +555,7 @@ pub(super) struct IndirectAssets {
     lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
     recoupling_programs: Option<Arc<RecouplingPrograms>>,
     super2d: Option<Arc<super2d::Settings>>,
+    pisema: Option<Arc<pisema::Settings>>,
 }
 
 impl IndirectAssets {
@@ -560,6 +569,9 @@ impl IndirectAssets {
                 .transpose()?,
             lg_programs: lg_programs(params, maximum)?,
             recoupling_programs: recoupling_programs(params)?,
+            pisema: (params.text("seqfil") == Some("pisema2d"))
+                .then(|| pisema::Settings::read(params).map(Arc::new))
+                .transpose()?,
             super2d: (params.text("seqfil") == Some("super2d"))
                 .then(|| super2d::Settings::read(params).map(Arc::new))
                 .transpose()?,
@@ -617,6 +629,7 @@ impl Onepul {
             lg_programs,
             recoupling_programs,
             super2d: super_settings,
+            pisema: pisema_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -680,6 +693,7 @@ impl Onepul {
             || transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
+            || pisema_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
             || interrupted
@@ -698,6 +712,7 @@ impl Onepul {
         let cross_polarization = transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
+            || pisema_settings.is_some()
             || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
             || matches!(
@@ -928,10 +943,15 @@ impl Onepul {
         let mut transfer = None;
         let mut recoupling = None;
         let mut super2d = None;
+        let mut pisema = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(settings) = super_settings {
+            if let Some(settings) = pisema_settings {
+                let tilt = delay_ticks(seconds("pwHtilt", 0.05e-6, 100e-6)?);
+                tx += maximum + tilt as f64 / super::CLOCK;
+                pisema = Some(pisema::Pisema::new(settings, delay_ticks(evolution), tilt));
+            } else if let Some(settings) = super_settings {
                 let experiment = super2d::Super::new(settings, evolution, quadrature);
                 let active = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
                 tx += experiment.duty_time(maximum, active);
@@ -1243,6 +1263,7 @@ impl Onepul {
             transfer,
             recoupling,
             super2d,
+            pisema,
             rfdr,
             presto,
         })
@@ -1337,6 +1358,7 @@ impl Onepul {
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.toss5.as_ref().map_or(0, toss5::Toss5::ticks)
+            + self.pisema.as_ref().map_or(0, pisema::Pisema::ticks)
             + self
                 .idref
                 .as_ref()
@@ -1434,6 +1456,9 @@ impl Onepul {
         {
             records.push(ramp.record(self.contact_pattern_id()));
         }
+        if let Some(pisema) = &self.pisema {
+            records.extend(pisema.pattern(self, node));
+        }
         if let Some(super2d) = &self.super2d {
             let base = self.contact_pattern_id()
                 + u32::from(
@@ -1490,6 +1515,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(pisema) = &self.pisema {
+            return pisema.pattern_base(self) + 2;
+        }
         if let Some(id) = self
             .quadrupolar
             .as_ref()
@@ -1712,7 +1740,9 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(super2d) = &self.super2d {
+            if let Some(pisema) = &self.pisema {
+                pisema.emit(self, contact, &mut fifo, node, receive)?;
+            } else if let Some(super2d) = &self.super2d {
                 super2d.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(rfdr) = &self.rfdr {
                 rfdr.emit(self, contact, &mut fifo, node, receive)?;

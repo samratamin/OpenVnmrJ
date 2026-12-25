@@ -326,3 +326,5 @@ capacity reply and requires the host to retry the query before download.
   and continuous-wave decoupling with the original two-channel branch.
 - The HSSMALL cases compare the eight-pulse receiver loop with
   positive and negative fine-phase settings.
+- The PISEMA 2D cases compare the simultaneous carbon and proton FSLG
+  patterns, powered proton tilt, and TPPM or CW readout over six traces.
