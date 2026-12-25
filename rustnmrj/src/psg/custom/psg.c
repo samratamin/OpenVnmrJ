@@ -39,6 +39,11 @@ HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("fslg_start") void psg_fslg_start(int channel, int axis);
 HOST("sweep_start") void psg_sweep_start(int channel, const char *name);
+HOST("offset_pulse_start") void psg_offset_pulse_start(int channel, const char *name, int record,
+                                                        double width, double offset, double phase,
+                                                        double remainder);
+HOST("offset_pulse_phase") double psg_offset_pulse_phase(double width, double offset, double phase,
+                                                         double remainder);
 HOST("homonuclear_duration") double psg_homonuclear_duration(void);
 HOST("homonuclear_start") void psg_homonuclear_start(int channel);
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
@@ -797,6 +802,70 @@ void _mpseqoff(MPSEQ seq)
     }
 }
 
+static void shape_parameter(char *target, const char *prefix, const char *name)
+{
+    strcpy(target, prefix);
+    int write_at = (int)strlen(prefix);
+    for (int i = 0; name[i]; ++i) {
+        if (name[i] >= 'A' && name[i] <= 'Z')
+            target[write_at++] = name[i];
+    }
+    for (int i = 0; name[i]; ++i) {
+        char ch = name[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            target[write_at++] = ch;
+        else if (ch < 'A' || ch > 'Z')
+            psg_abort("Invalid 400-MR Solidspack pulse name");
+    }
+    target[write_at] = '\0';
+}
+
+SHAPE update_shape(SHAPE pulse, double phase, double remainder, int record)
+{
+    if (!pulse.pars.constant_amplitude || pulse.pars.nelem != 1 ||
+        pulse.pars.n90 != 16 || record < 0 || record > 255)
+        psg_abort("400-MR update_shape requires a constant-amplitude getpulse waveform");
+    pulse.pars.initial_phase = phase;
+    pulse.pars.initial_remainder = remainder;
+    pulse.pars.t = roundoff(pulse.pars.t, 16.0 * 12.5e-9);
+    pulse.pars.phAccum = psg_offset_pulse_phase(pulse.pars.t, pulse.pars.of, phase, remainder);
+    pulse.pars.phInt = 0.0;
+    pulse.pars.nRec = record;
+    pulse.pars.calc = 1;
+    return pulse;
+}
+
+SHAPE getpulse(const char *name, double phase, double remainder, int record, int calculate)
+{
+    if (strlen(name) < 2 || strlen(name) >= MAXSTR || record < 0 || record > 255 ||
+        (calculate != 0 && calculate != 1))
+        psg_abort("Invalid 400-MR getpulse name or generation arguments");
+    SHAPE pulse = {0};
+    strcpy(pulse.pars.seqName, name);
+    pulse.pars.n90 = 16;
+    pulse.pars.nelem = 1;
+    pulse.pars.nRec = record;
+    pulse.pars.constant_amplitude = 1;
+    pulse.pars.phAccum = phase;
+    pulse.pars.phInt = remainder;
+
+    char parameter[MAXSTR + 2], channel[MAXSTR];
+    shape_parameter(parameter, "ch", name);
+    getstr(parameter, channel);
+    if (strcmp(channel, "obs") && strcmp(channel, "dec"))
+        psg_abort("400-MR getpulse needs a saved obs or dec channel");
+    strcpy(pulse.pars.ch, channel);
+    shape_parameter(parameter, "pw", name);
+    pulse.pars.t = roundoff(getval(parameter), 16.0 * 12.5e-9);
+    shape_parameter(parameter, "a", name);
+    pulse.pars.a = getval(parameter);
+    shape_parameter(parameter, "of", name);
+    pulse.pars.of = getval(parameter);
+    if (calculate)
+        return update_shape(pulse, phase, remainder, record);
+    return pulse;
+}
+
 static SHAPE read_sweep(const char *name, double phase, double remainder,
                         int record, int calculate, const char *suffix)
 {
@@ -856,7 +925,10 @@ SHAPE getsfspulse(const char *name, double phase, double remainder, int record, 
 void _shape(SHAPE sweep, codeint phase)
 {
     if (sweep.pars.preset1 || sweep.pars.preset2)
-        psg_abort("400-MR frequency sweep playback needs default gating presets");
+        psg_abort("400-MR shape playback needs default gating presets");
+    if (sweep.pars.constant_amplitude && (!sweep.pars.calc || sweep.pars.nelem != 1 ||
+                                          sweep.pars.n90 != 16))
+        psg_abort("400-MR getpulse needs a calculated waveform before playback");
 
     int channel;
     if (!strcmp(sweep.pars.ch, "obs")) {
@@ -875,7 +947,11 @@ void _shape(SHAPE sweep, codeint phase)
         psg_abort("400-MR frequency sweeps need obs or dec");
         return;
     }
-    psg_sweep_start(channel, sweep.pars.seqName);
+    if (sweep.pars.constant_amplitude)
+        psg_offset_pulse_start(channel, sweep.pars.seqName, sweep.pars.nRec, sweep.pars.t,
+                              sweep.pars.of, sweep.pars.initial_phase, sweep.pars.initial_remainder);
+    else
+        psg_sweep_start(channel, sweep.pars.seqName);
     delay(sweep.pars.t);
     psg_program_stop(channel);
     if (channel == 0) {

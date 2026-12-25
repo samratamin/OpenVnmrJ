@@ -17,6 +17,9 @@ mod cpmg;
 pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
+#[path = "solids/phase_pulse.rs"]
+mod phase_pulse;
+pub(crate) use phase_pulse::PhasePulse;
 #[path = "solids/gradients.rs"]
 mod gradients;
 

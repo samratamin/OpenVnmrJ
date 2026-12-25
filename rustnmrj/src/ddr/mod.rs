@@ -1,7 +1,7 @@
 // Native workstation endpoint for the DDR firmware family, including 400-MR.
 mod acquisition;
 pub(crate) use acquisition::{
-    MrExperiment, editable_parameter, homonuclear_duration, inspect as inspect_bundle,
+    MrExperiment, PhasePulse, editable_parameter, homonuclear_duration, inspect as inspect_bundle,
     inspect_mr_experiment, inspect_mr_site, quadrupolar_sequence, quadrupolar_whole_echo,
     run as acquire, run_mr_experiment,
 };

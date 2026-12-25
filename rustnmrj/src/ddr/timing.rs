@@ -24,6 +24,7 @@ mod solids;
 mod startup;
 use pattern::Patterns;
 use sequence::{Element, Event, Sequence};
+pub(crate) use solids::PhasePulse;
 
 const CONTROLLERS: [&str; 6] = ["ddr1", "lock1", "master1", "pfg1", "rf1", "rf2"];
 const TIMING_PARAMETERS: [&str; 8] = ["d1", "d2", "p1", "pw", "rof1", "rof2", "nt", "bs"];
@@ -951,6 +952,7 @@ mod tests {
             "psglib/hostoffsetdelay.c",
             "psglib/hostfslg.c",
             "psglib/hostsweep.c",
+            "psglib/hostoffset.c",
             "psglib/homodec.c",
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
@@ -1123,6 +1125,8 @@ mod tests {
                     "400mr-hostoffsetdelay.par",
                     "400mr-hostfslg.par",
                     "400mr-hostsweep.par",
+                    "400mr-hostoffset.par",
+                    "400mr-hostoffset-static.par",
                     "400mr-homodec.par",
                     "400mr-homodec-sam.par",
                     "400mr-hostsweep-offset.par",

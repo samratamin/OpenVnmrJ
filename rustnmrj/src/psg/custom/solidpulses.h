@@ -8,16 +8,21 @@
 #include "standard.h"
 
 typedef struct {
-    char seqName[13];
+    char seqName[MAXSTR];
     char ch[5];
     double t, a, of, dp[2];
-    int n90, nelem, preset1, preset2;
+    double phAccum, phInt;
+    int n90, nelem, preset1, preset2, nRec, calc;
+    double initial_phase, initial_remainder;
+    int constant_amplitude;
 } SHAPEPARS;
 
 typedef struct {
     SHAPEPARS pars;
 } SHAPE;
 
+SHAPE getpulse(const char *name, double phase, double remainder, int record, int calculate);
+SHAPE update_shape(SHAPE pulse, double phase, double remainder, int record);
 SHAPE getdfspulse(const char *name, double phase, double remainder, int record, int calculate);
 SHAPE getsfspulse(const char *name, double phase, double remainder, int record, int calculate);
 void _shape(SHAPE sweep, codeint phase);

@@ -275,6 +275,8 @@ impl Program {
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "fslg_start", fslg_start)?;
         linker.func_wrap("psg", "sweep_start", sweep_start)?;
+        linker.func_wrap("psg", "offset_pulse_start", offset_pulse_start)?;
+        linker.func_wrap("psg", "offset_pulse_phase", offset_pulse_phase)?;
         linker.func_wrap("psg", "homonuclear_duration", homonuclear_duration)?;
         linker.func_wrap("psg", "homonuclear_start", homonuclear_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
@@ -995,6 +997,48 @@ fn homonuclear_duration(caller: Caller<'_, State<'_>>) -> Result<f64, Error> {
 fn homonuclear_start(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
     let channel = checked_channel(channel)?;
     caller.data_mut().emit(Event::HomonuclearStart(channel))
+}
+
+fn offset_pulse_phase(
+    _: Caller<'_, State<'_>>,
+    width: f64,
+    offset: f64,
+    phase: f64,
+    remainder: f64,
+) -> Result<f64, Error> {
+    crate::ddr::PhasePulse::new(width, offset, phase, remainder)
+        .map(|pulse| pulse.ending_phase())
+        .map_err(|error| Error::new(error.to_string()))
+}
+
+fn offset_pulse_start(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    name: i32,
+    record: i32,
+    width: f64,
+    offset: f64,
+    phase: f64,
+    remainder: f64,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    let name = read_string(&caller, name)?;
+    if !(2..=255).contains(&name.len())
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !(0..=255).contains(&record)
+    {
+        return Err(Error::new(
+            "Invalid C PSG offset pulse name or record index",
+        ));
+    }
+    let pulse = crate::ddr::PhasePulse::new(width, offset, phase, remainder)
+        .map_err(|error| Error::new(error.to_string()))?;
+    caller.data_mut().emit(Event::OffsetPulseStart {
+        channel,
+        name,
+        record: record as u32,
+        pulse,
+    })
 }
 
 fn sweep_start(mut caller: Caller<'_, State<'_>>, channel: i32, name: i32) -> Result<(), Error> {
