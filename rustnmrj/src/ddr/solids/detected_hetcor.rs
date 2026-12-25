@@ -8,6 +8,9 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
+#[path = "detected_inept.rs"]
+mod detected_inept;
+use detected_inept::Inept;
 
 const AMP: [u32; 2] = [0x0802_9029, 0x0802_8028];
 const READY: [u32; 2] = [0x0803_9039, 0x0803_8038];
@@ -82,16 +85,16 @@ impl Transfer {
         node: &str,
         id: u32,
         phases: [u32; 2],
-        unpublished: usize,
+        unpublished: (usize, u32),
     ) {
         let rf = channel(node);
         for current in [1 - self.ramp_channel, self.ramp_channel] {
             if rf == Some(current) {
                 fifo.pending.push(AMP[current]);
             }
-            if current == unpublished {
+            if current == unpublished.0 {
                 fifo.flush();
-                transfers::publish(fifo, phases[current], [current as u32; 4]);
+                transfers::publish(fifo, phases[current], [unpublished.1; 4]);
             }
             if rf == Some(current) {
                 observe_phase(fifo, phases[current]);
@@ -124,9 +127,14 @@ enum Evolution {
     Decoupled(AcquisitionDecoupling),
 }
 
+enum Conversion {
+    Contact(Transfer),
+    Inept(Inept),
+}
+
 pub(super) struct Settings {
     first: Transfer,
-    second: Transfer,
+    conversion: Conversion,
     excitation: u64,
     proton_power: u32,
     carbon_width: u64,
@@ -146,7 +154,11 @@ pub(super) struct Settings {
 impl Settings {
     pub(super) fn read(params: &Parameters) -> Result<Self> {
         let first = Transfer::read(params, "HX", 0)?;
-        let second = Transfer::read(params, "XH", 1)?;
+        let conversion = if params.text("seqfil") == Some("idInept") {
+            Conversion::Inept(Inept::read(params)?)
+        } else {
+            Conversion::Contact(Transfer::read(params, "XH", 1)?)
+        };
         let evolution = if params.text("Hseq") == Some("pipulse") {
             let width = seconds(params, "pwH180", 0.05e-6, 100e-6)?;
             Evolution::Inversion {
@@ -165,10 +177,14 @@ impl Settings {
                 evolution,
                 Evolution::Decoupled(AcquisitionDecoupling::PhaseModulated(_))
             ));
-        let acquisition_id = second_id + u32::from(second.ramp.is_some());
+        let acquisition_id = second_id
+            + match &conversion {
+                Conversion::Contact(second) => u32::from(second.ramp.is_some()),
+                Conversion::Inept(inept) => inept.patterns(),
+            };
         Ok(Self {
             first,
-            second,
+            conversion,
             excitation: delay_ticks(seconds(params, "pwH90", 0.05e-6, 100e-6)?),
             proton_power: fine(number(params, "aH90", 0.0, 4095.0)?),
             carbon_width: delay_ticks(seconds(params, "pwX90", 0.05e-6, 100e-6)?),
@@ -199,10 +215,16 @@ impl Settings {
         {
             records.push(program.record(self.evolution_id));
         }
-        if let Some(ramp) = &self.second.ramp
-            && current == self.second.ramp_channel
-        {
-            records.push(ramp.record(self.second_id));
+        match &self.conversion {
+            Conversion::Contact(transfer) => {
+                if let Some(ramp) = &transfer.ramp
+                    && current == transfer.ramp_channel
+                {
+                    records.push(ramp.record(self.second_id));
+                }
+            }
+            Conversion::Inept(inept) if current == 0 => inept.records(self.second_id, records),
+            Conversion::Inept(_) => {}
         }
         if let AcquisitionDecoupling::PhaseModulated(program) = &self.acquisition
             && current == 1
@@ -240,21 +262,26 @@ impl DetectedHetcor {
             0
         };
         Self {
-            settings,
             evolution: delay_ticks(delay),
             echo_half,
             balance,
-            carbon_phase: (1 + 2 * (index % 2) + 3 * u32::from(quadrature)) % 4,
+            carbon_phase: (u32::from(matches!(settings.conversion, Conversion::Contact(_)))
+                + 2 * (index % 2)
+                + 3 * u32::from(quadrature))
+                % 4,
+            settings,
         }
     }
 
     pub(super) fn duty_times(&self, receiver: u64) -> (u64, u64) {
         let settings = &self.settings;
-        let mut active = settings.first.ticks
-            + settings.second.ticks
-            + 2 * settings.carbon_width
-            + settings.excitation;
-        let mut inactive = settings.z_filter;
+        let (conversion, conversion_idle) = match &settings.conversion {
+            Conversion::Contact(transfer) => (transfer.ticks, 0),
+            Conversion::Inept(inept) => inept.duty(),
+        };
+        let mut active =
+            settings.first.ticks + conversion + 2 * settings.carbon_width + settings.excitation;
+        let mut inactive = settings.z_filter + conversion_idle;
         let (evolution, inactive_evolution) = match settings.evolution {
             Evolution::Inversion { ticks, .. } => match self.echo_half {
                 Some(half) => (ticks, 2 * half + self.balance),
@@ -291,19 +318,34 @@ impl DetectedHetcor {
         let observe = node == "rf1";
         let decouple = node == "rf2";
         let timed = node != "lock1";
-        table(fifo, 0, &[0, 2, 1, 3]);
-        fifo.code
-            .extend([super::TASSIGN, 0, super::CTSS, super::PHASE_OPH]);
-        transfers::publish(fifo, 1, [1; 4]);
+        let inept = matches!(settings.conversion, Conversion::Inept(_));
+        let receiver_table = if inept { 11 } else { 0 };
+        let receiver_phases: &[u32] = if inept {
+            &detected_inept::RECEIVER
+        } else {
+            &[0, 2, 1, 3]
+        };
+        table(fifo, receiver_table, receiver_phases);
+        fifo.code.extend([
+            super::TASSIGN,
+            receiver_table,
+            super::CTSS,
+            super::PHASE_OPH,
+        ]);
+        let excitation = u32::from(!inept);
+        let cp1 = if inept { 1 } else { 3 };
+        let f1 = if inept { 3 } else { 4 };
+        let rotary = if inept { 4 } else { 5 };
+        transfers::publish(fifo, excitation, [excitation; 4]);
         if observe {
-            observe_phase(fifo, 1);
+            observe_phase(fifo, excitation);
         }
-        transfers::publish(fifo, 2, [0; 4]);
+        transfers::publish(fifo, 2, [u32::from(inept); 4]);
         if observe {
             fifo.pending
                 .extend([0x1c00_0000 | settings.proton_power, AMP[0]]);
             scan.probe_trigger(fifo);
-            pulse(scan, fifo, 0, 1, settings.excitation);
+            pulse(scan, fifo, 0, excitation, settings.excitation);
         } else if timed {
             if decouple {
                 observe_phase(fifo, 2);
@@ -314,21 +356,34 @@ impl DetectedHetcor {
                 fifo.delay(ticks);
             }
         }
-        settings
-            .first
-            .emit(scan, fifo, node, settings.first_id, [3, 2], 0);
+        settings.first.emit(
+            scan,
+            fifo,
+            node,
+            settings.first_id,
+            [cp1, 2],
+            (0, u32::from(inept)),
+        );
         fifo.flush();
-        transfers::publish(fifo, 4, [self.carbon_phase; 4]);
+        transfers::publish(fifo, f1, [self.carbon_phase; 4]);
         if decouple {
-            observe_phase(fifo, 4);
+            observe_phase(fifo, f1);
             fifo.pending.push(0x1c00_0000 | settings.carbon_power);
         }
-        self.evolve(scan, fifo, node);
+        self.evolve(scan, fifo, node, f1);
 
         fifo.flush();
-        table(fifo, 5, &[0, 2, 0, 2]);
+        table(
+            fifo,
+            rotary,
+            if inept {
+                &detected_inept::ROTARY
+            } else {
+                &[0, 2, 0, 2]
+            },
+        );
         if decouple {
-            observe_phase(fifo, 5);
+            observe_phase(fifo, rotary);
             fifo.pending.push(0x1c00_0000 | settings.carbon_power);
         }
         if timed {
@@ -350,38 +405,49 @@ impl DetectedHetcor {
                 fifo.delay(2 * settings.rotary);
             }
         }
-        fifo.flush();
-        transfers::publish(fifo, 7, [0, 0, 1, 1]);
-        if observe {
-            observe_phase(fifo, 7);
-            fifo.pending.push(0x1c00_0000 | settings.second.power[0]);
-        }
-        if timed {
-            fifo.delay(settings.z_filter);
-            if decouple {
-                pulse(scan, fifo, 1, 5, settings.carbon_width);
-            } else {
-                fifo.delay(settings.carbon_width);
+        match &settings.conversion {
+            Conversion::Contact(transfer) => {
+                fifo.flush();
+                transfers::publish(fifo, 7, [0, 0, 1, 1]);
+                if observe {
+                    observe_phase(fifo, 7);
+                    fifo.pending.push(0x1c00_0000 | transfer.power[0]);
+                }
+                if timed {
+                    fifo.delay(settings.z_filter);
+                    if decouple {
+                        pulse(scan, fifo, 1, 5, settings.carbon_width);
+                    } else {
+                        fifo.delay(settings.carbon_width);
+                    }
+                }
+                transfer.emit(scan, fifo, node, settings.second_id, [7, 6], (1, 1));
             }
+            Conversion::Inept(conversion) => conversion.emit(
+                scan,
+                fifo,
+                node,
+                settings.second_id,
+                settings.z_filter,
+                settings.carbon_width,
+            ),
         }
-        settings
-            .second
-            .emit(scan, fifo, node, settings.second_id, [7, 6], 1);
-
         if observe {
             scan.observe_acquire(fifo);
         } else if decouple {
             let id = settings.acquisition_id;
+            let remainder = if inept {
+                fifo.delay(scan.receiver_delay);
+                0
+            } else {
+                scan.receiver_delay
+            };
             transfers::start(&settings.acquisition, fifo, id, scan.scans);
             transfers::stop(
                 &settings.acquisition,
                 fifo,
                 id,
-                &[
-                    scan.receiver_delay,
-                    scan.acquisition_delay,
-                    scan.acquisition,
-                ],
+                &[remainder, scan.acquisition_delay, scan.acquisition],
             );
             fifo.pending.push(AMP[1]);
         } else if timed {
@@ -397,7 +463,7 @@ impl DetectedHetcor {
         Ok(())
     }
 
-    fn evolve(&self, scan: &Onepul, fifo: &mut Fifo, node: &str) {
+    fn evolve(&self, scan: &Onepul, fifo: &mut Fifo, node: &str, phase: u32) {
         let settings = &self.settings;
         if node == "lock1" {
             return;
@@ -440,7 +506,7 @@ impl DetectedHetcor {
             fifo.delay(self.evolution);
         }
         if node == "rf2" {
-            pulse(scan, fifo, 1, 4, settings.carbon_width);
+            pulse(scan, fifo, 1, phase, settings.carbon_width);
         } else {
             fifo.delay(settings.carbon_width);
         }

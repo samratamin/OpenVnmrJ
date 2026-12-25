@@ -121,7 +121,7 @@ pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
 pub(super) fn proton_homodecoupling(params: &Parameters) -> bool {
     matches!(
         params.text("seqfil"),
-        Some("ssecho1dhdec" | "hh2dhdec" | "idHetcor")
+        Some("ssecho1dhdec" | "hh2dhdec" | "idHetcor" | "idInept")
     ) && params.text("tn") == Some("H1")
         && params.text("dn") == Some("C13")
 }
@@ -656,7 +656,7 @@ impl IndirectAssets {
                 .filter(|name| OFFSET_HETCOR.contains(name))
                 .map(|name| offset_hetcor::Settings::read(params, name).map(Arc::new))
                 .transpose()?,
-            detected_hetcor: (params.text("seqfil") == Some("idHetcor"))
+            detected_hetcor: matches!(params.text("seqfil"), Some("idHetcor" | "idInept"))
                 .then(|| detected_hetcor::Settings::read(params).map(Arc::new))
                 .transpose()?,
             proton_correlation: (params.text("seqfil") == Some("hh2dhdec"))

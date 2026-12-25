@@ -42,7 +42,7 @@ impl Program {
         }
         if matches!(
             params.text("seqfil"),
-            Some("onepulHrr" | "onepulhrr" | "idHetcor")
+            Some("onepulHrr" | "onepulhrr" | "idHetcor" | "idInept")
         ) {
             let half = super::solids::rotary_duration(&params)?;
             let reported = (2.0 * half * 1e12).round() / 1e6;

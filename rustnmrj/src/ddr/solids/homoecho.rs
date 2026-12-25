@@ -35,21 +35,34 @@ pub(in super::super) struct HomoProgram {
 
 impl HomoProgram {
     pub(super) fn read(params: &Parameters) -> Result<Option<Self>> {
-        match params.text("dmHhdec1") {
+        Self::read_on(params, "Hhdec1")
+    }
+
+    pub(super) fn read_on(params: &Parameters, suffix: &str) -> Result<Option<Self>> {
+        match params.text(&format!("dm{suffix}")) {
             Some("n") => Ok(None),
-            Some("y") => Self::waveform(params).map(Some),
-            _ => anyhow::bail!("400-MR homonuclear decoupling dmHhdec1 must be y or n"),
+            Some("y") => Self::waveform_on(params, suffix).map(Some),
+            _ => anyhow::bail!("400-MR homonuclear decoupling dm{suffix} must be y or n"),
         }
     }
 
     pub(in super::super) fn waveform(params: &Parameters) -> Result<Self> {
-        let number = |name: &str| {
+        Self::waveform_on(params, "Hhdec1")
+    }
+
+    pub(in super::super) fn waveform_on(params: &Parameters, suffix: &str) -> Result<Self> {
+        let number = |prefix: &str| {
+            let name = format!("{prefix}{suffix}");
             params
-                .number(name)
+                .number(&name)
                 .with_context(|| format!("Missing 400-MR homonuclear decoupling {name}"))
         };
         let time = |name: &str, min, max| -> Result<f64> {
-            let unit = if params.is_pulse(name) { 1e-6 } else { 1.0 };
+            let unit = if params.is_pulse(&format!("{name}{suffix}")) {
+                1e-6
+            } else {
+                1.0
+            };
             let value = number(name)? * unit;
             ensure!(
                 (min..=max).contains(&value),
@@ -65,11 +78,11 @@ impl HomoProgram {
             );
             Ok((power * (65535.0 / 4095.0)) as u32)
         };
-        let power = fine("aHhdec1")?;
-        let program = match params.text("seqHhdec1") {
+        let power = fine("a")?;
+        let program = match params.text(&format!("seq{suffix}")) {
             Some("fslg") => {
                 let (state_ticks, states, words) =
-                    Fslg::read_with_suffix(params, "Hhdec1", "homonuclear decoupling")?
+                    Fslg::read_with_suffix(params, suffix, "homonuclear decoupling")?
                         .into_waveform();
                 HomoProgram {
                     power,
@@ -82,7 +95,7 @@ impl HomoProgram {
                 let (power, waveform) = multipulse::Acquisition::read_with_suffix(
                     params,
                     multipulse::Method::Pmlg,
-                    "Hhdec1",
+                    suffix,
                 )?
                 .into_program()?;
                 HomoProgram {
@@ -93,9 +106,9 @@ impl HomoProgram {
                 }
             }
             Some("sam") => {
-                let cycles = number("qHhdec1")?;
-                let repeats = number("nHhdec1")?;
-                let offset = number("ofHhdec1")?;
+                let cycles = number("q")?;
+                let repeats = number("n")?;
+                let offset = number("of")?;
                 ensure!(
                     (1.0..=128.0).contains(&cycles)
                         && cycles.fract() == 0.0
@@ -106,7 +119,7 @@ impl HomoProgram {
                 );
                 sam_program(
                     power,
-                    time("pwHhdec1", 0.2e-6, 0.01)?,
+                    time("pw", 0.2e-6, 0.01)?,
                     cycles as u32,
                     repeats as u32,
                     offset,
@@ -114,10 +127,10 @@ impl HomoProgram {
                 )?
             }
             Some("tppm" | "spinal") => {
-                let pulses = number("qHhdec1")?;
-                let table_size = number("nHhdec1")?;
-                let phases = [number("ph1Hhdec1")?, number("ph2Hhdec1")?];
-                let offset = number("ofHhdec1")?;
+                let pulses = number("q")?;
+                let table_size = number("n")?;
+                let phases = [number("ph1")?, number("ph2")?];
+                let offset = number("of")?;
                 ensure!(
                     (1.0..=8192.0).contains(&pulses)
                         && pulses.fract() == 0.0
@@ -135,7 +148,7 @@ impl HomoProgram {
                 };
                 spinal_program(
                     power,
-                    time("pwHhdec1", 0.2e-6, 100e-6)?,
+                    time("pw", 0.2e-6, 100e-6)?,
                     pulses as u32,
                     table_size,
                     phases,
@@ -151,6 +164,10 @@ impl HomoProgram {
 
     pub(in super::super) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
         (self.state_ticks, self.states, self.words)
+    }
+
+    pub(super) fn power(&self) -> u32 {
+        self.power
     }
 
     pub(super) fn record(&self, id: u32) -> Record {
