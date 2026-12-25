@@ -847,7 +847,7 @@ impl Receiver {
                 && (!params.is_active("rof3")
                     || params
                         .text("seqfil")
-                        .is_some_and(super::solid_windows::supports)),
+                        .is_some_and(super::solid_windows::uses_raw_receiver)),
             "Unsupported custom 400-MR DDR filtering or receiver timing setup"
         );
         let sweep = bounded(params, "sw", 1_000.0, 50_000.0)?;
@@ -917,7 +917,7 @@ impl Receiver {
             alfa: delay_ticks(alfa),
             recovery: if params
                 .text("seqfil")
-                .is_some_and(super::solid_windows::supports)
+                .is_some_and(super::solid_windows::uses_raw_receiver)
             {
                 let scale = if params.is_pulse("rof3") { 1e-6 } else { 1.0 };
                 delay_ticks(bounded(params, "rof3", 0.05e-6 / scale, 5e-6 / scale)? * scale)

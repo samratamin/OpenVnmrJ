@@ -2068,6 +2068,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_windowed_dumbo_overdrive_and_mismatched_timers() {
+        for (case, name, value, diagnostic) in [
+            ("wdumbo1d", "aXwdumbo", 4096.0, "DUMBO aXwdumbo"),
+            (
+                "wdumbo1d",
+                "pwXwdumbo",
+                0.6e-6,
+                "RF steps and receiver recovery",
+            ),
+            ("wdumbot1d", "pw2Xwdumbot", 0.0, "tilt pulse is below"),
+            ("wdumbot1d", "rof3", 0.4, "matching rof3 and r3"),
+            ("wdumbot1d", "d1", 0.0, "10% RF duty limit"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(&format!("400mr-{case}.par/procpar")),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe windowed DUMBO must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_presto_overdrive_negative_delays_and_double_start() {
         let globals = fixture("global");
         let procpar = fixture("400mr-presto2cp.par").join("procpar");

@@ -296,3 +296,5 @@ capacity reply and requires the host to retry the query before download.
   transmitter recovery intervals with the original controller output.
 - Quadrature BR24 and MREV8 and SWWHH4 compare the firmware phase lookup,
   real-time preparation widths, and raw sampling windows.
+- The two windowed DUMBO cases compare the nested phase loop,
+  RF power and blanking, raw acquisition, and tilt timing against NVPSG.

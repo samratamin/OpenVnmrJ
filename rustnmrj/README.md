@@ -309,6 +309,9 @@ in the new acquisition's parameter copy.
   phase cycles with the same raw receiver timing.
   `br24q`, `mrev8q`, and `swwhh4` preserve the real-time preparation
   pulse widths and the saved acquisition windows.
+  `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
+  loop and raw receiver windows, including the two tilt pulses in
+  `wdumbot1d`.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct
