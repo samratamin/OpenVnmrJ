@@ -393,3 +393,10 @@ configuration. The COSY experiment has five FIDs and fractional
 observe power. The carbon experiments exercise the TPPM waveform and
 the constant cross-polarization contact. The simulator checks all
 controller records and firmware acknowledgement of abort.
+
+`400mr-hostautotable.par` captures original NVPSG output for two
+auto-increment RF phase tables, with a separate ordinary receiver table.
+The RF1 phase table is read twice per scan with DIVN set to two. RF2
+uses a packed binary phase table. RustNMRJ compares the definitions,
+lookups, timing, and power operations as part of the six-controller
+acquisition and abort test.

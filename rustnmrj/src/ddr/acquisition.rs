@@ -1866,6 +1866,22 @@ mod tests {
     }
 
     #[test]
+    fn native_custom_auto_tables_reject_excess_transients() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let result = Program::from_mr_site(
+            &fixtures.join("400mr-hostautotable.par/procpar"),
+            &fixtures,
+            &fixtures.join("global"),
+            &BTreeMap::from([("nt".to_owned(), 40.0)]),
+            None,
+        );
+        let error = result
+            .err()
+            .expect("excess reads must fail before download");
+        assert!(format!("{error:#}").contains("t1 can exceed its firmware bounds"));
+    }
+
+    #[test]
     fn ddr_download_and_float_fids_over_rtps() {
         let fixtures = [
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
@@ -1879,6 +1895,8 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-cosy-streaming.par"),
             (0, ConsoleFamily::Mr, true, "400mr-cosy-streaming.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostecho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-hostautotable.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-hostautotable.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostshape.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hostloop.par"),
             (0, ConsoleFamily::Mr, false, "400mr-dqcosy-states.par"),
@@ -2327,7 +2345,8 @@ mod tests {
                     || profile.is_some_and(|(_, _, _, elements)| *elements == 1)
                     || matches!(
                         fixture_name,
-                        "400mr-hostrotor.par"
+                        "400mr-hostautotable.par"
+                            | "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
                             | "400mr-hostvartxpower.par"
@@ -2421,7 +2440,8 @@ mod tests {
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
-                "400mr-hostadvance.par"
+                "400mr-hostautotable.par"
+                    | "400mr-hostadvance.par"
                     | "400mr-hosttable.par"
                     | "400mr-hostloadtable.par"
                     | "400mr-hosttableops.par"

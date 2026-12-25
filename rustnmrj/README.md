@@ -288,8 +288,10 @@ in the new acquisition's parameter copy.
   with `getTabSkip`, and table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
   `initval`. `loadtable` reads the site or user `tablib`, expands both VNMR
-  repetition forms, and retains DIVN metadata. Auto-increment tables
-  require further firmware validation. `txphase`, `decphase`, and single-channel hard and shaped
+  repetition forms and retains DIVN metadata. Auto-increment tables can
+  drive RF phases directly. The compiler bounds the number of reads over all
+  transients and enclosing hardware loops before emitting the table.
+  `txphase`, `decphase`, and single-channel hard and shaped
   pulses accept table references. `simpulse` and `simshaped_pulse` also
   accept independent phase tables for both RF channels. `obsstepsize` and `decstepsize` set the
   fine phase increment for `xmtrphase` and `dcplrphase`.

@@ -349,6 +349,7 @@ struct ActiveLoop {
     count: i32,
     counter: i32,
     may_skip: bool,
+    max_repetitions: u32,
     initialized: BTreeSet<i32>,
     protected: BTreeSet<i32>,
     fine_power_reads: BTreeSet<i32>,
@@ -379,6 +380,8 @@ struct State<'a> {
 struct PhaseTable {
     phases: Vec<i32>,
     division: u32,
+    // The firmware stores its running lookup count in the table header.
+    auto_increment_reads: Option<u64>,
     written: Option<usize>,
     used: bool,
     index: u32,
@@ -411,7 +414,7 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
         .copied()
         .map(i32::from_le_bytes)
         .collect();
-    caller.data_mut().define_table(index, phases, 1)
+    caller.data_mut().define_table(index, phases, 1, false)
 }
 
 fn load_table(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<i32, Error> {
@@ -423,13 +426,24 @@ fn load_table(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<i32, Error>
     let definitions =
         tables::load(state.runtime, &name).map_err(|error| Error::new(format!("{error:#}")))?;
     for definition in definitions {
-        state.define_table(definition.index, definition.elements, definition.division)?;
+        state.define_table(
+            definition.index,
+            definition.elements,
+            definition.division,
+            definition.auto_increment,
+        )?;
     }
     Ok(0)
 }
 
 impl State<'_> {
-    fn define_table(&mut self, index: u32, phases: Vec<i32>, division: u32) -> Result<(), Error> {
+    fn define_table(
+        &mut self,
+        index: u32,
+        phases: Vec<i32>,
+        division: u32,
+        auto_increment: bool,
+    ) -> Result<(), Error> {
         if self.tables.contains_key(&index) {
             return Err(Error::new(format!(
                 "C PSG phase table t{} was defined twice",
@@ -441,6 +455,7 @@ impl State<'_> {
             PhaseTable {
                 phases,
                 division,
+                auto_increment_reads: auto_increment.then_some(0),
                 written: None,
                 used: false,
                 index: 9,
@@ -512,6 +527,27 @@ fn table_math(
 }
 
 impl PhaseTable {
+    fn account_auto_increment(&mut self, table: u32, reads: u64) -> Result<(), Error> {
+        let Some(total) = &mut self.auto_increment_reads else {
+            return Ok(());
+        };
+        // A32Interp.c divides the monotonically increasing count by DIVN
+        // and by the table length. Bound the largest possible index across
+        // all scans, rather than relying on the legacy comment about modulo.
+        let length = self.phases.len() as u64;
+        let safe_reads = length * length * u64::from(self.division);
+        *total = total.saturating_add(reads);
+        if *total > safe_reads {
+            return Err(Error::new(format!(
+                "VNMR auto-increment table t{} can exceed its firmware bounds: up to {} reads, maximum {}",
+                table + 1,
+                total,
+                safe_reads
+            )));
+        }
+        Ok(())
+    }
+
     fn write(&mut self, name: u32, scope: Option<usize>) -> Vec<u32> {
         if self.written.is_some() {
             return Vec::new();
@@ -526,7 +562,7 @@ impl PhaseTable {
             RT_TABLE,
             0x4000_0000 | name,
             length,
-            0,
+            u32::from(self.auto_increment_reads.is_some()),
             self.division,
             0,
             if packed { 1 } else { 32 },
@@ -585,6 +621,11 @@ fn table_element(
         .tables
         .get_mut(&name)
         .ok_or_else(|| Error::new("C PSG phase table must be defined by settable() first"))?;
+    if table.auto_increment_reads.is_some() {
+        return Err(Error::new(
+            "Use VNMR auto-increment tables directly for RF phase; indexed and receiver operations on them are unsupported",
+        ));
+    }
     let lo = table.phases.iter().copied().min().unwrap_or_default();
     let hi = table.phases.iter().copied().max().unwrap_or_default();
     if instruction == TPUT {
@@ -898,6 +939,7 @@ fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Re
         count,
         counter,
         may_skip: repetitions[0] == 0,
+        max_repetitions: repetitions[1],
         initialized: state.active_phases.clone(),
         protected: BTreeSet::new(),
         fine_power_reads: BTreeSet::new(),
@@ -1798,6 +1840,7 @@ impl State<'_> {
         }
         let id = table_index(phase)?;
         let scope = self.hardware_loops.iter().position(|frame| frame.may_skip);
+        let transients = self.transient_bounds().1 as u64 + 1;
         let source = self
             .tables
             .get_mut(&id)
@@ -1806,6 +1849,12 @@ impl State<'_> {
             return Err(Error::new(
                 "C PSG phase table index must be initialized on every path",
             ));
+        }
+        if source.auto_increment_reads.is_some() {
+            let reads = self.hardware_loops.iter().fold(transients, |reads, frame| {
+                reads.saturating_mul(u64::from(frame.max_repetitions))
+            });
+            source.account_auto_increment(id, reads)?;
         }
         Ok(Some(super::TablePhase {
             lookup: [id, source.index],
@@ -1872,6 +1921,23 @@ fn abort(caller: Caller<'_, State<'_>>, message: i32) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_auto_increment_reads_beyond_firmware_table_storage() {
+        let mut table = PhaseTable {
+            phases: vec![0, 2, 1, 3],
+            division: 2,
+            auto_increment_reads: Some(0),
+            written: None,
+            used: false,
+            index: 9,
+        };
+        table.account_auto_increment(0, 16).unwrap();
+        table.account_auto_increment(0, 16).unwrap();
+        let error = table.account_auto_increment(0, 1).unwrap_err();
+        assert!(error.to_string().contains("33 reads, maximum 32"));
+        assert_eq!(table.write(0, None)[3], 1);
+    }
 
     #[test]
     fn stops_c_psg_that_never_returns() {

@@ -8,6 +8,7 @@ pub(super) struct Definition {
     pub index: u32,
     pub elements: Vec<i32>,
     pub division: u32,
+    pub auto_increment: bool,
 }
 
 pub(super) fn load(runtime: &Path, name: &str) -> Result<Vec<Definition>> {
@@ -52,10 +53,10 @@ fn parse(source: &str) -> Result<Vec<Definition>> {
             tables.iter().all(|table| table.index != index),
             "t{name} was defined twice"
         );
-        ensure!(
-            input.peek()? != Some(b'+'),
-            "Auto-increment VNMR table t{name} is unsupported"
-        );
+        let auto_increment = input.peek()? == Some(b'+');
+        if auto_increment {
+            input.advance();
+        }
         ensure!(
             input.peek()? == Some(b'='),
             "Expected '=' after VNMR table t{name}"
@@ -97,6 +98,7 @@ fn parse(source: &str) -> Result<Vec<Definition>> {
             index,
             elements,
             division: division.unwrap_or(1),
+            auto_increment,
         });
     }
     ensure!(!tables.is_empty(), "VNMR table file is empty");
@@ -178,15 +180,18 @@ mod tests {
 
     #[test]
     fn table_files_expand_repeats_and_reject_invalid_definitions() {
-        let tables = parse("/* phases */ T1 = (0 -2)2 [1 3]2\nt2 = { 0 1 }4 2").unwrap();
+        let tables = parse("/* phases */ T1 = (0 -2)2 [1 3]2\nt2 += { 0 1 }4 2").unwrap();
         assert_eq!(tables[0].elements, [0, -2, 0, -2, 1, 1, 3, 3]);
         assert_eq!(tables[1].elements, [0, 1, 2]);
         assert_eq!(tables[1].division, 4);
+        assert!(!tables[0].auto_increment);
+        assert!(tables[1].auto_increment);
         for malformed in [
             "t1=(0 1)65",
             "t1=[1 2)",
             "t1={0 1",
-            "t1+=0 1",
+            "t1++=0 1",
+            "t1=0 +1",
             "t1=1 t1=2",
             "t1=/*",
         ] {
