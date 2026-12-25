@@ -8,5 +8,6 @@
 #include "standard.h"
 #include "soliddutycycle.h"
 #include "soliddseq.h"
+#include "solidelements.h"
 
 #endif

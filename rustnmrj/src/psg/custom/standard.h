@@ -26,7 +26,9 @@ enum {
 
 extern double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
 extern double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
-extern double satdly, satfrq, satpwr;
+extern double satdly, satfrq, satpwr, ni;
+extern int phase1, d2_index;
+extern unsigned int ix;
 extern char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name);

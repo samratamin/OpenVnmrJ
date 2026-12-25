@@ -5,11 +5,13 @@
 #include "Pbox_psg.h"
 #include "soliddutycycle.h"
 #include "soliddseq.h"
+#include "solidelements.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
 HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double *values);
 HOST("number") double psg_number(const char *name, int required);
+HOST("element") int psg_element(int part);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("parameter_active") int psg_parameter_active(const char *name, int tree);
 HOST("parameter_array") int psg_parameter_array(const char *name, double *values, int bytes);
@@ -57,7 +59,10 @@ HOST("abort") void psg_abort(const char *message);
 
 double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
 double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
-double satdly, satfrq, satpwr;
+double satdly, satfrq, satpwr, ni;
+int phase1, d2_index;
+unsigned int ix;
+static int next_table, next_variable;
 char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name) { return psg_number(name, 1); }
@@ -79,6 +84,92 @@ int getflag(const char *name)
 
 void settable(codeint table, int count, const int *values) { psg_table(table, count, values); }
 int loadtable(const char *name) { return psg_load_table(name); }
+
+void settablenumber(int table)
+{
+    if (table < 0 || table > t60 - t1)
+        psg_abort("Solidspack table number must be between 0 and 59");
+    next_table = t1 + table;
+}
+
+codeint settablename(int count, int *values)
+{
+    if (next_table < t1)
+        psg_abort("Set a Solidspack table number before allocating another table");
+    settable(next_table, count, values);
+    return next_table--;
+}
+
+void setvvarnumber(int variable)
+{
+    if (variable < 1 || variable > v42 - v1 + 1)
+        psg_abort("Solidspack real-time variable must be between 1 and 42");
+    next_variable = v1 + variable - 1;
+}
+
+codeint setvvarname(void)
+{
+    if (next_variable < v1)
+        psg_abort("Set a Solidspack real-time variable number before allocating another variable");
+    assign(zero, next_variable);
+    return next_variable--;
+}
+
+static double wrapped_phase(double phase, double cycle)
+{
+    if (!__builtin_isfinite(phase) || !__builtin_isfinite(cycle) || cycle <= 0.0)
+        psg_abort("Invalid Solidspack phase or cycle");
+    double turns = __builtin_floor(phase / cycle);
+    double value = phase - turns * cycle;
+    if (value < 0.0)
+        value += cycle;
+    return value >= cycle ? 0.0 : value;
+}
+
+static int phase_steps(double value, double resolution, double rounding)
+{
+    double steps = value / resolution + rounding;
+    if (!__builtin_isfinite(steps) || resolution <= 0.0 ||
+        steps < -2147483648.0 || steps > 2147483647.0)
+        psg_abort("Invalid Solidspack rounding resolution or step count");
+    return (int)steps;
+}
+
+codeint initphase(double phase, double step)
+{
+    int value = phase_steps(wrapped_phase(phase, 360.0), step, 0.1);
+    codeint variable = setvvarname();
+    initval((double)value, variable);
+    return variable;
+}
+
+double roundoff(double value, double resolution)
+{
+    return phase_steps(value, resolution, 0.5 + 1e-14) * resolution;
+}
+
+double roundphase(double value, double resolution)
+{
+    return roundoff(wrapped_phase(value, 360.0), resolution);
+}
+
+double roundphaseinc(double value, double resolution)
+{
+    return roundoff(value, resolution);
+}
+
+double roundcycle(double value, double resolution, double cycle)
+{
+    return roundoff(wrapped_phase(value, cycle), resolution);
+}
+
+double roundamp(double value, double resolution)
+{
+    if (value < 0.0) value = 0.0;
+    if (value > 1023.0) value = 1023.0;
+    return roundoff(value, resolution);
+}
+
 void tsadd(codeint table, int value, int modulus) { psg_table_math(30, table, value, modulus, 0); }
 void tssub(codeint table, int value, int modulus) { psg_table_math(31, table, value, modulus, 0); }
 void tsmult(codeint table, int value, int modulus) { psg_table_math(32, table, value, modulus, 0); }
@@ -350,8 +441,13 @@ void rustnmrj_sequence(void)
     READ(rof1); READ(rof2); READ(alfa); READ(at);
     READ(nt); READ(np); READ(sw); READ(sw1);
     READ(tpwr); READ(dpwr); READ(sfrq); READ(dfrq); READ(tof); READ(dof);
-    READ(satdly); READ(satfrq); READ(satpwr);
+    READ(satdly); READ(satfrq); READ(satpwr); READ(ni);
 #undef READ
+    double phase = psg_number("phase", 0);
+    if (phase >= 0.0 && phase <= 2147483646.0)
+        phase1 = (int)(phase + 0.5);
+    ix = (unsigned int)psg_element(0);
+    d2_index = psg_element(1);
     getstr("dm", dm);
     getstr("dmm", dmm);
     getstr("satmode", satmode);

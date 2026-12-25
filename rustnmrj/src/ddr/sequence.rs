@@ -931,12 +931,25 @@ impl Sequence {
                         current.set("d2", d2.to_string());
                         for phase in 1..=plan.phases {
                             current.set("phase", phase.to_string());
-                            elements
-                                .push(source.element(&current, params, scan, runtime, patterns)?);
+                            elements.push(source.element(
+                                &current,
+                                params,
+                                scan,
+                                runtime,
+                                patterns,
+                                [index * plan.phases + phase, index],
+                            )?);
                         }
                     }
                 } else {
-                    elements.push(source.element(params, params, scan, runtime, patterns)?);
+                    elements.push(source.element(
+                        params,
+                        params,
+                        scan,
+                        runtime,
+                        patterns,
+                        [1, 0],
+                    )?);
                 }
             }
             Self::Heteronuclear(correlation) => {
@@ -1086,6 +1099,7 @@ impl Custom {
         scan: Scan,
         runtime: &Path,
         patterns: &mut Patterns,
+        element: [u32; 2],
     ) -> Result<Element> {
         let input = self.program.events_from_saved(
             params,
@@ -1093,6 +1107,7 @@ impl Custom {
             params.number("d1").context("Missing d1")?,
             params.number("d2").context("Missing d2")?,
             [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
+            element,
         )?;
         let mut events = Vec::new();
         let mut phase_code = Vec::new();

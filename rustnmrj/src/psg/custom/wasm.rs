@@ -23,6 +23,7 @@ const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const SOLID_HEADER: &str = include_str!("solidstandard.h");
 const DSEQ_HEADER: &str = include_str!("soliddseq.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
+const ELEMENTS_HEADER: &str = include_str!("solidelements.h");
 const RUNTIME: &str = include_str!("psg.c");
 const TEXT_BYTES: usize = 256;
 const MAX_MODULE: u64 = 1024 * 1024;
@@ -98,6 +99,7 @@ impl Compiler {
         fs::write(work.join("solidstandard.h"), SOLID_HEADER)?;
         fs::write(work.join("soliddseq.h"), DSEQ_HEADER)?;
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
+        fs::write(work.join("solidelements.h"), ELEMENTS_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
         let log = work.join("compile.log");
@@ -193,6 +195,7 @@ impl Program {
         d1: f64,
         d2: f64,
         rof: [f64; 2],
+        element: [u32; 2],
         runtime: &Path,
     ) -> Result<Vec<Event>> {
         let engine = self.0.engine();
@@ -205,6 +208,7 @@ impl Program {
                 d1,
                 d2,
                 rof,
+                element,
                 phase_steps: [0; 2],
                 status: None,
                 tables: BTreeMap::new(),
@@ -228,6 +232,18 @@ impl Program {
         store.set_fuel(FUEL)?;
         let mut linker = Linker::new(engine);
         linker.func_wrap("psg", "number", number)?;
+        linker.func_wrap(
+            "psg",
+            "element",
+            |caller: Caller<'_, State<'_>>, part: i32| {
+                caller
+                    .data()
+                    .element
+                    .get(part as usize)
+                    .copied()
+                    .map_or(0, |value| value as i32)
+            },
+        )?;
         linker.func_wrap("psg", "text", string)?;
         linker.func_wrap("psg", "parameter_active", parameter_active)?;
         linker.func_wrap("psg", "parameter_array", parameter_array)?;
@@ -315,6 +331,7 @@ struct State<'a> {
     d1: f64,
     d2: f64,
     rof: [f64; 2],
+    element: [u32; 2],
     phase_steps: [u32; 2],
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
@@ -1396,7 +1413,15 @@ void pulsesequence(void)
         let program = Program::compile(&source, contents).unwrap();
         let parameters = Parameters::load_bytes(b"").unwrap();
         let error = program
-            .events(&parameters, &parameters, 0.0, 0.0, [0.0, 0.0], work.path())
+            .events(
+                &parameters,
+                &parameters,
+                0.0,
+                0.0,
+                [0.0, 0.0],
+                [1, 0],
+                work.path(),
+            )
             .err()
             .expect("unbounded execution must fail");
         assert!(format!("{error:#}").contains("fuel"), "{error:#}");

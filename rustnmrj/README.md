@@ -256,6 +256,10 @@ in the new acquisition's parameter copy.
   the saved waveforms and calibration. Custom sequences can also read
   optional parameters, CURRENT activation flags, and saved numeric arrays
   through `getvalnwarn`, `getstrnwarn`, `var_active`, and `getarray`.
+  Solidspack C scripts can allocate phase tables and real-time variables
+  with `settablename` and `setvvarname`, initialize a fine phase with
+  `initphase`, and read `ix`, `phase1`, `d2_index`, and `ni` during
+  saved 2D acquisition.
   Custom programs can observe H1 or use C13 and supported quadrupolar
   nuclei on RF1 with H1 on RF2. The solids mapping supports RF2 pulses and
   programmable proton decoupling. Include `soliddutycycle.h` to calculate

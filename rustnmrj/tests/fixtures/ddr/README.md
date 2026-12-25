@@ -273,3 +273,5 @@ capacity reply and requires the host to retry the query before download.
   contact, fine phase correction, and zero-phase SPINAL.
 - The multipulse CP fixtures compare the saved BLEW, DUMBO, negative
   PMLG, and rotor-timed PIPS waveforms, including acquisition with PIPS off.
+- `400mr-hostelements.par` verifies dynamic Solidspack phase tables,
+  real-time variables, fine phase, and all six custom States elements.

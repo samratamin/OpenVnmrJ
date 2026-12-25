@@ -1547,6 +1547,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex2d.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostelements.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostelements.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdecshape.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthwloop.par"),
@@ -1646,6 +1648,7 @@ mod tests {
                     | "400mr-hostxgate.par"
                     | "400mr-hostduplex.par"
                     | "400mr-hostduplex2d.par"
+                    | "400mr-hostelements.par"
                     | "400mr-hostgradient2d.par"
                     | "400mr-hostdecshape.par"
                     | "400mr-hosthwloop.par"
@@ -1727,6 +1730,7 @@ mod tests {
                     | "400mr-exsy-tppm.par"
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
+                    | "400mr-hostelements.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par"
                     | "400mr-homo2dj.par"
