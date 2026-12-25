@@ -581,8 +581,9 @@ The Mercury-VX / Mercuryplus profile uses the original firmware TCP broker.
 Set **VNMR installation** to the site directory containing `conpar` and
 **VNMR globals** to the site's `global` file. Use **Test console heartbeat**
 to verify the broker connection. Open a calibrated `s2pul` and enter `go`
-for the verified 300 MHz, two-channel analog site with H1 observe, the
-low-band transmitter in standby, and a single receiver. The compiler uses
+for the verified 300 MHz, two-channel analog site with a single receiver.
+It supports H1 observation or direct C13 excitation with H1 in standby.
+Mercury archives the 32-bit samples selected by its firmware. The compiler uses
 the saved RF power, carrier and pulse timings, receiver gain, and lock
 settings. Use `aa` to abort.
 

@@ -260,7 +260,7 @@ impl Program {
         mut edits: BTreeMap<String, f64>,
         flags: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self> {
-        let parameters = read_asset(procpar, 8 * 1024 * 1024)?;
+        let parameters = acquisition_precision(read_asset(procpar, 8 * 1024 * 1024)?, console)?;
         let saved = Parameters::load_bytes(&parameters)?;
         if (edits.contains_key("np") || edits.contains_key("sw")) && saved.number("at").is_some() {
             let points = edits
@@ -328,7 +328,10 @@ impl Program {
             }
         }
         let code = selected.context("The PSG bundle has no .Code file")?;
-        let parameters = read_asset(&folder.join("procpar"), 8 * 1024 * 1024)?;
+        let parameters = acquisition_precision(
+            read_asset(&folder.join("procpar"), 8 * 1024 * 1024)?,
+            console,
+        )?;
         let params = Parameters::load_bytes(&parameters)?;
         let layout = upload::Layout::from_parameters(&params)?;
         // With a single receiver and no interleaving/resume, C PSG generates
@@ -407,6 +410,10 @@ impl Program {
             },
             "Unexpected real-time parameter table length for {}",
             console.label()
+        );
+        ensure!(
+            console != ConsoleFamily::Mercury || word(&rtpars, 43 * 4, Endian::Big)? == 4,
+            "Mercury acquisition requires the firmware's 32-bit sample precision"
         );
         ensure!(
             word(&rtpars, clear_word * 4, Endian::Big)? == 0,
@@ -838,6 +845,18 @@ impl Download {
             .output
             .write_all(&payload)
             .context("Send INOVA terminal A-code block")
+    }
+}
+
+fn acquisition_precision(parameters: Vec<u8>, console: ConsoleFamily) -> Result<Vec<u8>> {
+    // KPSG sets DataPtSize and the firmware precision word to four bytes
+    // even when a parameter set saved on another console has dp='n'.
+    if console == ConsoleFamily::Mercury
+        && Parameters::load_bytes(&parameters)?.text("dp") == Some("n")
+    {
+        apply_scalar_overrides(parameters, &BTreeMap::new(), Some(("dp", "y")))
+    } else {
+        Ok(parameters)
     }
 }
 
@@ -1542,6 +1561,9 @@ mod tests {
             "receiver.par",
             "carrier.par",
             "fixed-gain.par",
+            "carbon-direct.par",
+            "carbon-timing.par",
+            "carbon-precision.par",
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
@@ -1572,6 +1594,7 @@ mod tests {
             let dataset = dataset.unwrap();
             assert_eq!(dataset.header.trace_count(), 1);
             assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+            assert_eq!(dataset.params.text("dp"), Some("y"));
         }
         let fixture = root.join("fixed-gain.par");
         let program = Program::from_experiment(

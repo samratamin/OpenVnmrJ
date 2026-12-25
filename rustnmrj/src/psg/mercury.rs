@@ -39,6 +39,7 @@ struct Scan {
     z0: i16,
     observe: f64,
     standby: f64,
+    observe_low: bool,
     observe_power: u16,
     standby_power: u16,
     observe_fine: u16,
@@ -105,8 +106,6 @@ impl Scan {
         );
         for (name, value) in [
             ("seqfil", "s2pul"),
-            ("tn", "H1"),
-            ("rfband", "hh"),
             ("dmm", "c"),
             ("dp", "y"),
             ("cp", "y"),
@@ -118,6 +117,13 @@ impl Scan {
                 "Mercury native s2pul needs {name}='{value}'"
             );
         }
+        let observe_low = match (params.text("tn"), params.text("dn"), params.text("rfband")) {
+            (Some("H1"), Some("H1" | "C13"), Some("hh")) => false,
+            (Some("C13"), Some("H1"), Some("lh")) => true,
+            _ => {
+                anyhow::bail!("Mercury s2pul requires H1 observe or C13 observe with H1 in standby")
+            }
+        };
         for name in ["dm", "hs", "alock", "wshim", "load"] {
             ensure!(
                 params
@@ -223,8 +229,17 @@ impl Scan {
             lock_power: integer(globals, "lockpower", 0, 48)? as u16,
             lock_gain: integer(globals, "lockgain", 0, 39)? as u16,
             z0: bounded(globals, "z0", i16::MIN as f64, i16::MAX as f64)?.round() as i16,
-            observe: bounded(params, "sfrq", 297.0, 303.0)?,
-            standby: bounded(params, "dfrq", 73.0, 78.0)?,
+            observe: if observe_low {
+                bounded(params, "sfrq", 73.0, 78.0)?
+            } else {
+                bounded(params, "sfrq", 297.0, 303.0)?
+            },
+            standby: if observe_low {
+                bounded(params, "dfrq", 297.0, 303.0)?
+            } else {
+                bounded(params, "dfrq", 73.0, 78.0)?
+            },
+            observe_low,
             observe_power,
             standby_power,
             observe_fine: fine("tpwrm", "tpwrf")?,
@@ -273,20 +288,30 @@ impl Scan {
         code.emit(224, &[56, 18, 0, 5]);
         code.emit(83, &[49]);
         code.ap(&clear_dds());
-        code.ap(&rf_mode(0x46));
+        code.ap(&rf_mode(
+            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
+        ));
         code.ap(&self.modulator());
-        code.ap(&rf_mode(0x46));
+        code.ap(&rf_mode(
+            self.transmitter_mode() | if self.observe_low { 0x80 } else { 0x40 },
+        ));
         code.delay(2e-6);
         code.transmit_off();
         code.delay(self.d1);
         code.transmit_off();
-        code.pulse(self.p1, ZERO, self.rof1, self.rof2);
+        code.pulse(self.p1, ZERO, self.rof1, self.rof2, self.observe_low);
         code.delay(self.d2);
         code.transmit_off();
-        code.pulse(self.pw, RECEIVER_PHASE, self.rof1, self.rof2);
-        code.ap(&rf_mode(6));
+        code.pulse(
+            self.pw,
+            RECEIVER_PHASE,
+            self.rof1,
+            self.rof2,
+            self.observe_low,
+        );
+        code.ap(&rf_mode(self.transmitter_mode()));
         code.receiver_on();
-        code.emit(SET_PHASE, &[1, 0, 3, ZERO]);
+        code.emit(SET_PHASE, &[1 + u16::from(self.observe_low), 0, 3, ZERO]);
         code.delay(self.alfa + 1.0 / (2.0 * self.fb));
         code.receiver_on();
         code.emit(44, &[RECEIVER_PHASE, 49]);
@@ -301,7 +326,11 @@ impl Scan {
         code.emit(306, &[101]);
         code.emit(303, &[53, 8, 1, 2]);
         code.patch_fid_start(fid_start);
-        let tables = [(0x60, 0x20, 0x40, HIGH_RF), (0x0c, 0x04, 0x08, LOW_RF)]
+        let mut phase_tables = [(0x60, 0x20, 0x40, HIGH_RF), (0x0c, 0x04, 0x08, LOW_RF)];
+        if self.observe_low {
+            phase_tables.swap(0, 1);
+        }
+        let tables = phase_tables
             .into_iter()
             .map(|(mask, p90, p180, select)| {
                 [
@@ -362,22 +391,32 @@ impl Scan {
         let mut ap = Vec::new();
         register(&mut ap, 0x28, 0, filter);
         register(&mut ap, 0x28, 1, filter);
-        let high_tuning = set_carrier(&mut ap, true, self.observe);
-        set_carrier(&mut ap, false, self.observe / 3.1);
-        analog_power(&mut ap, HIGH_RF, self.observe_power, self.observe_fine);
-        set_carrier(&mut ap, false, self.standby);
-        analog_power(&mut ap, LOW_RF, self.standby_power, self.standby_fine);
-        ap.extend(rf_mode(4));
+        let high_tuning = if self.observe_low {
+            set_carrier(&mut ap, false, self.observe);
+            analog_power(&mut ap, LOW_RF, self.observe_power, self.observe_fine);
+            let tuning = set_carrier(&mut ap, true, self.standby);
+            analog_power(&mut ap, HIGH_RF, self.standby_power, self.standby_fine);
+            ap.extend(rf_mode(1));
+            tuning
+        } else {
+            let tuning = set_carrier(&mut ap, true, self.observe);
+            set_carrier(&mut ap, false, self.observe / 3.1);
+            analog_power(&mut ap, HIGH_RF, self.observe_power, self.observe_fine);
+            set_carrier(&mut ap, false, self.standby);
+            analog_power(&mut ap, LOW_RF, self.standby_power, self.standby_fine);
+            ap.extend(rf_mode(4));
+            tuning
+        };
         code.ap(&ap);
         code.ap(&clear_dds());
         code.ap(&self.modulator());
-        code.ap(&rf_mode(6));
+        code.ap(&rf_mode(self.transmitter_mode()));
         code.delay(2e-6);
         code.transmit_off();
         code.receiver_on();
         code.emit(11, &[0, 0]);
         code.emit(18, &[0, 0]);
-        code.emit(70, &[0x0a28, 0x11, 47]);
+        code.emit(70, &[0x0a28, if self.observe_low { 0 } else { 0x11 }, 47]);
         code.emit(500, &[0, 440, 30000, self.vt_cutoff, self.vt_interlock]);
         code.delay(self.relay_delay);
         if self.pad >= 1e-7 {
@@ -405,10 +444,19 @@ impl Scan {
         high_tuning
     }
 
+    fn transmitter_mode(&self) -> u8 {
+        if self.observe_low { 1 } else { 6 }
+    }
+
     fn modulator(&self) -> Vec<u16> {
         let [low, mid, high, _] = ((self.modulation / (78_125.0 / 16_384.0)) as u32).to_le_bytes();
         let mut words = Vec::new();
-        for (reg, value) in [(0x22, low), (0x20, mid), (0x24, high), (0x10, 0x40)] {
+        for (reg, value) in [
+            (0x22, low),
+            (0x20, mid),
+            (0x24, high),
+            (0x10, if self.observe_low { 0x48 } else { 0x40 }),
+        ] {
             register(&mut words, J_BOARD, reg, value);
         }
         words
@@ -501,7 +549,7 @@ impl Code {
         self.delay(2e-7);
     }
 
-    fn pulse(&mut self, width: f64, phase: u16, before: f64, after: f64) {
+    fn pulse(&mut self, width: f64, phase: u16, before: f64, after: f64, low_band: bool) {
         if width <= 0.0 {
             return;
         }
@@ -510,13 +558,18 @@ impl Code {
         } else {
             (width, after)
         };
-        self.emit(UNMASK_HSL, &[0, 0x60]);
-        self.emit(SET_PHASE, &[1, 0, 3, phase]);
+        let (phase_mask, gate) = if low_band {
+            (0x0c, LOW_GATE)
+        } else {
+            (0x60, HIGH_GATE)
+        };
+        self.emit(UNMASK_HSL, &[0, phase_mask]);
+        self.emit(SET_PHASE, &[1 + u16::from(low_band), 0, 3, phase]);
         self.emit(MASK_HSL, &[0, RECEIVER]);
         self.delay(before);
-        self.emit(MASK_HSL, &[0, HIGH_GATE]);
+        self.emit(MASK_HSL, &[0, gate]);
         self.delay(width);
-        self.emit(UNMASK_HSL, &[0, HIGH_GATE]);
+        self.emit(UNMASK_HSL, &[0, gate]);
         self.delay(after);
         self.receiver_on();
     }

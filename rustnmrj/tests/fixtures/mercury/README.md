@@ -13,3 +13,12 @@ DDS tuning, autogain and fixed gain, interlocks, sweep width and point
 count. The simulator compares the complete A-code, RTpars and phase tables,
 and checks the receiver data and a firmware abort acknowledgement before
 the first FID.
+
+The carbon fixtures switch the observation path to low band and use the
+site's high-band transmitter in standby. The original KPSG records cover
+the RF gates, phase-table ordering, receiver attenuation, and both
+synthesizers, including a two-pulse experiment with fine-power calibration.
+
+The precision fixture retains the saved `dp='n'`. The original KPSG still
+requests 32-bit samples, and the workstation archives the Mercury FID
+with its actual `dp='y'` layout.
