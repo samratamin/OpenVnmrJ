@@ -224,6 +224,8 @@ in the new acquisition's parameter copy.
   Custom `getdfspulse` and `getsfspulse` generate `dfsX`, `dfspX`, and
   `sfsX` sweeps for `_shape` on either RF channel. The supported form
   uses default generation arguments and default gating presets.
+  Custom `getmpdec("hdec1H", ...)` supports the saved FSLG, PMLG, SAM,
+  TPPM, and SPINAL modes through `_mpseqon` and `_mpseqoff`.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

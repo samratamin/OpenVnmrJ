@@ -1277,6 +1277,7 @@ impl Custom {
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::FslgStart { .. }
                             | custom::Event::SweepStart { .. }
+                            | custom::Event::HomonuclearStart(_)
                             | custom::Event::ProgramStop(_)
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
@@ -1721,6 +1722,23 @@ impl Custom {
                     let waveform = patterns.generated_decoupling(
                         channel,
                         format!("\0solid/fslg{axis}"),
+                        state_ticks,
+                        states,
+                        words,
+                    )?;
+                    programmed[channel] = true;
+                    events.push(Event::ProgramStart { channel, waveform });
+                }
+                custom::Event::HomonuclearStart(channel) => {
+                    ensure!(
+                        !programmed[channel] && (channel != 0 || !receiver_on),
+                        "400-MR homonuclear decoupling requires an available RF channel and rcvroff on RF1"
+                    );
+                    let (state_ticks, states, words) =
+                        solids::HomoProgram::waveform(params)?.into_waveform();
+                    let waveform = patterns.generated_decoupling(
+                        channel,
+                        "\0solid/hdec1H".into(),
                         state_ticks,
                         states,
                         words,

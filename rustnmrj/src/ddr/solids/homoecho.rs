@@ -26,7 +26,7 @@ pub(super) struct HomoEcho {
     short_power: u32,
 }
 
-pub(super) struct HomoProgram {
+pub(in super::super) struct HomoProgram {
     power: u32,
     state_ticks: u32,
     states: u32,
@@ -35,6 +35,14 @@ pub(super) struct HomoProgram {
 
 impl HomoProgram {
     pub(super) fn read(params: &Parameters) -> Result<Option<Self>> {
+        match params.text("dmHhdec1") {
+            Some("n") => Ok(None),
+            Some("y") => Self::waveform(params).map(Some),
+            _ => anyhow::bail!("400-MR homonuclear decoupling dmHhdec1 must be y or n"),
+        }
+    }
+
+    pub(in super::super) fn waveform(params: &Parameters) -> Result<Self> {
         let number = |name: &str| {
             params
                 .number(name)
@@ -57,94 +65,91 @@ impl HomoProgram {
             );
             Ok((power * (65535.0 / 4095.0)) as u32)
         };
-        let program = match params.text("dmHhdec1") {
-            Some("n") => None,
-            Some("y") => {
-                let power = fine("aHhdec1")?;
-                let program = match params.text("seqHhdec1") {
-                    Some("fslg") => {
-                        let (state_ticks, states, words) =
-                            Fslg::read_with_suffix(params, "Hhdec1", "homonuclear decoupling")?
-                                .into_waveform();
-                        HomoProgram {
-                            power,
-                            state_ticks,
-                            states,
-                            words,
-                        }
-                    }
-                    Some("pmlg") => {
-                        let (power, waveform) = multipulse::Acquisition::read_with_suffix(
-                            params,
-                            multipulse::Method::Pmlg,
-                            "Hhdec1",
-                        )?
-                        .into_program()?;
-                        HomoProgram {
-                            power,
-                            state_ticks: ramp::STEP_TICKS,
-                            states: waveform.states,
-                            words: waveform.words,
-                        }
-                    }
-                    Some("sam") => {
-                        let cycles = number("qHhdec1")?;
-                        let repeats = number("nHhdec1")?;
-                        let offset = number("ofHhdec1")?;
-                        ensure!(
-                            (1.0..=128.0).contains(&cycles)
-                                && cycles.fract() == 0.0
-                                && (1.0..=128.0).contains(&repeats)
-                                && repeats.fract() == 0.0
-                                && (-50_000.0..=50_000.0).contains(&offset),
-                            "400-MR SAM needs bounded cycle and repeat counts and offset"
-                        );
-                        sam_program(
-                            power,
-                            time("pwHhdec1", 0.2e-6, 0.01)?,
-                            cycles as u32,
-                            repeats as u32,
-                            offset,
-                        )?
-                    }
-                    Some("tppm" | "spinal") => {
-                        let pulses = number("qHhdec1")?;
-                        let table_size = number("nHhdec1")?;
-                        let phases = [number("ph1Hhdec1")?, number("ph2Hhdec1")?];
-                        let offset = number("ofHhdec1")?;
-                        ensure!(
-                            (1.0..=8192.0).contains(&pulses)
-                                && pulses.fract() == 0.0
-                                && (1.0..=64.0).contains(&table_size)
-                                && table_size.fract() == 0.0
-                                && phases.iter().all(|phase| (-360.0..=360.0).contains(phase))
-                                && (-50_000.0..=50_000.0).contains(&offset),
-                            "400-MR SPINAL needs bounded pulse count, phase values and offset"
-                        );
-                        let table_size = match table_size as u32 {
-                            1..=2 => 2,
-                            3..=16 => 16,
-                            17..=32 => 32,
-                            _ => 64,
-                        };
-                        spinal_program(
-                            power,
-                            time("pwHhdec1", 0.2e-6, 100e-6)?,
-                            pulses as u32,
-                            table_size,
-                            phases,
-                            offset,
-                        )?
-                    }
-                    _ => anyhow::bail!(
-                        "400-MR homonuclear decoupling uses FSLG, PMLG, SAM, TPPM, or SPINAL"
-                    ),
-                };
-                Some(program)
+        let power = fine("aHhdec1")?;
+        let program = match params.text("seqHhdec1") {
+            Some("fslg") => {
+                let (state_ticks, states, words) =
+                    Fslg::read_with_suffix(params, "Hhdec1", "homonuclear decoupling")?
+                        .into_waveform();
+                HomoProgram {
+                    power,
+                    state_ticks,
+                    states,
+                    words,
+                }
             }
-            _ => anyhow::bail!("400-MR homonuclear decoupling dmHhdec1 must be y or n"),
+            Some("pmlg") => {
+                let (power, waveform) = multipulse::Acquisition::read_with_suffix(
+                    params,
+                    multipulse::Method::Pmlg,
+                    "Hhdec1",
+                )?
+                .into_program()?;
+                HomoProgram {
+                    power,
+                    state_ticks: ramp::STEP_TICKS,
+                    states: waveform.states,
+                    words: waveform.words,
+                }
+            }
+            Some("sam") => {
+                let cycles = number("qHhdec1")?;
+                let repeats = number("nHhdec1")?;
+                let offset = number("ofHhdec1")?;
+                ensure!(
+                    (1.0..=128.0).contains(&cycles)
+                        && cycles.fract() == 0.0
+                        && (1.0..=128.0).contains(&repeats)
+                        && repeats.fract() == 0.0
+                        && (-50_000.0..=50_000.0).contains(&offset),
+                    "400-MR SAM needs bounded cycle and repeat counts and offset"
+                );
+                sam_program(
+                    power,
+                    time("pwHhdec1", 0.2e-6, 0.01)?,
+                    cycles as u32,
+                    repeats as u32,
+                    offset,
+                )?
+            }
+            Some("tppm" | "spinal") => {
+                let pulses = number("qHhdec1")?;
+                let table_size = number("nHhdec1")?;
+                let phases = [number("ph1Hhdec1")?, number("ph2Hhdec1")?];
+                let offset = number("ofHhdec1")?;
+                ensure!(
+                    (1.0..=8192.0).contains(&pulses)
+                        && pulses.fract() == 0.0
+                        && (1.0..=64.0).contains(&table_size)
+                        && table_size.fract() == 0.0
+                        && phases.iter().all(|phase| (-360.0..=360.0).contains(phase))
+                        && (-50_000.0..=50_000.0).contains(&offset),
+                    "400-MR SPINAL needs bounded pulse count, phase values and offset"
+                );
+                let table_size = match table_size as u32 {
+                    1..=2 => 2,
+                    3..=16 => 16,
+                    17..=32 => 32,
+                    _ => 64,
+                };
+                spinal_program(
+                    power,
+                    time("pwHhdec1", 0.2e-6, 100e-6)?,
+                    pulses as u32,
+                    table_size,
+                    phases,
+                    offset,
+                )?
+            }
+            _ => {
+                anyhow::bail!("400-MR homonuclear decoupling uses FSLG, PMLG, SAM, TPPM, or SPINAL")
+            }
         };
         Ok(program)
+    }
+
+    pub(in super::super) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
+        (self.state_ticks, self.states, self.words)
     }
 
     pub(super) fn record(&self, id: u32) -> Record {
@@ -171,7 +176,7 @@ impl HomoProgram {
         );
     }
 
-    fn ticks(&self) -> u64 {
+    pub(in super::super) fn ticks(&self) -> u64 {
         u64::from(self.state_ticks) * u64::from(self.states)
     }
 

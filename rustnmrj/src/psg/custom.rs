@@ -166,6 +166,7 @@ pub(crate) enum Event {
         channel: usize,
         axis: char,
     },
+    HomonuclearStart(usize),
     SweepStart {
         channel: usize,
         suffix: &'static str,
@@ -974,6 +975,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::ProgramStop(_)
             | Event::FslgStart { .. }
             | Event::SweepStart { .. }
+            | Event::HomonuclearStart(_)
             | Event::Contact { .. }
             | Event::SolidDseqStart { .. }
             | Event::SolidDseqStop(_)

@@ -57,6 +57,10 @@ const DDR_DATA_BYTES: u32 = 0x0400_0000;
 const DATA_DOUBLE: u32 = 2;
 const DATA_PACK: u32 = 4;
 
+pub(crate) fn homonuclear_duration(params: &Parameters) -> Result<f64> {
+    Ok(solids::HomoProgram::waveform(params)?.ticks() as f64 / CLOCK)
+}
+
 pub(crate) fn quadrupolar_sequence(name: &str) -> bool {
     solids::is_quadrupolar(name)
 }
@@ -947,6 +951,7 @@ mod tests {
             "psglib/hostoffsetdelay.c",
             "psglib/hostfslg.c",
             "psglib/hostsweep.c",
+            "psglib/homodec.c",
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
             "psglib/hostrotor.c",
@@ -1118,6 +1123,8 @@ mod tests {
                     "400mr-hostoffsetdelay.par",
                     "400mr-hostfslg.par",
                     "400mr-hostsweep.par",
+                    "400mr-homodec.par",
+                    "400mr-homodec-sam.par",
                     "400mr-hostsweep-offset.par",
                     "400mr-hostsimshape.par",
                     "400mr-hostptable.par",

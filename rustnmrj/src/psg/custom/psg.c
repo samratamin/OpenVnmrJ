@@ -9,6 +9,7 @@
 #include "solidcontact.h"
 #include "solidmpseqs.h"
 #include "solidpulses.h"
+#include "solidhhdec.h"
 #include "string.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
@@ -38,6 +39,8 @@ HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("fslg_start") void psg_fslg_start(int channel, int axis);
 HOST("sweep_start") void psg_sweep_start(int channel, const char *name);
+HOST("homonuclear_duration") double psg_homonuclear_duration(void);
+HOST("homonuclear_start") void psg_homonuclear_start(int channel);
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
@@ -722,7 +725,7 @@ static int mpseq_channel(const MPSEQ *seq)
         return 0;
     if (!strcmp(seq->ch, "dec"))
         return 1;
-    psg_abort("400-MR FSLG needs obs or dec");
+    psg_abort("400-MR multipulse playback needs obs or dec");
     return 0;
 }
 
@@ -775,7 +778,10 @@ void _mpseqon(MPSEQ seq, codeint phase)
         decon();
         decpwrf(seq.a);
     }
-    psg_fslg_start(channel, seq.seqName[4]);
+    if (!strcmp(seq.seqName, "hdec1H"))
+        psg_homonuclear_start(channel);
+    else
+        psg_fslg_start(channel, seq.seqName[4]);
 }
 
 void _mpseqoff(MPSEQ seq)
@@ -879,4 +885,44 @@ void _shape(SHAPE sweep, codeint phase)
         decoff();
         decunblank();
     }
+}
+
+MPDEC getmpdec(const char *name, int supercycle, double accumulated_phase,
+             double remainder, int record, int calculate)
+{
+    if (strcmp(name, "hdec1H") || supercycle || accumulated_phase != 0.0 ||
+        remainder != 0.0 || record || calculate != 1)
+        psg_abort("400-MR getmpdec needs hdec1H and default generation arguments");
+
+    MPDEC program = {0};
+    strcpy(program.seqName, name);
+    strcpy(program.mps.seqName, name);
+    char saved[MAXSTR];
+    getstr("dmHhdec1", saved);
+    if (strcmp(saved, "y") && strcmp(saved, "n"))
+        psg_abort("400-MR getmpdec needs dmHhdec1 set to y or n");
+    strcpy(program.dm, saved);
+
+    getstr("seqHhdec1", saved);
+    if (strcmp(saved, "fslg") && strcmp(saved, "pmlg") && strcmp(saved, "sam") &&
+        strcmp(saved, "tppm") && strcmp(saved, "spinal"))
+        psg_abort("400-MR getmpdec supports FSLG, PMLG, SAM, TPPM, and SPINAL");
+    strcpy(program.seq, saved);
+    strcpy(program.mpsName, saved);
+    strcpy(program.mpsName + strlen(saved), "H");
+
+    getstr("chHhdec1", saved);
+    if (strcmp(saved, "obs") && strcmp(saved, "dec"))
+        psg_abort("400-MR getmpdec needs an obs or dec channel");
+    strcpy(program.mps.ch, saved);
+    program.mps.a = getval("aHhdec1");
+    program.mps.n90 = !strcmp(program.seq, "sam") ? 8 : 16;
+    double count = getval((!strcmp(program.seq, "spinal") || !strcmp(program.seq, "tppm"))
+                           ? "qHhdec1" : "nHhdec1");
+    if (!(count >= 1.0 && count <= 8192.0) || count != (int)count)
+        psg_abort("400-MR getmpdec requires a bounded whole repeat count");
+    program.mps.nelem = (int)count;
+    program.mps.t = psg_homonuclear_duration();
+    program.mps.telem = program.mps.t / count;
+    return program;
 }

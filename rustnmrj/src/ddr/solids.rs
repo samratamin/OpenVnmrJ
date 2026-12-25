@@ -44,6 +44,7 @@ mod hetcor;
 mod hh2dhdec;
 #[path = "solids/homoecho.rs"]
 mod homoecho;
+pub(super) use homoecho::HomoProgram;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
 #[path = "solids/masapt.rs"]

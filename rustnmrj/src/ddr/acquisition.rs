@@ -31,7 +31,9 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 #[path = "timing.rs"]
 mod timing;
 
-pub(crate) use timing::{editable_parameter, quadrupolar_sequence, quadrupolar_whole_echo};
+pub(crate) use timing::{
+    editable_parameter, homonuclear_duration, quadrupolar_sequence, quadrupolar_whole_echo,
+};
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
 type Writer<T> = rustdds::with_key::DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
@@ -1763,6 +1765,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostfslg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsweep.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostsweep.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-homodec.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-homodec.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-homodec-sam.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-homodec-sam.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsweep-offset.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostsweep-offset.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsimshape.par"),
@@ -1854,6 +1860,8 @@ mod tests {
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
                             | "400mr-hostsweep.par"
+                            | "400mr-homodec.par"
+                            | "400mr-homodec-sam.par"
                             | "400mr-hostsweep-offset.par"
                             | "400mr-hostsimshape.par"
                             | "400mr-onepulhrr.par"
@@ -1907,6 +1915,8 @@ mod tests {
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
                     | "400mr-hostsweep.par"
+                    | "400mr-homodec.par"
+                    | "400mr-homodec-sam.par"
                     | "400mr-hostsweep-offset.par"
                     | "400mr-hostsimshape.par"
                     | "400mr-hostptable.par"
