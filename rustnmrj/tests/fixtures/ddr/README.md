@@ -324,3 +324,5 @@ capacity reply and requires the host to retry the query before download.
   zero or nonzero saved offsets.
 - The two-RF `onepuldec2` and `tancpxdec2` cases compare programmed
   and continuous-wave decoupling with the original two-channel branch.
+- The HSSMALL cases compare the eight-pulse receiver loop with
+  positive and negative fine-phase settings.

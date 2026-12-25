@@ -316,6 +316,8 @@ in the new acquisition's parameter copy.
   phase cycles with the same raw receiver timing.
   `br24q`, `mrev8q`, and `swwhh4` preserve the real-time preparation
   pulse widths and the saved acquisition windows.
+  `hssmall` preserves the eight-pulse small-angle diagnostic and the
+  signed phase offsets used during windowed acquisition.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

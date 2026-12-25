@@ -10,6 +10,8 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
+#[path = "solid_windows/hssmall.rs"]
+pub(super) mod hssmall;
 #[path = "solid_windows/phase_train.rs"]
 pub(super) mod phase_train;
 #[path = "solid_windows/shaped_pmlg.rs"]
@@ -77,7 +79,7 @@ pub(super) fn supports(name: &str) -> bool {
 }
 
 pub(super) fn uses_raw_receiver(name: &str) -> bool {
-    supports(name) || phase_train::supports(name) || name == "wpmlgxmx1d1"
+    supports(name) || phase_train::supports(name) || matches!(name, "wpmlgxmx1d1" | "hssmall")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -2146,6 +2146,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_hssmall_unsafe_power_and_recovery() {
+        for (name, value, diagnostic) in [
+            ("aXhssmall", 4096.0, "aXhssmall is outside"),
+            ("pwXhssmall", 13e-6, "do not fit in tau"),
+            ("npaXhssmall", 9.0, "requires an even sample count"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture("400mr-hssmall.par/procpar"),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe HSSMALL settings must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_windowed_receiver_and_rf_timing_errors() {
         let globals = fixture("global");
         for (name, value, diagnostic) in [

@@ -41,6 +41,7 @@ pub(super) enum Sequence {
     Windowed(super::solid_windows::Windowed),
     WindowedPhaseTrain(super::solid_windows::phase_train::WindowedPhaseTrain),
     WindowedShapedPmlg,
+    WindowedSmallAngle,
     WindowedIndirect(
         Indirect,
         super::solid_windows::phase_train::WindowedPhaseTrain,
@@ -627,6 +628,7 @@ impl Sequence {
                 Ok(Self::Onepul)
             }
             Some("wpmlgxmx1d1") => Ok(Self::WindowedShapedPmlg),
+            Some("hssmall") => Ok(Self::WindowedSmallAngle),
             Some(
                 name @ ("wpmlg2d" | "c7inadwpmlg2d" | "c7inadwdumbot2d" | "c7inadwdumbogen2d"),
             ) => Ok(Self::WindowedIndirect(
@@ -838,6 +840,8 @@ impl Sequence {
                 self,
                 Self::WindowedPhaseTrain(_) | Self::WindowedIndirect(..)
             ) && super::solid_windows::phase_train::PARAMETERS.contains(&name)
+            || matches!(self, Self::WindowedSmallAngle)
+                && super::solid_windows::hssmall::PARAMETERS.contains(&name)
             || matches!(self, Self::WindowedShapedPmlg)
                 && (super::solid_windows::phase_train::PARAMETERS.contains(&name)
                     || matches!(name, "nXwpmlg" | "ofXwpmlg"))
@@ -942,6 +946,9 @@ impl Sequence {
             }
             Self::Windowed(window) => elements.push(window.element()),
             Self::WindowedPhaseTrain(window) => elements.push(window.element()),
+            Self::WindowedSmallAngle => {
+                elements.push(super::solid_windows::hssmall::element(params)?);
+            }
             Self::WindowedShapedPmlg => {
                 elements.push(super::solid_windows::shaped_pmlg::element(
                     params, patterns,
