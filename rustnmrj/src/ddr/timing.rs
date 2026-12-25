@@ -2020,6 +2020,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_dipshift_overdrive_and_invalid_waveform_counts() {
+        let globals = fixture("global");
+        for (case, name, value, diagnostic) in [
+            (
+                "400mr-dipshftr12dfs.par",
+                "aHr12",
+                4096.0,
+                "quadrupolar aHr12",
+            ),
+            ("400mr-dipshftsr4dfs.par", "qHsr4", 0.0, "quadrupolar qHsr4"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(case).join("procpar"),
+                &fixture(""),
+                &globals,
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe DIPSHIFT setting must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_presto_overdrive_negative_delays_and_double_start() {
         let globals = fixture("global");
         let procpar = fixture("400mr-presto2cp.par").join("procpar");

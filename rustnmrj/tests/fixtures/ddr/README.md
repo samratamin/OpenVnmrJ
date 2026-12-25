@@ -287,3 +287,6 @@ capacity reply and requires the host to retry the query before download.
 - The four aluminum-27 PRESTO fixtures compare R18 pulse programs,
   width and offset changes, and the original two-step and four-step
   transfer timing. PRESTO2 is covered with CW and with decoupling off.
+- The aluminum-27 DIPSHIFT fixtures compare DFS, R12 or offset SR4
+  evolution, and the transition to programmed or CW acquisition
+  decoupling over six FIDs.

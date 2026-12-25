@@ -301,6 +301,8 @@ in the new acquisition's parameter copy.
   blocks and observe-pulse timing. PRESTO2 supports CW or disabled
   acquisition decoupling. The original compiler rejects a second start
   of programmed decoupling in PRESTO2.
+  `dipshftr12dfs` and `dipshftsr4dfs` use the saved DFS excitation,
+  R12 or SR4 F1 waveform, and spin echo before sampling.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

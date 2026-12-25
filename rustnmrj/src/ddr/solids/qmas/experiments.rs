@@ -15,6 +15,9 @@ pub(super) enum Experiment {
     DirectSweep {
         echo: bool,
     },
+    Dipshift {
+        sr4: bool,
+    },
     PhaseTest,
     Trapdor,
     MqTwoPulse,
@@ -47,6 +50,8 @@ impl Experiment {
     pub(super) fn read(name: &str) -> Option<Self> {
         Some(match name {
             "phasetest" => Self::PhaseTest,
+            "dipshftr12dfs" => Self::Dipshift { sr4: false },
+            "dipshftsr4dfs" => Self::Dipshift { sr4: true },
             "trapdor1d" => Self::Trapdor,
             "onepuldfs" | "onepulsfs" => Self::DirectSweep { echo: false },
             "hahnechodfs1d" => Self::DirectSweep { echo: true },
@@ -104,7 +109,7 @@ impl Experiment {
     }
 
     pub(super) fn decouples_before_pulses(self) -> bool {
-        !matches!(self, Self::Trapdor)
+        !matches!(self, Self::Trapdor | Self::Dipshift { .. })
     }
 
     fn direct_pair(
@@ -178,6 +183,9 @@ impl Experiment {
         maximum: f64,
         sweeps: &Sweeps,
     ) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
+        if let Self::Dipshift { sr4 } = self {
+            return dipshift(params, evolution, maximum, sweeps, sr4);
+        }
         if let Self::DirectSweep { echo } = self {
             return direct_sweep(params, echo, sweeps);
         }
@@ -234,7 +242,7 @@ impl Experiment {
                 ..
             }
         ) {
-            sweeps.0[0].power
+            sweeps.excitation[0].power
         } else {
             fine
         };
@@ -527,6 +535,56 @@ fn st_split(params: &Parameters, evolution: f64) -> Result<[f64; 3]> {
     Ok(fractions.map(|fraction| fraction * evolution))
 }
 
+fn dipshift(
+    params: &Parameters,
+    evolution: f64,
+    maximum: f64,
+    sweeps: &Sweeps,
+    sr4: bool,
+) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
+    let proton = if sr4 { "aHsr4" } else { "aHr12" };
+    let recoupling = amplitude_word(bound(params, proton, 0.01, 4095.0)?);
+    let excitation = duration(params, "pwX90", 0.05e-6, 100e-6)?;
+    let excite_power = amplitude_word(bound(params, "aX90", 0.01, 4095.0)?);
+    let echo = duration(params, "pwXecho", 0.05e-6, 100e-6)?;
+    let echo_power = amplitude_word(bound(params, "aXecho", 0.01, 4095.0)?);
+    let recovery = duration(params, "rd", 0.05e-6, 1.0e-3)?;
+    let first = (duration(params, "t1Xecho", 0.0, 1.0)? - echo / 2.0 - evolution).max(0.0);
+    let second = (duration(params, "t2Xecho", 0.0, 1.0)? - echo / 2.0 - recovery).max(0.0);
+    let sweep_width = sweeps.width(0);
+    Ok((
+        vec![
+            ObservePhase(Table(1)),
+            DecouplerPhase(Table(2)),
+            Fine(excite_power),
+            Operation::DecouplerFine(recoupling),
+        ],
+        vec![
+            Operation::Sweep {
+                index: 0,
+                width: sweep_width,
+                phase: Table(0),
+            },
+            ObservePhase(Table(1)),
+            Fine(excite_power),
+            Delay(delay_ticks(200e-6)),
+            pulse(excitation, Table(1)),
+            ObservePhase(Table(3)),
+            Fine(echo_power),
+            Operation::DipolarEvolution {
+                ticks: delay_ticks(evolution),
+                power: recoupling,
+            },
+            Operation::StartAcquisitionDecoupling,
+            Delay(delay_ticks(first)),
+            pulse(echo, Table(3)),
+            Delay(delay_ticks(second)),
+        ],
+        sweep_width as f64 / super::super::super::CLOCK + excitation + maximum + echo,
+        first + second,
+    ))
+}
+
 fn direct_sweep(
     params: &Parameters,
     echo: bool,
@@ -537,7 +595,7 @@ fn direct_sweep(
     let (phase, initial_power) = if echo {
         (Table(1), power)
     } else {
-        (Table(0), sweeps.0[0].power)
+        (Table(0), sweeps.excitation[0].power)
     };
     let preparation = vec![
         ObservePhase(phase),

@@ -272,6 +272,14 @@ pub(super) const PARAMETERS: &[&str] = &[
     "pwHr18",
     "qHr18",
     "ofHr18",
+    "aHr12",
+    "pwHr12",
+    "qHr12",
+    "ofHr12",
+    "aHsr4",
+    "pwHsr4",
+    "qHsr4",
+    "ofHsr4",
     "aXhxpto1",
     "pwXhxpto1",
     "t1HXpto1",
@@ -1328,6 +1336,11 @@ impl Onepul {
         if node == "rf1" {
             records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
         }
+        if node == "rf2"
+            && let Some(quadrupolar) = &self.quadrupolar
+        {
+            records.extend(quadrupolar.dipolar_record());
+        }
         if node == "rf1"
             && let Some(quadrupolar) = &self.quadrupolar
         {
@@ -1413,6 +1426,13 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(id) = self
+            .quadrupolar
+            .as_ref()
+            .and_then(qmas::Quadrupolar::dipolar_decoupling_id)
+        {
+            return id;
+        }
         if let Some(presto) = &self.presto {
             return presto.acquisition_id();
         }

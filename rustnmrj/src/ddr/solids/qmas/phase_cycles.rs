@@ -15,6 +15,12 @@ pub(super) struct Cycle {
 pub(super) fn cycle(name: &str, phase_two: bool, whole_echo: bool) -> Cycle {
     let (receiver, step, shifts, source): (usize, f64, &[(usize, u32, u32)], &[&[u32]]) =
         match (name, whole_echo) {
+            ("dipshftr12dfs" | "dipshftsr4dfs", _) => (
+                4,
+                0.0,
+                &[],
+                &[&[1; 4], &[0, 2, 0, 2], &[0; 4], &[0; 4], &[0, 2, 0, 2]],
+            ),
             ("phasetest", _) => (2, 0.0, &[], &[&[0; 4], &[1; 4], &[0, 2, 1, 3]]),
             ("trapdor1d", _) => (
                 3,

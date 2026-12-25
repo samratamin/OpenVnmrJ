@@ -4,7 +4,13 @@
 
 // Solidspack pulse programs with explicit DDS acquisition.
 use super::{AcquisitionDecoupling, CTSS, Fifo, Onepul, PHASE_OPH, PHASE_ZERO, RT_TABLE, TASSIGN};
-use super::{cpm::Cpm, decoupling, decoupling::Decoupler};
+use super::{
+    cpm::Cpm,
+    decoupling,
+    decoupling::Decoupler,
+    ramp,
+    recoupling::{Program, Segment, states},
+};
 use std::sync::Arc;
 
 #[path = "qmas/dfs.rs"]
@@ -39,6 +45,11 @@ enum Operation {
     DecouplerFine(u32),
     DecouplerTransmit(bool),
     Delay(u64),
+    DipolarEvolution {
+        ticks: u64,
+        power: u32,
+    },
+    StartAcquisitionDecoupling,
     Pulse {
         width: u64,
         phase: Phase,
@@ -64,7 +75,14 @@ impl Fam {
     }
 }
 
-pub(in super::super) struct Sweeps(Vec<dfs::Sweep>);
+pub(in super::super) struct Sweeps {
+    excitation: Vec<dfs::Sweep>,
+    dipolar: Option<Program>,
+}
+
+pub(super) fn dipshift(name: &str) -> bool {
+    matches!(name, "dipshftr12dfs" | "dipshftsr4dfs")
+}
 
 impl Sweeps {
     pub(in super::super) fn read(params: &Parameters) -> Result<Arc<Self>> {
@@ -73,7 +91,10 @@ impl Sweeps {
             .context("Missing quadrupolar seqfil")?;
         let suffixes: &[&str] = if name == "mqmas3qdfs2spltse2d" {
             &["dfsp", "dfs"]
-        } else if name.starts_with("mqmas3qdfs") || matches!(name, "onepuldfs" | "hahnechodfs1d") {
+        } else if name.starts_with("mqmas3qdfs")
+            || matches!(name, "onepuldfs" | "hahnechodfs1d")
+            || dipshift(name)
+        {
             &["dfs"]
         } else if name == "onepulsfs" {
             &["sfs"]
@@ -84,11 +105,48 @@ impl Sweeps {
             .iter()
             .map(|name| dfs::Sweep::read(params, name))
             .collect::<Result<_>>()?;
-        Ok(Arc::new(Self(sweeps)))
+        let dipolar = dipshift(name)
+            .then(|| {
+                let suffix = if name == "dipshftr12dfs" {
+                    "r12"
+                } else {
+                    "sr4"
+                };
+                let steps =
+                    states(duration(params, &format!("pwH{suffix}"), 0.4e-6, 200e-6)? / 2.0);
+                let offset = bound(params, &format!("ofH{suffix}"), -50_000.0, 50_000.0)?;
+                let count = bound(params, &format!("qH{suffix}"), 1.0, 32_767.0)?;
+                ensure!(
+                    count.fract() == 0.0,
+                    "400-MR DIPSHIFT repeat count must be an integer"
+                );
+                let total = u64::from(steps) * count as u64;
+                ensure!(
+                    total <= 250_000,
+                    "400-MR DIPSHIFT exceeds 250,000 waveform states"
+                );
+                let (phases, stride) = if suffix == "r12" {
+                    ([77.0, 285.0], 12)
+                } else {
+                    ([90.0, 270.0], 4)
+                };
+                let shifts = [0.0, 180.0, 120.0, 300.0, 240.0, 60.0];
+                let segment = (0..count as usize).map(|index| Segment {
+                    phase: (phases[index % 2] + shifts[index / stride % shifts.len()]) % 360.0,
+                    states: steps,
+                    gate: None,
+                });
+                Ok::<_, anyhow::Error>(Program::build(segment, offset, &mut 0.0, total as u32))
+            })
+            .transpose()?;
+        Ok(Arc::new(Self {
+            excitation: sweeps,
+            dipolar,
+        }))
     }
 
     fn width(&self, index: usize) -> u64 {
-        u64::from(self.0[index].width)
+        u64::from(self.excitation[index].width)
     }
 }
 
@@ -162,7 +220,7 @@ impl Quadrupolar {
         let phases = phase_cycles::cycle(name, second_phase, whole);
         let (preparation, acquisition, observed, conditional) =
             experiment.operations(params, evolution, maximum, &sweeps)?;
-        let (tx, off) = if decoupled && experiment.decouples_before_pulses() {
+        let (tx, off) = if decoupled && (experiment.decouples_before_pulses() || dipshift(name)) {
             (observed + conditional, 0.0)
         } else {
             (observed, conditional)
@@ -183,9 +241,11 @@ impl Quadrupolar {
     }
 
     pub(super) fn drives_decoupler(&self) -> bool {
-        self.acquisition
-            .iter()
-            .any(|op| matches!(op, Operation::DecouplerTransmit(true)))
+        self.sweeps.dipolar.is_some()
+            || self
+                .acquisition
+                .iter()
+                .any(|op| matches!(op, Operation::DecouplerTransmit(true)))
     }
 
     pub(super) fn initial_phase(&self) -> Option<(usize, u32)> {
@@ -200,11 +260,22 @@ impl Quadrupolar {
     pub(super) fn records(&self, first: u32, records: &mut Vec<super::Record>) {
         records.extend(
             self.sweeps
-                .0
+                .excitation
                 .iter()
                 .enumerate()
                 .map(|(i, sweep)| sweep.record(first + i as u32)),
         );
+    }
+
+    pub(super) fn dipolar_record(&self) -> Option<super::Record> {
+        self.sweeps
+            .dipolar
+            .as_ref()
+            .map(|program| super::super::pattern::record(2, program.words.clone()))
+    }
+
+    pub(super) fn dipolar_decoupling_id(&self) -> Option<u32> {
+        self.sweeps.dipolar.as_ref().map(|_| 3)
     }
 
     pub(super) fn ticks(&self) -> u64 {
@@ -267,7 +338,7 @@ impl Quadrupolar {
         for &op in &self.acquisition {
             output.apply(op)?;
         }
-        if !self.decouples_before_pulses {
+        if !self.decouples_before_pulses && self.sweeps.dipolar.is_none() {
             output.start_decoupling();
         }
         match node {
@@ -275,17 +346,18 @@ impl Quadrupolar {
             "rf2" if output.decoupling_asynchronously => {
                 // NVLOOP adds the later FAM iterations on RF2. DECPROGOFF
                 // carries the time for the first iteration.
-                let irradiation = if self.decouples_before_pulses {
-                    self.acquisition
-                        .iter()
-                        .map(|operation| match operation {
-                            Operation::Fam(fam) => fam.ticks(),
-                            _ => operation_ticks(operation),
-                        })
-                        .sum::<u64>()
-                } else {
-                    0
-                };
+                let irradiation = self
+                    .acquisition
+                    .iter()
+                    .skip_while(|operation| {
+                        !self.decouples_before_pulses
+                            && !matches!(operation, Operation::StartAcquisitionDecoupling)
+                    })
+                    .map(|operation| match operation {
+                        Operation::Fam(fam) => fam.ticks(),
+                        _ => operation_ticks(operation),
+                    })
+                    .sum::<u64>();
                 let ticks =
                     irradiation + scan.receiver_delay + scan.acquisition_delay + scan.acquisition;
                 scan.stop_decoupling(output.fifo, ticks);
@@ -481,6 +553,32 @@ impl Output<'_> {
             }
             Coarse(_) => self.delay(COARSE_SWITCH),
             Delay(ticks) => self.delay(ticks),
+            StartAcquisitionDecoupling => self.start_decoupling(),
+            DipolarEvolution { ticks, power } => {
+                if self.node == "rf2" {
+                    let waveform = self
+                        .sequence
+                        .sweeps
+                        .dipolar
+                        .as_ref()
+                        .context("Missing DIPSHIFT waveform")?;
+                    self.fifo.pending.push(0x0802_8028);
+                    self.phase(Phase::Table(2), "rf2", false);
+                    self.fifo.pending.extend([0x0800_6006, 0x1c00_0000 | power]);
+                    decoupling::start_program(
+                        self.fifo,
+                        2,
+                        ramp::STEP_TICKS,
+                        waveform.ticks() as u32,
+                        waveform.words.len() as u32 / waveform.states,
+                        self.scan.scans,
+                    );
+                    decoupling::stop_program(self.fifo, 2, ramp::STEP_TICKS, ticks);
+                } else {
+                    self.delay(ticks);
+                }
+            }
+
             Fam(fam) => self.fam(fam),
             Sweep {
                 index,
@@ -492,7 +590,7 @@ impl Output<'_> {
                 }
                 self.phase(phase, "rf1", false);
                 if self.node == "rf1" {
-                    let sweep = &self.sequence.sweeps.0[index];
+                    let sweep = &self.sequence.sweeps.excitation[index];
                     let id = first_sweep(self.scan) + index as u32;
                     let states = sweep.width / dfs::STATE_TICKS;
                     self.fifo
@@ -537,6 +635,14 @@ impl Output<'_> {
 }
 
 pub(super) fn first_sweep(scan: &Onepul) -> u32 {
+    if scan
+        .quadrupolar
+        .as_ref()
+        .and_then(Quadrupolar::dipolar_decoupling_id)
+        .is_some()
+    {
+        return 1;
+    }
     1 + u32::from(matches!(
         &scan.decoupling,
         AcquisitionDecoupling::PhaseModulated(_)
@@ -547,6 +653,7 @@ fn operation_ticks(op: &Operation) -> u64 {
     match *op {
         Operation::Fam(fam) => fam.ticks() * u64::from(fam.count),
         Operation::Delay(ticks)
+        | Operation::DipolarEvolution { ticks, .. }
         | Operation::Pulse { width: ticks, .. }
         | Operation::Sweep { width: ticks, .. } => ticks,
         Operation::Coarse(_) => COARSE_SWITCH,
