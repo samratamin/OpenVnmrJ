@@ -630,13 +630,26 @@ fn fine_phase(register: u32) -> Event {
 
 fn table(id: u32, phases: &[u32]) -> Vec<u32> {
     let size = phases.len() as u32;
-    if phases.iter().all(|&phase| phase < 2) {
-        let encoded = phases
-            .iter()
-            .enumerate()
-            .map(|(index, value)| value << index)
-            .sum();
-        vec![0xacd0_0081, 0x4000_0000 | id, size, 0, 1, 0, 1, 8, encoded]
+    if size > 1 && phases.iter().all(|&phase| phase < 2) {
+        let packed_len = size.div_ceil(32);
+        let mut words = vec![
+            0xacd0_0081,
+            0x4000_0000 | id,
+            size,
+            0,
+            1,
+            0,
+            1,
+            7 + packed_len,
+        ];
+        words.extend(phases.chunks(32).map(|chunk| {
+            chunk
+                .iter()
+                .enumerate()
+                .map(|(index, value)| value << index)
+                .sum::<u32>()
+        }));
+        words
     } else {
         let mut words = vec![0xacd0_0081, 0x4000_0000 | id, size, 0, 1, 0, 32, 7 + size];
         words.extend_from_slice(phases);

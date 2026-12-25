@@ -146,6 +146,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-wdumbogen1d-super.par", 1),
     ("400mr-wpmlg1d.par", 1),
     ("400mr-wpmlgxmx1d.par", 1),
+    ("400mr-wsam1d.par", 1),
+    ("400mr-wsam1d-second.par", 1),
     ("400mr-tancpxblew.par", 1),
     ("400mr-tancpxdumbo.par", 1),
     ("400mr-tancpxpmlg.par", 1),

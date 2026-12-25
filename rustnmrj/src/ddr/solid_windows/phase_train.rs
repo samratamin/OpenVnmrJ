@@ -48,6 +48,14 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
     "npaXwdumbot",
     "phXwdumbot",
     "rof3",
+    "aXwsam",
+    "pwXwsam",
+    "r1Xwsam",
+    "r2Xwsam",
+    "r3Xwsam",
+    "tauXwsam",
+    "npaXwsam",
+    "qXwsam",
     "aXwpmlg",
     "pwXwpmlg",
     "r1Xwpmlg",
@@ -75,12 +83,19 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
 pub(in super::super) fn supports(name: &str) -> bool {
     matches!(
         name,
-        "wdumbo1d" | "wdumbot1d" | "wdumboxmx1d" | "wdumbogen1d" | "wpmlg1d" | "wpmlgxmx1d"
+        "wdumbo1d"
+            | "wdumbot1d"
+            | "wdumboxmx1d"
+            | "wdumbogen1d"
+            | "wpmlg1d"
+            | "wpmlgxmx1d"
+            | "wsam1d"
     )
 }
 
 pub(in super::super) struct WindowedPhaseTrain {
     phases: Vec<u32>,
+    amplitudes: Option<Vec<u32>>,
     receiver_phases: [u32; 4],
     steps_per_cycle: u32,
     base_phase_scale: u32,
@@ -121,12 +136,15 @@ impl WindowedPhaseTrain {
         let level =
             |key: &str| number(key, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
         let tilted = name == "wdumbot1d";
+        let sam = name == "wsam1d";
         let pmlg = matches!(name, "wpmlg1d" | "wpmlgxmx1d");
         let generated = name == "wdumbogen1d";
         let xmx = matches!(name, "wdumboxmx1d" | "wpmlgxmx1d");
-        let two_prep = !tilted && !xmx;
+        let two_prep = !tilted && !xmx && !sam;
         let suffix = if pmlg {
             "wpmlg"
+        } else if sam {
+            "wsam"
         } else if tilted {
             "wdumbot"
         } else {
@@ -134,6 +152,7 @@ impl WindowedPhaseTrain {
         };
         let setting = |prefix| time(&format!("{prefix}X{suffix}"), 0.0, 1e-3);
         let width = setting(if tilted { "pw1" } else { "pw" })?;
+        let mut amplitudes = None;
         let tilt = if tilted {
             let ticks = delay_ticks(setting("pw2")?);
             ensure!(
@@ -154,7 +173,30 @@ impl WindowedPhaseTrain {
         };
         let prep_power = level(if two_prep { "aXprep1" } else { "aXprep" })?;
         let prep_phase = number(if two_prep { "phXprep1" } else { "phXprep" }, -360.0, 360.0)?;
-        let (divisor, supercycle, phase_angles) = if pmlg {
+        let (divisor, supercycle, phase_angles) = if sam {
+            let q = number("qXwsam", 1.0, 512.0)?;
+            ensure!(q.fract() == 0.0, "400-MR WSAM qXwsam must be an integer");
+            let level = number("aXwsam", 0.01, 4095.0)?;
+            let step_seconds = 300e-9;
+            let multiple = q * step_seconds;
+            let rounded = (width / multiple + 0.5 + 1e-14).floor() * multiple;
+            let steps = (rounded / step_seconds + 0.5 + 1e-14) as u32;
+            ensure!(
+                (2..=4096).contains(&steps),
+                "400-MR WSAM phase and amplitude count is outside 2–4096"
+            );
+            let mut phase_angles = Vec::with_capacity(steps as usize);
+            let mut amplitude_values = Vec::with_capacity(steps as usize);
+            for index in 0..steps {
+                let angle = std::f64::consts::TAU * (f64::from(index) + 0.5) * q / f64::from(steps);
+                let value = level * angle.cos();
+                amplitude_values.push((value.abs() + 0.5 + 1e-14) as u32);
+                // WSAM sends 0 and 2 to the fine-phase register.
+                phase_angles.push(if value < 0.0 { 2.0 * PHASE_SCALE } else { 0.0 });
+            }
+            amplitudes = Some(amplitude_values);
+            (steps, false, phase_angles)
+        } else if pmlg {
             let limit = if xmx { 128.0 } else { 256.0 };
             let q = number("qXwpmlg", -limit, limit)?;
             ensure!(
@@ -180,8 +222,12 @@ impl WindowedPhaseTrain {
             (DUMBO_PHASES.len() as u32, xmx, DUMBO_PHASES.to_vec())
         };
         let steps_per_cycle = phase_angles.len() as u32;
-        let step = (width * CLOCK / f64::from(divisor) + 0.5 + 1e-14) as u64;
-        let offset = if pmlg {
+        let step = if sam {
+            delay_ticks(300e-9)
+        } else {
+            (width * CLOCK / f64::from(divisor) + 0.5 + 1e-14) as u64
+        };
+        let offset = if pmlg || sam {
             0
         } else {
             phase_steps(number(&format!("phX{suffix}"), -360.0, 360.0)?)
@@ -197,7 +243,7 @@ impl WindowedPhaseTrain {
         }
         let receiver_phases = if tilted {
             [2, 0, 2, 0]
-        } else if pmlg {
+        } else if pmlg || sam {
             [2, 0, 3, 1]
         } else {
             [2, 0, 1, 3]
@@ -218,7 +264,13 @@ impl WindowedPhaseTrain {
             "400-MR DUMBO requires an even sample count and matching rof3 and r3"
         );
         let sample = samples * RAW_DWELL / 2.0;
-        let requested_pulse = if pmlg { 2.0 * width } else { width };
+        let requested_pulse = if sam {
+            f64::from(divisor) * 300e-9
+        } else if pmlg {
+            2.0 * width
+        } else {
+            width
+        };
         let acquisition_delay = tau - requested_pulse - before - after - r3 - sample;
         ensure!(
             step >= 4 && acquisition_delay >= 0.05e-6,
@@ -249,6 +301,7 @@ impl WindowedPhaseTrain {
         );
         Ok(Self {
             phases,
+            amplitudes,
             receiver_phases,
             steps_per_cycle,
             base_phase_scale,
@@ -278,62 +331,73 @@ impl WindowedPhaseTrain {
         } else {
             [51, 50, 2, 1, 10]
         };
-        let mut setup = vec![
-            0xacd0_0065,
-            20,
-            26,
-            STEP_COUNT,
-            0xacd0_0065,
-            20,
-            26,
-            STEP_COUNTER,
-            0xacd0_0067,
-            self.steps_per_cycle,
-            STEP_COUNT,
-            0xacd0_0065,
-            20,
-            26,
-            CYCLES,
-            0xacd0_0065,
-            20,
-            26,
-            CYCLE_COUNTER,
-            0xacd0_0067,
-            self.count,
-            CYCLES,
-            0xacd0_0065,
-            20,
-            26,
-            BASE_PHASE,
-            0xacd0_0065,
-            20,
-            26,
-            STEP_PHASE,
-            0xacd0_0065,
-            20,
-            26,
-            STEP_INDEX,
-            0xacd0_0067,
-            0,
-            STEP_INDEX,
-            0xacd0_0065,
-            20,
-            26,
-            QUARTER_TURN,
-        ];
-        if tilted {
-            setup.extend([
-                0xacd0_0065,
-                20,
-                26,
-                TILT_FIRST,
-                0xacd0_0065,
-                20,
-                26,
-                TILT_SECOND,
-            ]);
+        let sam = self.amplitudes.is_some();
+        let [
+            loop_count,
+            loop_counter,
+            base_phase,
+            step_phase,
+            step_index,
+            inner_count,
+            inner_counter,
+        ] = if sam {
+            [59, 58, 57, 56, 54, 53, 52]
+        } else {
+            [
+                CYCLES,
+                CYCLE_COUNTER,
+                BASE_PHASE,
+                STEP_PHASE,
+                STEP_INDEX,
+                STEP_COUNT,
+                STEP_COUNTER,
+            ]
+        };
+        let amplitude_register = 55;
+        let mut setup = Vec::new();
+        let mut initial_phase: Vec<(usize, u32)> = Vec::new();
+        if !sam {
+            initial_value(
+                &mut setup,
+                &mut initial_phase,
+                inner_count,
+                inner_counter,
+                self.steps_per_cycle,
+            );
         }
-        setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
+        initial_value(
+            &mut setup,
+            &mut initial_phase,
+            loop_count,
+            loop_counter,
+            self.count,
+        );
+        for register in [base_phase, step_phase] {
+            allocate(&mut setup, register);
+        }
+        if sam {
+            allocate(&mut setup, amplitude_register);
+        }
+        allocate(&mut setup, step_index);
+        setup.extend([0xacd0_0067, 0, step_index]);
+        if sam {
+            initial_value(
+                &mut setup,
+                &mut initial_phase,
+                inner_count,
+                inner_counter,
+                self.steps_per_cycle,
+            );
+        } else {
+            allocate(&mut setup, QUARTER_TURN);
+            if tilted {
+                allocate(&mut setup, TILT_FIRST);
+                allocate(&mut setup, TILT_SECOND);
+            }
+            setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
+            initial_phase.push((QUARTER_TURN as usize, self.base_phase_scale));
+        }
+        initial_phase.push((phase_register as usize, self.prep_phase));
         setup.extend(table(receiver, &self.receiver_phases));
         setup.extend([
             0xacd0_007f,
@@ -393,22 +457,24 @@ impl WindowedPhaseTrain {
             blank(1, true),
             Event::PhaseCode(table(window, &[0; 4])),
         ]);
-        let mut base = vec![0xacd0_007f, window, 2, BASE_PHASE];
+        let mut base = vec![0xacd0_007f, window, 2, base_phase];
         if tilted {
             base.extend([
                 0xacd0_0066,
                 30,
-                BASE_PHASE,
+                base_phase,
                 27,
                 TILT_FIRST,
                 0xacd0_0066,
                 30,
-                BASE_PHASE,
+                base_phase,
                 29,
                 TILT_SECOND,
             ]);
         }
-        base.extend([0xacd0_0066, 32, BASE_PHASE, QUARTER_TURN, BASE_PHASE]);
+        if !sam {
+            base.extend([0xacd0_0066, 32, base_phase, QUARTER_TURN, base_phase]);
+        }
         if tilted {
             for register in [TILT_FIRST, TILT_SECOND] {
                 base.extend([0xacd0_0066, 32, register, QUARTER_TURN, register]);
@@ -416,12 +482,12 @@ impl WindowedPhaseTrain {
         }
         let mut cycle = Vec::new();
         let reset_index =
-            || Event::PhaseCode(vec![0xacd0_0066, 31, STEP_INDEX, STEP_INDEX, STEP_INDEX]);
-        events.extend([
-            Event::PhaseCode(base),
-            Event::FinePower(self.power),
-            blank(0, false),
-        ]);
+            || Event::PhaseCode(vec![0xacd0_0066, 31, step_index, step_index, step_index]);
+        events.push(Event::PhaseCode(base));
+        if !sam {
+            events.push(Event::FinePower(self.power));
+        }
+        events.push(blank(0, false));
         if let Some(tilt) = self.tilt {
             cycle.extend([
                 fine_phase(TILT_FIRST),
@@ -457,36 +523,40 @@ impl WindowedPhaseTrain {
         } else {
             cycle.push(tx(true));
         }
+        let mut steps_body = vec![
+            Event::PhaseCode(table(steps, &self.phases)),
+            Event::PhaseCode(vec![0xacd0_007f, steps, step_index, step_phase]),
+        ];
+        if let Some(amplitudes) = &self.amplitudes {
+            steps_body.extend([
+                Event::PhaseCode(table(steps - 1, amplitudes)),
+                Event::PhaseCode(vec![0xacd0_007f, steps - 1, step_index, amplitude_register]),
+            ]);
+        }
+        steps_body.extend([
+            Event::PhaseCode(vec![
+                0xacd0_0064,
+                2,
+                step_index,
+                0xacd0_0066,
+                30,
+                base_phase,
+                step_phase,
+                step_phase,
+            ]),
+            fine_phase(step_phase),
+        ]);
+        if sam {
+            steps_body.push(Event::VariableFinePower(amplitude_register));
+        }
+        steps_body.push(Event::Delay(self.step));
         cycle.extend([
-            counted_loop(
-                STEP_COUNT,
-                STEP_COUNTER,
-                self.steps_per_cycle,
-                vec![
-                    Event::PhaseCode(table(steps, &self.phases)),
-                    Event::PhaseCode(vec![
-                        0xacd0_007f,
-                        steps,
-                        STEP_INDEX,
-                        STEP_PHASE,
-                        0xacd0_0064,
-                        2,
-                        STEP_INDEX,
-                        0xacd0_0066,
-                        30,
-                        BASE_PHASE,
-                        STEP_PHASE,
-                        STEP_PHASE,
-                    ]),
-                    fine_phase(STEP_PHASE),
-                    Event::Delay(self.step),
-                ],
-            ),
+            counted_loop(inner_count, inner_counter, self.steps_per_cycle, steps_body),
             tx(false),
             Event::Delay(self.after),
         ]);
         events.extend([
-            counted_loop(CYCLES, CYCLE_COUNTER, self.count, cycle),
+            counted_loop(loop_count, loop_counter, self.count, cycle),
             blank(0, false),
             Event::EndAcquisition,
             blank(0, false),
@@ -495,15 +565,27 @@ impl WindowedPhaseTrain {
         Element {
             events,
             phase_code: Vec::new(),
-            initial_phase: vec![
-                (STEP_COUNT as usize, self.steps_per_cycle),
-                (CYCLES as usize, self.count),
-                (QUARTER_TURN as usize, self.base_phase_scale),
-                (phase_register as usize, self.prep_phase),
-            ],
+            initial_phase,
             solid: None,
         }
     }
+}
+
+fn allocate(words: &mut Vec<u32>, register: u32) {
+    words.extend([0xacd0_0065, 20, 26, register]);
+}
+
+fn initial_value(
+    words: &mut Vec<u32>,
+    low_core: &mut Vec<(usize, u32)>,
+    register: u32,
+    counter: u32,
+    value: u32,
+) {
+    allocate(words, register);
+    allocate(words, counter);
+    words.extend([0xacd0_0067, value, register]);
+    low_core.push((register as usize, value));
 }
 
 fn pmlg_angles(q: f64) -> Vec<f64> {

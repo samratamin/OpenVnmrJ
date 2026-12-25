@@ -318,6 +318,8 @@ in the new acquisition's parameter copy.
   `wdumboxmx1d`, `wdumbogen1d`, `wpmlg1d`, and `wpmlgxmx1d` preserve
   the saved Fourier coefficients, phase-ramp direction, and optional
   phase supercycles used in windowed detection.
+  `wsam1d` uses the saved SAM rotor-cycle count and RF level to
+  generate the phase and amplitude tables inside the receiver loop.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

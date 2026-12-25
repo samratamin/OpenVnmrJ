@@ -303,3 +303,6 @@ capacity reply and requires the host to retry the query before download.
 - The DUMBO and PMLG supercycle cases compare the table-driven phase
   steps, including negative PMLG winding and Fourier-generated DUMBO
   with and without its supercycle.
+- Two WSAM cases compare the variable fine-power instruction, the
+  phase and amplitude tables, and receiver timing at different rotor
+  cycle counts and pulse widths.

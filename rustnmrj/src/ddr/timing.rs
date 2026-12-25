@@ -2144,6 +2144,9 @@ mod tests {
     #[test]
     fn rejects_invalid_400mr_windowed_phase_train_settings() {
         for (case, name, value, diagnostic) in [
+            ("wsam1d", "aXwsam", 4096.0, "wsam1d aXwsam"),
+            ("wsam1d", "qXwsam", 3.5, "must be an integer"),
+            ("wsam1d", "pwXwsam", 0.0, "count is outside 2–4096"),
             ("wpmlg1d", "qXwpmlg", 0.0, "must be a nonzero integer"),
             ("wpmlgxmx1d", "qXwpmlg", 129.0, "outside"),
             ("wdumbogen1d", "qXdcf", 47.0, "even phase count"),

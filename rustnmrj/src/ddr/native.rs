@@ -487,6 +487,9 @@ impl Timeline<'_> {
                         fifo.phase(register);
                     }
                 }
+                Event::VariableFinePower(register) if self.channel == Some(0) => {
+                    emit_phase_code(fifo, &[0xacd0_012d, 16, register]);
+                }
                 Event::ExternalGate(count) => fifo.external_gate(self.node, count),
                 Event::VariableDelay {
                     register, factor, ..

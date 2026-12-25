@@ -167,6 +167,7 @@ pub(super) enum Event {
         phase: u32,
     },
     FinePower(u32),
+    VariableFinePower(u32),
     DecFinePower(u32),
     CoarsePower {
         channel: usize,
@@ -528,6 +529,7 @@ impl Event {
             | Self::AmplifierBlank { .. } => 0,
             Self::CarrierOffset { .. } => super::startup::OFFSET_TICKS,
             Self::FinePower(_)
+            | Self::VariableFinePower(_)
             | Self::DecFinePower(_)
             | Self::PhaseCode(_)
             | Self::GradientLevel(_) => 0,
@@ -564,6 +566,7 @@ impl Event {
                 | Self::WindowPulse { .. }
                 | Self::VariableDelay { .. }
                 | Self::ExternalGate(_)
+                | Self::VariableFinePower(_)
                 | Self::ReceiverGate { .. }
                 | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
