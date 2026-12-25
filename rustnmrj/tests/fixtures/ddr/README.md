@@ -218,3 +218,6 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-hostquad.par` and `400mr-hostquad-carbon.par` verify RF1
   gating, coarse and fine power, and the original duty-cycle calculation
   with the saved aluminium and carbon profiles.
+- `400mr-hostquadduplex.par` and `400mr-hostquadprog.par` compare simultaneous
+  RF1 and RF2 pulses and controller timing through programmed proton
+  decoupling and loops on the aluminium observe profile.

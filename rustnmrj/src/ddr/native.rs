@@ -140,8 +140,9 @@ impl Program {
         let low_core = startup.low_core(scan, increments, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
+                || (custom_low_band && startup.is_shared_rf())
                 || !elements.iter().any(Element::needs_rf2),
-            "Native custom RF2 pulses require the low-band C13 channel with H1 observe"
+            "Native 400-MR RF2 requires the validated H1/C13 or low-band observe/H1 channel mapping"
         );
         let mut controllers = BTreeMap::new();
         let mut used = 0;

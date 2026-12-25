@@ -250,9 +250,10 @@ in the new acquisition's parameter copy.
   the saved waveforms and calibration. Custom sequences can also read
   optional parameters, CURRENT activation flags, and saved numeric arrays
   through `getvalnwarn`, `getstrnwarn`, `var_active`, and `getarray`.
-  Custom RF1 programs can observe H1, C13, and the supported quadrupolar
-  nuclei. Custom solids can include `soliddutycycle.h` to calculate and
-  enforce their duty limit before any controller download.
+  Custom programs can observe H1 or use C13 and supported quadrupolar
+  nuclei on RF1 with H1 on RF2. The solids mapping supports RF2 pulses and
+  programmable proton decoupling. Include `soliddutycycle.h` to calculate
+  and enforce the sequence's RF duty limit before controller download.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences

@@ -513,12 +513,29 @@ impl Transfer {
                     return Ok((data, nodes));
                 }
             }
-            ensure!(
-                Instant::now() < deadline,
-                "DDS controller discovery incomplete. Required {:?}. Discovered {:?}",
-                self.control.keys(),
-                self.monitor.endpoints.download_nodes.values()
-            );
+            if Instant::now() >= deadline {
+                let endpoints = &self.monitor.endpoints;
+                let readers = |guid| endpoints.readers.get(&guid).map_or(0, BTreeSet::len);
+                let writers = |guid| endpoints.writers.get(&guid).map_or(0, BTreeSet::len);
+                let downloads: BTreeMap<_, _> = self
+                    .control
+                    .iter()
+                    .map(|(node, writer)| (node.as_str(), readers(writer.guid())))
+                    .collect();
+                bail!(
+                    "DDS controller discovery timed out after {} s on domain {}. \
+                     Matched download readers per controller {downloads:?}, DDR1 uplink readers {}, \
+                     FID stream writers {}, download reply writers {}. \
+                     Detected download topics for {:?}. Each download topic, the DDR1 uplink, \
+                     and the FID stream require exactly one matching endpoint.",
+                    DISCOVERY_TIMEOUT.as_secs(),
+                    self.monitor.domain.domain_id(),
+                    readers(self.uplink.guid()),
+                    writers(self.data.guid()),
+                    writers(self.replies.guid()),
+                    endpoints.download_nodes.values()
+                );
+            }
             thread::sleep(POLL);
         }
     }
@@ -1439,6 +1456,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostquad.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostquad-carbon.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostquad-carbon.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostquadduplex.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostquadduplex.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostquadprog.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostquadprog.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
@@ -1519,6 +1540,8 @@ mod tests {
                             | "400mr-hostparam.par"
                             | "400mr-hostquad.par"
                             | "400mr-hostquad-carbon.par"
+                            | "400mr-hostquadduplex.par"
+                            | "400mr-hostquadprog.par"
                     ));
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
@@ -1550,6 +1573,8 @@ mod tests {
                     | "400mr-hostparam.par"
                     | "400mr-hostquad.par"
                     | "400mr-hostquad-carbon.par"
+                    | "400mr-hostquadduplex.par"
+                    | "400mr-hostquadprog.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
