@@ -23,6 +23,7 @@ typedef struct {
     double a, pw, r1, r2, r3, tau, t1, t2, dtaua, npa, npa1, cycles;
     double rtau, apdelay, dtau;
     codeint vcycles, vcount, vphase, vstep, istep, tstep, ta, tb, va, vb;
+    codeint vcycles1, vcount1;
 } WMPA;
 
 WMPA gettoss4(const char *name);
@@ -45,6 +46,8 @@ WMPA getswwhh4(const char *name);
 void _swwhh4(WMPA train, codeint phase);
 WMPA gethssmall(const char *name);
 void _hssmall(WMPA train, codeint phase);
+WMPA getwpmlg(const char *name);
+void _wpmlg(WMPA train, codeint phase);
 
 WMPA getcpmg(const char *name);
 void _cpmg(WMPA train, codeint phase);

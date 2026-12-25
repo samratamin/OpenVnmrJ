@@ -1872,6 +1872,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostwindowpmlg.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostwindowpmlg-positive.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsmallangle.par"),
                     (
                         0,
@@ -1891,6 +1898,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostwindowpmlg.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostwindowpmlg-positive.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostsmallangle.par"),
                     (
                         0,
@@ -2016,6 +2030,8 @@ mod tests {
                             | "400mr-hostfslg.par"
                             | "400mr-hostcpmg.par"
                             | "400mr-hostmrevmodule.par"
+                            | "400mr-hostwindowpmlg.par"
+                            | "400mr-hostwindowpmlg-positive.par"
                             | "400mr-hostsmallangle.par"
                             | "400mr-hostsmallangle-second.par"
                             | "400mr-hostwindowbr24.par"
@@ -2104,6 +2120,8 @@ mod tests {
                     | "400mr-hostfslg.par"
                     | "400mr-hostcpmg.par"
                     | "400mr-hostmrevmodule.par"
+                    | "400mr-hostwindowpmlg.par"
+                    | "400mr-hostwindowpmlg-positive.par"
                     | "400mr-hostsmallangle.par"
                     | "400mr-hostsmallangle-second.par"
                     | "400mr-hostwindowbr24.par"

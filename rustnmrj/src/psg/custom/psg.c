@@ -1787,8 +1787,7 @@ void _idref(WMPA pulse, DSEQ decoupling, codeint phase)
 }
 
 
-static WMPA window_timing(const char *name, const char *expected, int periods,
-                           int extra_pulses, int long_window)
+static WMPA window_parameters(const char *name, const char *expected)
 {
     if (strcmp(name, expected))
         psg_abort("400-MR windowed pulse train name must match its observe-channel generator");
@@ -1807,6 +1806,13 @@ static WMPA window_timing(const char *name, const char *expected, int periods,
     train.r3 = shape_number(name, "r3");
     train.tau = shape_number(name, "tau");
     train.npa = shape_number(name, "npa");
+    return train;
+}
+
+static WMPA window_timing(const char *name, const char *expected, int periods,
+                           int extra_pulses, int long_window)
+{
+    WMPA train = window_parameters(name, expected);
     train.dtau = train.tau - train.pw - train.r1 - train.r2;
     train.dtaua = train.dtau - train.r3 - train.npa * 1.0e-7;
     if (long_window)
@@ -2017,4 +2023,63 @@ void _hssmall(WMPA train, codeint phase)
     obsblank();
     window_adc(train);
     endloop(train.vcount);
+}
+
+WMPA getwpmlg(const char *name)
+{
+    WMPA train = window_parameters(name, "wpmlgX");
+    double q = shape_number(name, "q");
+    if (q == 0.0 || q < -128.0 || q > 128.0 || q != (int)q)
+        psg_abort("400-MR windowed PMLG needs a nonzero integral phase step count");
+    int half = q < 0.0 ? -(int)q : (int)q;
+    double sign = q < 0.0 ? -1.0 : 1.0;
+    train.dtaua = train.tau - 2.0 * train.pw - train.r1 - train.r2 - train.r3 - train.npa * 1.0e-7;
+    double cycles = np / (train.tau * 2.0 * sw);
+    train.pw = roundoff(train.pw / half, 12.5e-9);
+    if (!(train.pw >= 0.05e-6 && train.pw <= 100e-6 &&
+          train.dtaua >= 0.05e-6 && cycles >= 1.0 && cycles < 32769.0))
+        psg_abort("400-MR windowed PMLG needs 1–32768 cycles with positive RF and receiver intervals");
+    const double phase_step = 360.0 / 65536.0;
+    const double delta = 360.0 / (__builtin_sqrt(3.0) * half);
+    int phases[256];
+    for (int i = 0; i < half; ++i) {
+        double ascending = sign * (i * delta + delta / 2.0);
+        double descending = 180.0 + sign * ((half - i) * delta - delta / 2.0);
+        phases[i] = (int)roundoff(roundphase(ascending, phase_step) / phase_step, 1.0);
+        phases[i + half] = (int)roundoff(roundphase(descending, phase_step) / phase_step, 1.0);
+    }
+    train.vcycles1 = setvvarname();
+    train.vcount1 = setvvarname();
+    initval(2.0 * half, train.vcycles1);
+    train.cycles = (int)cycles;
+    train = window_registers(train, 2 * half, phases);
+    train.va = setvvarname();
+    initval(2048.0, train.va);
+    return train;
+}
+
+void _wpmlg(WMPA train, codeint phase)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR windowed PMLG needs the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    mult(train.vphase, train.va, train.vphase);
+    obspwrf(train.a);
+    obsunblank();
+    sub(train.istep, train.istep, train.istep);
+    loop(train.vcycles, train.vcount);
+    obsblank();
+    window_adc(train);
+    obsunblank();
+    delay(train.r1);
+    xmtron();
+    loop(train.vcycles1, train.vcount1);
+    window_phase(train);
+    xmtrphase(train.vstep);
+    delay(train.pw);
+    endloop(train.vcount1);
+    xmtroff();
+    delay(train.r2);
+    endloop(train.vcount);
+    obsunblank();
 }
