@@ -18,6 +18,8 @@ pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
 #[path = "solids/coherent_train.rs"]
 mod coherent_train;
 pub(super) use coherent_train::Train as CoherentTrain;
+#[path = "solids/codex.rs"]
+mod codex;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
 #[path = "solids/detected_hetcor.rs"]
@@ -476,6 +478,7 @@ pub(super) struct Onepul {
     mas_hsqc: Option<mas_hsqc::MasHsqc>,
     offset_hetcor: Option<offset_hetcor::OffsetHetcor>,
     detected_hetcor: Option<detected_hetcor::DetectedHetcor>,
+    codex: Option<codex::Codex>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -779,6 +782,9 @@ impl Onepul {
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
+        let codex = (sequence == Some("codex1d"))
+            .then(|| codex::Codex::read(params, relaxation))
+            .transpose()?;
         let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
         let transfer_name = sequence.filter(|name| transfers::NAMES.contains(name));
         let uses_recoupling = recoupling_programs.is_some();
@@ -847,6 +853,7 @@ impl Onepul {
             || hmqc_settings.is_some()
             || hsqc_settings.is_some()
             || offset_hetcor_settings.is_some()
+            || codex.is_some()
             || hdec_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
@@ -882,6 +889,7 @@ impl Onepul {
             || hmqc_settings.is_some()
             || hsqc_settings.is_some()
             || offset_hetcor_settings.is_some()
+            || codex.is_some()
             || hdec_settings.is_some()
             || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
@@ -948,6 +956,11 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &codex {
+            let (active, inactive) = experiment.duty(&decoupling);
+            tx += active as f64 / super::CLOCK;
+            off += inactive as f64 / super::CLOCK;
+        }
         if let Some(experiment) = &shaped_two {
             let enabled = !matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
             tx += experiment.duty_ticks(enabled) as f64 / super::CLOCK;
@@ -1433,7 +1446,8 @@ impl Onepul {
         let mut cp_relaxation = None;
         let mut inversion = None;
         if let Some(delay) = relaxation.filter(|_| {
-            spin.is_none()
+            codex.is_none()
+                && spin.is_none()
                 && contact_lock.is_none()
                 && shaped_two.is_none()
                 && rotational_resonance.is_none()
@@ -1570,6 +1584,7 @@ impl Onepul {
             mas_hsqc,
             offset_hetcor,
             detected_hetcor,
+            codex,
             rotational_resonance,
             moist,
             rfdr,
@@ -1639,6 +1654,10 @@ impl Onepul {
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
             + self.mas_hmqc.as_ref().map_or(0, mas_hmqc::MasHmqc::ticks)
             + self.mas_hsqc.as_ref().map_or(0, mas_hsqc::MasHsqc::ticks)
+            + self.codex.as_ref().map_or(0, |experiment| {
+                let (active, inactive) = experiment.duty(&self.decoupling);
+                active + inactive
+            })
             + self.detected_hetcor.as_ref().map_or(0, |experiment| {
                 let (active, inactive) = experiment.duty_times(0);
                 active + inactive
@@ -1767,6 +1786,7 @@ impl Onepul {
                     .and_then(qmas::Quadrupolar::initial_phase),
             )
             .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
+            .chain(self.codex.as_ref().map(codex::Codex::initial_phase))
             .chain(
                 self.tancpxhdec
                     .as_ref()
@@ -1898,6 +1918,11 @@ impl Onepul {
         {
             records.push(ramp.record(self.contact_pattern_id()));
         }
+        if node == "rf2"
+            && let Some(experiment) = &self.codex
+        {
+            records.extend(experiment.record(self));
+        }
         if let Some(experiment) = &self.shaped_refocused {
             records.extend(experiment.pattern(self, node));
         }
@@ -1995,6 +2020,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.codex {
+            return experiment.acquisition_id(self);
+        }
         if let Some(experiment) = &self.offset_hetcor {
             return experiment.settings.acquisition_id;
         }
@@ -2094,6 +2122,7 @@ impl Onepul {
                 && self.mas_hsqc.is_none()
                 && self.offset_hetcor.is_none()
                 && self.detected_hetcor.is_none()
+                && self.codex.is_none()
                 && self.tancpxhdec.is_none()
                 && self.proton_correlation.is_none()
                 && self.rotational_resonance.is_none(),
@@ -2312,6 +2341,8 @@ impl Onepul {
             } else if let Some(experiment) = &self.mas_hsqc {
                 experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.offset_hetcor {
+                experiment.emit(self, contact, &mut fifo, node, receive)?;
+            } else if let Some(experiment) = &self.codex {
                 experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.seac7 {
                 experiment.emit(self, contact, &mut fifo, node, startup, receive)?;

@@ -669,10 +669,11 @@ impl Sequence {
             )),
             Some(
                 name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho"
-                | "tancpxt1rho" | "tancpht1rho" | "shapedtwopul1d" | "r2inv1d"),
+                | "tancpxt1rho" | "tancpht1rho" | "shapedtwopul1d" | "r2inv1d" | "codex1d"),
             ) => {
                 let parameter = match name {
                     "r2inv1d" => "tXr2inv",
+                    "codex1d" => "tXmix",
                     name if name.ends_with("t1rho") => "tlock",
                     _ => "d2",
                 };
@@ -1009,11 +1010,12 @@ impl Sequence {
             }
             Self::SolidRecovery { delays, .. } => {
                 for &delay in delays {
+                    let solid = Onepul::read_relaxation(params, delay)?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
-                        initial_phase: Vec::new(),
-                        solid: Some(Onepul::read_relaxation(params, delay)?),
+                        initial_phase: solid.initial_phase(),
+                        solid: Some(solid),
                     });
                 }
             }
