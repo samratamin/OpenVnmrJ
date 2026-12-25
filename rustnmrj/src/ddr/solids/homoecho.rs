@@ -226,7 +226,12 @@ pub(super) fn sam_program(
             std::f64::consts::TAU * (f64::from(index % states_per_rotor) + 0.5) * f64::from(cycles)
                 / f64::from(states_per_rotor);
         let signed = 1023.0 * angle.cos();
-        let amplitude = (64.0 * signed.abs() + 0.5).floor() / 64.0;
+        let amplitude = if increment == 0.0 {
+            // The zero-offset chopper writes amplitude directly at one decimal place.
+            (10.0 * signed.abs()).round_ties_even() / 10.0
+        } else {
+            (64.0 * signed.abs() + 0.5).floor() / 64.0
+        };
         let amplitude_word =
             0x1800_0000 | (amplitude * (4095.0 / 1023.0) * (65535.0 / 4095.0)) as u32;
         let phase = if signed < 0.0 { 180.0 } else { 0.0 };

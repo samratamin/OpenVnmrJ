@@ -58,6 +58,22 @@ const DDR_DATA_BYTES: u32 = 0x0400_0000;
 const DATA_DOUBLE: u32 = 2;
 const DATA_PACK: u32 = 4;
 
+pub(crate) fn coherent_train_details(
+    params: &Parameters,
+    name: &str,
+    repeats: u32,
+    supercycle: u32,
+    initial_phase: f64,
+    remainder: f64,
+) -> Result<([f64; 3], u32)> {
+    let train = solids::CoherentTrain::named(params, name)?;
+    let mut phase = initial_phase + remainder;
+    let wave = train.build(repeats, supercycle, &mut phase)?;
+    let (seconds, states) =
+        wave.map_or((0.0, 0), |wave| (wave.ticks() as f64 / CLOCK, wave.states));
+    Ok(([seconds, phase, f64::from(train.supercycle())], states))
+}
+
 pub(crate) fn homonuclear_duration(params: &Parameters) -> Result<f64> {
     Ok(solids::HomoProgram::waveform(params)?.ticks() as f64 / CLOCK)
 }
@@ -953,6 +969,7 @@ mod tests {
             "psglib/hostfslg.c",
             "psglib/hostsweep.c",
             "psglib/hostoffset.c",
+            "psglib/hostmpseq.c",
             "psglib/homodec.c",
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
@@ -1126,6 +1143,8 @@ mod tests {
                     "400mr-hostfslg.par",
                     "400mr-hostsweep.par",
                     "400mr-hostoffset.par",
+                    "400mr-hostmpseq.par",
+                    "400mr-hostmpseq-static.par",
                     "400mr-hostoffset-static.par",
                     "400mr-homodec.par",
                     "400mr-homodec-sam.par",

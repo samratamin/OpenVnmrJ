@@ -32,8 +32,8 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 mod timing;
 
 pub(crate) use timing::{
-    PhasePulse, editable_parameter, homonuclear_duration, quadrupolar_sequence,
-    quadrupolar_whole_echo,
+    PhasePulse, coherent_train_details, editable_parameter, homonuclear_duration,
+    quadrupolar_sequence, quadrupolar_whole_echo,
 };
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
@@ -1783,6 +1783,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostsweep.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostoffset.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffset.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostmpseq-static.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostmpseq-static.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostoffset-static.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffset-static.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-homodec.par"),
@@ -1879,6 +1883,8 @@ mod tests {
                             | "400mr-hostretune.par"
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
+                            | "400mr-hostmpseq.par"
+                            | "400mr-hostmpseq-static.par"
                             | "400mr-hostoffset.par"
                             | "400mr-hostoffset-static.par"
                             | "400mr-hostsweep.par"
@@ -1936,6 +1942,8 @@ mod tests {
                     | "400mr-hostretune.par"
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
+                    | "400mr-hostmpseq.par"
+                    | "400mr-hostmpseq-static.par"
                     | "400mr-hostoffset.par"
                     | "400mr-hostoffset-static.par"
                     | "400mr-hostsweep.par"

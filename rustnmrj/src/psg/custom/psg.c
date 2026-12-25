@@ -37,7 +37,12 @@ HOST("program_start") void psg_program_start(int channel, const char *name,
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
                                     double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
-HOST("fslg_start") void psg_fslg_start(int channel, int axis);
+HOST("coherent_train_start") void psg_coherent_train_start(int channel, const char *name, int record,
+                                                              int repeats, int supercycle, double phase,
+                                                              double remainder);
+HOST("coherent_train_info") void psg_coherent_train_info(const char *name, int repeats, int supercycle,
+                                                            double phase, double remainder,
+                                                            double result[3]);
 HOST("sweep_start") void psg_sweep_start(int channel, const char *name);
 HOST("offset_pulse_start") void psg_offset_pulse_start(int channel, const char *name, int record,
                                                         double width, double offset, double phase,
@@ -734,39 +739,89 @@ static int mpseq_channel(const MPSEQ *seq)
     return 0;
 }
 
-MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
-             double remainder, int record, int calculate)
+MPSEQ update_mpseq(MPSEQ seq, int supercycle, double phase, double remainder, int record)
 {
-    if ((strcmp(name, "fslgH") && strcmp(name, "fslgX")) ||
-        supercycle || accumulated_phase != 0.0 || remainder != 0.0 ||
-        record || calculate != 1)
-        psg_abort("400-MR getfslg needs fslgH or fslgX with default generation arguments");
+    if (record < 0 || record > 255)
+        psg_abort("400-MR multipulse record index is outside 0–255");
+    double info[3];
+    psg_coherent_train_info(seq.seqName, seq.nelem, supercycle, phase, remainder, info);
+    seq.t = info[0];
+    seq.telem = seq.nelem > 0 ? seq.t / seq.nelem : 0.0;
+    seq.phAccum = info[1];
+    seq.phInt = 0.0;
+    seq.iSuper = supercycle + seq.nelem % (int)info[2];
+    seq.initial_supercycle = supercycle;
+    seq.initial_phase = phase;
+    seq.initial_remainder = remainder;
+    seq.nRec = record;
+    seq.calc = 1;
+    return seq;
+}
 
-    char axis = name[4];
-    char width[] = "pwHfslg", repeats[] = "nHfslg", amplitude[] = "aHfslg";
-    char channel[] = "chHfslg";
-    width[2] = repeats[1] = amplitude[1] = channel[2] = axis;
+static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, double phase,
+                         double remainder, int record, int calculate)
+{
+    int length = (int)strlen(suffix);
+    if (strlen(name) != (unsigned)(length + 1) ||
+        (name[length] != 'H' && name[length] != 'X') ||
+        (calculate != 0 && calculate != 1) || record < 0 || record > 255)
+        psg_abort("Invalid 400-MR multipulse waveform name or generation arguments");
+    for (int i = 0; i < length; ++i) {
+        if (name[i] != suffix[i])
+            psg_abort("400-MR multipulse name does not match its generator");
+    }
 
+    char repeats[10] = "nH", amplitude[10] = "aH", channel[10] = "chH";
+    repeats[1] = amplitude[1] = channel[2] = name[length];
+    strcpy(repeats + 2, suffix);
+    strcpy(amplitude + 2, suffix);
+    strcpy(channel + 3, suffix);
+
+    double count = getval(repeats);
+    if (!(count >= 0.0 && count <= 8192.0) || count != (int)count)
+        psg_abort("400-MR multipulse waveform needs an integral repeat count");
     MPSEQ seq = {0};
     strcpy(seq.seqName, name);
-    double count = getval(repeats);
-    if (!(count >= 1.0 && count <= 128.0) || count != (int)count)
-        psg_abort("400-MR FSLG needs 1–128 whole repeats");
     seq.nelem = (int)count;
-    seq.n90 = 16;
-    double pulse = getval(width);
-    if (!(pulse >= 0.2e-6 && pulse <= 100e-6))
-        psg_abort("400-MR FSLG pulse width is outside 0.2–100 microseconds");
-    seq.telem = 2.0 * roundoff(pulse, 16 * 12.5e-9);
-    seq.t = seq.telem * count;
+    seq.n90 = !strcmp(suffix, "sam") ? 8 : 16;
     seq.a = getval(amplitude);
+    seq.nRec = record;
+    seq.phAccum = phase;
+    seq.phInt = remainder;
+    seq.iSuper = supercycle;
 
     char selected[MAXSTR];
     getstr(channel, selected);
     if (strcmp(selected, "obs") && strcmp(selected, "dec"))
-        psg_abort("400-MR FSLG needs a saved obs or dec channel");
+        psg_abort("400-MR multipulse waveform requires a saved obs or dec channel");
     strcpy(seq.ch, selected);
+    if (calculate)
+        return update_mpseq(seq, supercycle, phase, remainder, record);
     return seq;
+}
+
+MPSEQ getfslg(const char *name, int supercycle, double phase, double remainder,
+             int record, int calculate)
+{
+    return read_mpseq(name, "fslg", supercycle, phase, remainder, record, calculate);
+}
+
+MPSEQ getpmlgxmx(const char *name, int supercycle, double phase, double remainder,
+                 int record, int calculate)
+{
+    return read_mpseq(name, "pmlg", supercycle, phase, remainder, record, calculate);
+}
+
+MPSEQ getdumboxmx(const char *name, int supercycle, double phase, double remainder,
+                 int record, int calculate)
+{
+    return read_mpseq(name, "dumbo", supercycle, phase, remainder, record, calculate);
+}
+
+MPSEQ getsamn(const char *name, int supercycle, double phase, double remainder,
+             int record, int calculate)
+{
+    return read_mpseq(name, "sam", supercycle, phase, remainder, record, calculate);
 }
 
 void _mpseqon(MPSEQ seq, codeint phase)
@@ -785,14 +840,18 @@ void _mpseqon(MPSEQ seq, codeint phase)
     }
     if (!strcmp(seq.seqName, "hdec1H"))
         psg_homonuclear_start(channel);
-    else
-        psg_fslg_start(channel, seq.seqName[4]);
+    else if (!seq.calc)
+        psg_abort("400-MR multipulse waveform must be calculated before playback");
+    else if (seq.t > 0.0)
+        psg_coherent_train_start(channel, seq.seqName, seq.nRec, seq.nelem,
+                                 seq.initial_supercycle, seq.initial_phase, seq.initial_remainder);
 }
 
 void _mpseqoff(MPSEQ seq)
 {
     int channel = mpseq_channel(&seq);
-    psg_program_stop(channel);
+    if (seq.t > 0.0 || !strcmp(seq.seqName, "hdec1H"))
+        psg_program_stop(channel);
     if (channel == 0) {
         xmtroff();
         obsunblank();

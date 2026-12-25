@@ -186,7 +186,7 @@ impl PsgParameters {
                             | custom::Event::EndAcquisition
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
-                            | custom::Event::FslgStart { .. }
+                            | custom::Event::CoherentTrainStart { .. }
                             | custom::Event::SweepStart { .. }
                             | custom::Event::OffsetPulseStart { .. }
                             | custom::Event::HomonuclearStart(_)

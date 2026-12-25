@@ -16,7 +16,7 @@ pub(super) enum Method {
     Sam,
 }
 
-pub(super) struct Train {
+pub(in crate::ddr) struct Train {
     pub(super) power: u32,
     nominal_cycle: f64,
     supercycle: u32,
@@ -38,19 +38,38 @@ struct Segment {
     offset: f64,
 }
 
-pub(super) struct Wave {
-    pub(super) step: u32,
-    pub(super) states: u32,
-    pub(super) words: Vec<u32>,
+pub(in crate::ddr) struct Wave {
+    pub(in crate::ddr) step: u32,
+    pub(in crate::ddr) states: u32,
+    pub(in crate::ddr) words: Vec<u32>,
 }
 
 impl Wave {
-    pub(super) fn ticks(&self) -> u64 {
+    pub(in crate::ddr) fn ticks(&self) -> u64 {
         u64::from(self.step) * u64::from(self.states)
     }
 }
 
 impl Train {
+    pub(in crate::ddr) fn named(params: &Parameters, name: &str) -> Result<Self> {
+        let (method, axis) = match name {
+            "fslgH" => (Method::Fslg, "H"),
+            "fslgX" => (Method::Fslg, "X"),
+            "pmlgH" => (Method::Pmlg, "H"),
+            "pmlgX" => (Method::Pmlg, "X"),
+            "dumboH" => (Method::Dumbo, "H"),
+            "dumboX" => (Method::Dumbo, "X"),
+            "samH" => (Method::Sam, "H"),
+            "samX" => (Method::Sam, "X"),
+            _ => anyhow::bail!("Unsupported 400-MR multipulse waveform {name}"),
+        };
+        Self::read(params, method, axis)
+    }
+
+    pub(in crate::ddr) fn supercycle(&self) -> u32 {
+        self.supercycle
+    }
+
     pub(super) fn read(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
         let suffix = match method {
             Method::Fslg => "fslg",
@@ -177,19 +196,19 @@ impl Train {
         (duration / self.nominal_cycle + 0.1) as u32
     }
 
-    pub(super) fn build(
+    pub(in crate::ddr) fn build(
         &self,
         repeats: u32,
         supercycle: u32,
         accumulated: &mut f64,
     ) -> Result<Option<Wave>> {
-        if repeats == 0 {
-            return Ok(None);
-        }
         ensure!(
             supercycle < self.supercycle,
             "Unsupported 400-MR pulse train initial supercycle index"
         );
+        if repeats == 0 {
+            return Ok(None);
+        }
         let Shape::Phase(segments) = &self.shape else {
             let Shape::Sam {
                 width,

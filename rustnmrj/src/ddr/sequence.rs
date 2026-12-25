@@ -1279,7 +1279,7 @@ impl Custom {
                         event,
                         custom::Event::Status { .. }
                             | custom::Event::ProgramStart { .. }
-                            | custom::Event::FslgStart { .. }
+                            | custom::Event::CoherentTrainStart { .. }
                             | custom::Event::SweepStart { .. }
                             | custom::Event::OffsetPulseStart { .. }
                             | custom::Event::HomonuclearStart(_)
@@ -1716,20 +1716,30 @@ impl Custom {
                     programmed[channel] = true;
                     events.push(Event::ProgramStart { channel, waveform });
                 }
-                custom::Event::FslgStart { channel, axis } => {
+                custom::Event::CoherentTrainStart {
+                    channel,
+                    name,
+                    record,
+                    repeats,
+                    supercycle,
+                    phase,
+                    remainder,
+                } => {
                     ensure!(
                         !programmed[channel] && (channel != 0 || !receiver_on),
-                        "400-MR FSLG requires an available RF channel and rcvroff on RF1"
+                        "400-MR multipulse playback requires an available RF channel and rcvroff on RF1"
                     );
-                    let (state_ticks, states, words) =
-                        solids::Fslg::read_on(params, &axis.to_string(), "custom PSG FSLG")?
-                            .into_waveform();
+                    let train = solids::CoherentTrain::named(params, &name)?;
+                    let mut phase = phase + remainder;
+                    let wave = train
+                        .build(repeats, supercycle, &mut phase)?
+                        .context("400-MR multipulse playback requires at least one repeat")?;
                     let waveform = patterns.generated_decoupling(
                         channel,
-                        format!("\0solid/fslg{axis}"),
-                        state_ticks,
-                        states,
-                        words,
+                        format!("\0solid/{name}/{record}"),
+                        wave.step,
+                        wave.states,
+                        wave.words,
                     )?;
                     programmed[channel] = true;
                     events.push(Event::ProgramStart { channel, waveform });

@@ -17,6 +17,7 @@ mod cpmg;
 pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
 #[path = "solids/coherent_train.rs"]
 mod coherent_train;
+pub(super) use coherent_train::Train as CoherentTrain;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
 #[path = "solids/offset_hetcor.rs"]

@@ -15,10 +15,19 @@ typedef struct {
     double telem;
     int nelem;
     int n90;
+    int calc, nRec, iSuper, initial_supercycle;
+    double phAccum, phInt, initial_phase, initial_remainder;
 } MPSEQ;
 
 MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
              double remainder, int record, int calculate);
+MPSEQ getpmlgxmx(const char *name, int supercycle, double phase, double remainder,
+                 int record, int calculate);
+MPSEQ getdumboxmx(const char *name, int supercycle, double phase, double remainder,
+                 int record, int calculate);
+MPSEQ getsamn(const char *name, int supercycle, double phase, double remainder,
+             int record, int calculate);
+MPSEQ update_mpseq(MPSEQ seq, int supercycle, double phase, double remainder, int record);
 void _mpseqon(MPSEQ seq, codeint phase);
 void _mpseqoff(MPSEQ seq);
 

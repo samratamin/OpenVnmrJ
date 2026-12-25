@@ -273,7 +273,8 @@ impl Program {
         linker.func_wrap("psg", "xgate", xgate)?;
         linker.func_wrap("psg", "vdelay", variable_delay)?;
         linker.func_wrap("psg", "program_start", program_start)?;
-        linker.func_wrap("psg", "fslg_start", fslg_start)?;
+        linker.func_wrap("psg", "coherent_train_start", coherent_train_start)?;
+        linker.func_wrap("psg", "coherent_train_info", coherent_train_info)?;
         linker.func_wrap("psg", "sweep_start", sweep_start)?;
         linker.func_wrap("psg", "offset_pulse_start", offset_pulse_start)?;
         linker.func_wrap("psg", "offset_pulse_phase", offset_pulse_phase)?;
@@ -979,14 +980,89 @@ fn endacq(mut caller: Caller<'_, State<'_>>) -> Result<(), Error> {
     caller.data_mut().emit(Event::EndAcquisition)
 }
 
-fn fslg_start(mut caller: Caller<'_, State<'_>>, channel: i32, axis: i32) -> Result<(), Error> {
+fn check_coherent_train(
+    repeats: i32,
+    supercycle: i32,
+    phase: f64,
+    remainder: f64,
+) -> Result<(), Error> {
+    if !(0..=8192).contains(&repeats)
+        || !(0..=1).contains(&supercycle)
+        || !(-10_000_000.0..=10_000_000.0).contains(&phase)
+        || !(-360.0..=360.0).contains(&remainder)
+    {
+        return Err(Error::new(
+            "Invalid C PSG multipulse repeat count or initial phase",
+        ));
+    }
+    Ok(())
+}
+
+fn coherent_train_info(
+    mut caller: Caller<'_, State<'_>>,
+    name: i32,
+    repeats: i32,
+    supercycle: i32,
+    phase: f64,
+    remainder: f64,
+    destination: i32,
+) -> Result<(), Error> {
+    check_coherent_train(repeats, supercycle, phase, remainder)?;
+    let name = read_string(&caller, name)?;
+    let (values, states) = crate::ddr::coherent_train_details(
+        caller.data().params,
+        &name,
+        repeats as u32,
+        supercycle as u32,
+        phase,
+        remainder,
+    )
+    .map_err(|error| Error::new(format!("{error:#}")))?;
+    let fuel = caller.get_fuel()?;
+    caller.set_fuel(fuel.checked_sub(u64::from(states)).ok_or_else(|| {
+        Error::new("400-MR C PSG multipulse waveform calculation exceeds its work budget")
+    })?)?;
+    let mut result = [0_u8; 24];
+    for (target, value) in result.chunks_exact_mut(8).zip(values) {
+        target.copy_from_slice(&value.to_le_bytes());
+    }
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    memory
+        .write(&mut caller, destination as u32 as usize, &result)
+        .map_err(|error| Error::new(error.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coherent_train_start(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    name: i32,
+    record: i32,
+    repeats: i32,
+    supercycle: i32,
+    phase: f64,
+    remainder: f64,
+) -> Result<(), Error> {
+    check_coherent_train(repeats, supercycle, phase, remainder)?;
     let channel = checked_channel(channel)?;
-    let axis = match u8::try_from(axis) {
-        Ok(b'H') => 'H',
-        Ok(b'X') => 'X',
-        _ => return Err(Error::new("400-MR C PSG supports fslgH and fslgX")),
-    };
-    caller.data_mut().emit(Event::FslgStart { channel, axis })
+    let name = read_string(&caller, name)?;
+    if !(0..=255).contains(&record) || repeats == 0 {
+        return Err(Error::new(
+            "Invalid C PSG multipulse waveform record or empty train",
+        ));
+    }
+    caller.data_mut().emit(Event::CoherentTrainStart {
+        channel,
+        name,
+        record: record as u32,
+        repeats: repeats as u32,
+        supercycle: supercycle as u32,
+        phase,
+        remainder,
+    })
 }
 
 fn homonuclear_duration(caller: Caller<'_, State<'_>>) -> Result<f64, Error> {

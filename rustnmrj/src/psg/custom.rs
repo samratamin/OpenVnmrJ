@@ -162,9 +162,14 @@ pub(crate) enum Event {
         resolution: f64,
     },
     ProgramStop(usize),
-    FslgStart {
+    CoherentTrainStart {
         channel: usize,
-        axis: char,
+        name: String,
+        record: u32,
+        repeats: u32,
+        supercycle: u32,
+        phase: f64,
+        remainder: f64,
     },
     HomonuclearStart(usize),
     OffsetPulseStart {
@@ -979,7 +984,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::EndAcquisition
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
-            | Event::FslgStart { .. }
+            | Event::CoherentTrainStart { .. }
             | Event::SweepStart { .. }
             | Event::OffsetPulseStart { .. }
             | Event::HomonuclearStart(_)
