@@ -619,7 +619,7 @@ impl Sequence {
                 | "tancpxtoss5" | "onepulHrr" | "onepulhrr" | "onepuldfs" | "onepulsfs"
                 | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "cpcpmg1d"
                 | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest" | "masapt1d"
-                | "lgfmcp1d" | "moistlkcp",
+                | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)

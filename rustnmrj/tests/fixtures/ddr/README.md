@@ -350,3 +350,5 @@ capacity reply and requires the host to retry the query before download.
   inserted before carrier restoration. The original lacks this stop.
   The tests compare TPPM and CW readout, the linked transfer phases,
   optional prelock, and the finite decoupling window.
+- The proton Hahn echo compares paired RF1 FSLG periods, optional
+  short compensation pulses, and the heteronuclear RF2 readout.

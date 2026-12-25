@@ -341,6 +341,8 @@ in the new acquisition's parameter copy.
   `moistlkcp` uses the same three-stage transfer and optional proton
   prelock as the SAMMY variant. It explicitly ends readout decoupling
   before restoring the saved carrier and final RF gate state.
+  `ssecho1dhdec` supports the saved proton Hahn echo with FSLG
+  homonuclear decoupling or with the homonuclear program disabled.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

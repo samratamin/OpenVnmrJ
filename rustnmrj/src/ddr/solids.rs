@@ -36,6 +36,8 @@ mod diagnostics;
 mod exsy;
 #[path = "solids/hetcor.rs"]
 mod hetcor;
+#[path = "solids/homoecho.rs"]
+mod homoecho;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
 #[path = "solids/masapt.rs"]
@@ -90,6 +92,12 @@ pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
             .text("dn")
             .and_then(super::startup::quadrupolar_frequency)
             .is_some()
+}
+
+pub(super) fn proton_homoecho(params: &Parameters) -> bool {
+    params.text("seqfil") == Some("ssecho1dhdec")
+        && params.text("tn") == Some("H1")
+        && params.text("dn") == Some("C13")
 }
 
 pub(super) fn is_quadrupolar(name: &str) -> bool {
@@ -425,6 +433,7 @@ pub(super) struct Onepul {
     super2d: Option<super2d::Super>,
     pisema: Option<pisema::Pisema>,
     masapt: Option<masapt::MasApt>,
+    homoecho: Option<homoecho::HomoEcho>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
@@ -657,7 +666,8 @@ impl Onepul {
                         .and_then(super::startup::quadrupolar_frequency)
                         .is_some())
                 && params.text("dn") == Some("H1")
-                || inverse_trapdor(params))
+                || inverse_trapdor(params)
+                || proton_homoecho(params))
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
                 && !params.is_active("rof3"),
@@ -694,6 +704,9 @@ impl Onepul {
             .transpose()?;
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let homoecho = (sequence == Some("ssecho1dhdec"))
+            .then(|| homoecho::HomoEcho::read(params))
+            .transpose()?;
         let moist = (sequence == Some("moistlkcp"))
             .then(|| moist::Moist::read(params))
             .transpose()?;
@@ -709,6 +722,8 @@ impl Onepul {
         }
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
+        } else if homoecho.is_some() {
+            qmas::decoupling_on(params, "X")?
         } else if quadrupolar_sequence
             || cpmg_sequence
             || sequence == Some("spsmall")
@@ -773,15 +788,16 @@ impl Onepul {
             );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
-        let (observe_power, observe_width) = if presto_name.is_some() || lg_fm.is_some() {
-            (0, 0.0)
-        } else if cross_polarization {
-            (power("aXhx")?, 0.0)
-        } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
-            (0, 0.0)
-        } else {
-            (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
-        };
+        let (observe_power, observe_width) =
+            if presto_name.is_some() || lg_fm.is_some() || homoecho.is_some() {
+                (0, 0.0)
+            } else if cross_polarization {
+                (power("aXhx")?, 0.0)
+            } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
+                (0, 0.0)
+            } else {
+                (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
+            };
         let rfdr = rfdr_name
             .map(|name| rfdr::Rfdr::read(params, name == "tancp1dptrfdr"))
             .transpose()?;
@@ -797,6 +813,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &homoecho {
+            tx += experiment.active_ticks() as f64 / super::CLOCK;
+        }
         if let Some(experiment) = &lg_fm {
             tx += experiment.duty_ticks() as f64 / super::CLOCK;
         }
@@ -1323,6 +1342,7 @@ impl Onepul {
             super2d,
             pisema,
             masapt,
+            homoecho,
             moist,
             rfdr,
             presto,
@@ -1376,6 +1396,7 @@ impl Onepul {
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.presto.as_ref().map_or(0, presto::Presto::ticks)
             + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
+            + self.homoecho.as_ref().map_or(0, homoecho::HomoEcho::ticks)
             + self
                 .moist
                 .as_ref()
@@ -1501,6 +1522,11 @@ impl Onepul {
         if let Some(experiment) = &self.lg_fm {
             records.extend(experiment.pattern(node));
         }
+        if node == "rf1"
+            && let Some(experiment) = &self.homoecho
+        {
+            records.extend(experiment.pattern());
+        }
         if node == "rf1" {
             records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
         }
@@ -1624,6 +1650,9 @@ impl Onepul {
         if let Some(presto) = &self.presto {
             return presto.acquisition_id();
         }
+        if let Some(experiment) = &self.homoecho {
+            return 1 + u32::from(experiment.enabled());
+        }
         if self.lg_evolution.is_some() || self.lg_fm.is_some() {
             return 3;
         }
@@ -1668,7 +1697,8 @@ impl Onepul {
                 && self.recoupling.is_none()
                 && self.super2d.is_none()
                 && self.rfdr.is_none()
-                && self.presto.is_none(),
+                && self.presto.is_none()
+                && self.homoecho.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1738,6 +1768,11 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(experiment) = &self.lg_evolution {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.homoecho {
             experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);

@@ -49,6 +49,14 @@ impl Fslg {
         axis: &str,
         sequence: &str,
     ) -> Result<Self> {
+        Self::read_with_suffix(params, &format!("{axis}fslg"), sequence)
+    }
+
+    pub(super) fn read_with_suffix(
+        params: &Parameters,
+        suffix: &str,
+        sequence: &str,
+    ) -> Result<Self> {
         let bounded = |name: &str, low, high| -> Result<f64> {
             let value = params
                 .number(name)
@@ -59,7 +67,7 @@ impl Fslg {
             );
             Ok(value)
         };
-        let width_name = format!("pw{axis}fslg");
+        let width_name = format!("pw{suffix}");
         let width = if params.is_pulse(&width_name) {
             bounded(&width_name, 0.2, 100.0)? * 1e-6
         } else {
@@ -67,14 +75,14 @@ impl Fslg {
         };
         let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
         let pulse_steps = (width / step + 0.5).floor() as u32;
-        let pairs = bounded(&format!("n{axis}fslg"), 1.0, 128.0)?;
+        let pairs = bounded(&format!("n{suffix}"), 1.0, 128.0)?;
         ensure!(
             pairs.fract() == 0.0,
-            "400-MR {sequence} n{axis}fslg must be a whole number"
+            "400-MR {sequence} n{suffix} must be a whole number"
         );
-        let center = bounded(&format!("of{axis}fslg"), -50_000.0, 50_000.0)?;
-        let deviation = bounded(&format!("ofd{axis}fslg"), -50_000.0, 50_000.0)?;
-        let power = bounded(&format!("a{axis}fslg"), 0.01, 4095.0)?;
+        let center = bounded(&format!("of{suffix}"), -50_000.0, 50_000.0)?;
+        let deviation = bounded(&format!("ofd{suffix}"), -50_000.0, 50_000.0)?;
+        let power = bounded(&format!("a{suffix}"), 0.01, 4095.0)?;
         let states = 2 * pairs as u32 * pulse_steps;
         let mut words = Vec::with_capacity(states as usize);
         let mut accumulated = 0.0;
@@ -123,6 +131,10 @@ impl Fslg {
             words_per_state: words.len() as u32 / states,
             words,
         })
+    }
+
+    pub(super) fn cycle_ticks(&self) -> u64 {
+        u64::from(self.cycle)
     }
 
     pub(in crate::ddr::acquisition::timing) fn into_waveform(self) -> (u32, u32, Vec<u32>) {

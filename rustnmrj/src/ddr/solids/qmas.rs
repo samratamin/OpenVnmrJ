@@ -172,33 +172,40 @@ pub(super) fn decoupling(params: &Parameters) -> Result<AcquisitionDecoupling> {
     if params.text("seqfil") == Some("phasetest") {
         return Ok(AcquisitionDecoupling::Cpm(Cpm::Off));
     }
-    let mode = params.text("Hseq").context("Missing quadrupolar Hseq")?;
+    decoupling_on(params, "H")
+}
+
+pub(super) fn decoupling_on(params: &Parameters, nucleus: &str) -> Result<AcquisitionDecoupling> {
+    let name = format!("{nucleus}seq");
+    let mode = params
+        .text(&name)
+        .with_context(|| format!("Missing 400-MR {name}"))?;
     ensure!(
         matches!(mode, "tppm" | "spinal" | "spinal2" | "waltz" | "paris"),
-        "Unsupported 400-MR quadrupolar Hseq {mode}"
+        "Unsupported 400-MR {name} {mode}"
     );
     if matches!(mode, "spinal2" | "waltz" | "paris") {
         ensure!(
-            params.text(&format!("chH{mode}")) == Some("dec"),
+            params.text(&format!("ch{nucleus}{mode}")) == Some("dec"),
             "400-MR quadrupolar {mode} requires the saved RF2 channel"
         );
     }
-    let amplitude = bound(params, &format!("aH{mode}"), 0.0, 4095.0)?;
+    let amplitude = bound(params, &format!("a{nucleus}{mode}"), 0.0, 4095.0)?;
     if amplitude == 0.0 {
         return Ok(AcquisitionDecoupling::Cpm(Cpm::Off));
     }
     let angle = if matches!(mode, "waltz" | "paris") {
         1.0
     } else {
-        bound(params, &format!("phH{mode}"), 0.0, 360.0)?
+        bound(params, &format!("ph{nucleus}{mode}"), 0.0, 360.0)?
     };
-    if angle == 0.0 || duration(params, &format!("pwH{mode}"), 0.0, 100e-6)? <= 0.5e-6 {
+    if angle == 0.0 || duration(params, &format!("pw{nucleus}{mode}"), 0.0, 100e-6)? <= 0.5e-6 {
         return Ok(AcquisitionDecoupling::Cpm(Cpm::Cw(amplitude_word(
             amplitude,
         ))));
     }
     Ok(AcquisitionDecoupling::PhaseModulated(Decoupler::read(
-        params, "H",
+        params, nucleus,
     )?))
 }
 
