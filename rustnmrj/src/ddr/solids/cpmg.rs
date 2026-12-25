@@ -11,9 +11,6 @@ use super::{CTSS, Fifo, Onepul, PHASE_OPH, TASSIGN, TICKS_2US, delay_ticks, obse
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
-const COUNT: u32 = 59;
-const COUNTER: u32 = 58;
-const PHASE: u32 = 57;
 const CT: u32 = 2;
 const RTOP: u32 = 0xacd0_0065;
 const ASSIGN: u32 = 20;
@@ -65,6 +62,12 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aXcpmg", "pwXcpmg", "r1Xcpmg", "r2Xcpmg", "r3Xcpmg", "edXcpmg", "tauXcpmg",
 ];
 
+struct Registers {
+    count: u32,
+    counter: u32,
+    phase: u32,
+}
+
 struct Refocusing {
     state: u32,
     width: u64,
@@ -72,6 +75,7 @@ struct Refocusing {
 }
 
 pub(super) struct Train {
+    registers: Registers,
     preparation: Preparation,
     repeats: u32,
     recovery: [u64; 2],
@@ -145,7 +149,21 @@ impl Train {
         };
         let before = (seconds("t1Xecho", 0.0, 1.0)? - echo / 2.0 - excitation / 2.0).max(0.0);
         let after = (seconds("t2Xecho", 0.0, 1.0)? - echo / 2.0 - r1 - edge - ad).max(0.0);
+        let registers = if params.text("seqfil") == Some("tancpxhdeccpmg") {
+            Registers {
+                count: 39,
+                counter: 38,
+                phase: 37,
+            }
+        } else {
+            Registers {
+                count: 59,
+                counter: 58,
+                phase: 57,
+            }
+        };
         Ok(Self {
+            registers,
             preparation,
             repeats: cycles as u32 - 1,
             recovery: [r1, r2].map(delay_ticks),
@@ -170,7 +188,7 @@ impl Train {
     }
 
     pub(super) fn initial_phase(&self) -> (usize, u32) {
-        (COUNT as usize, self.repeats)
+        (self.registers.count as usize, self.repeats)
     }
 
     pub(super) fn ticks(&self) -> u64 {
@@ -227,23 +245,7 @@ impl Train {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
         }
-        fifo.code.extend([
-            RTOP,
-            ASSIGN,
-            ZERO,
-            COUNT,
-            RTOP,
-            ASSIGN,
-            ZERO,
-            COUNTER,
-            RTINIT,
-            self.repeats,
-            COUNT,
-            RTOP,
-            ASSIGN,
-            ZERO,
-            PHASE,
-        ]);
+        self.initialize_loop(&mut fifo);
         self.preparation.emit_table(&mut fifo, receiver_table);
         fifo.code.extend([TASSIGN, receiver_table, CTSS, PHASE_OPH]);
         if direct {
@@ -343,21 +345,7 @@ impl Train {
         if self.preparation == Preparation::CrossPolarization {
             self.preparation.emit_table(&mut fifo, cpmg_table);
         }
-        fifo.code.extend([TASSIGN, cpmg_table, CT, PHASE]);
-        if observe {
-            fifo.phase(PHASE);
-            fifo.pending.push(0x1c00_0000 | self.power);
-        }
-        if receive {
-            receiver.explicit_segment(&mut fifo, self.windows[0], true);
-        } else if timed {
-            fifo.delay(self.windows[0]);
-        }
-        if timed {
-            fifo.delay(self.gaps[0]);
-        }
-
-        self.emit_loop(&mut fifo, node, receiver, decoupling_program, timed);
+        self.emit_detection(&mut fifo, node, receiver, cpmg_table, decoupling_program);
 
         if observe {
             fifo.pending.extend([0x0801_0010, 0x0802_9029]);
@@ -435,6 +423,80 @@ impl Train {
         }
     }
 
+    pub(super) fn initialize_loop(&self, fifo: &mut Fifo) {
+        let Registers {
+            count,
+            counter,
+            phase,
+        } = self.registers;
+        fifo.code.extend([
+            RTOP,
+            ASSIGN,
+            ZERO,
+            count,
+            RTOP,
+            ASSIGN,
+            ZERO,
+            counter,
+            RTINIT,
+            self.repeats,
+            count,
+            RTOP,
+            ASSIGN,
+            ZERO,
+            phase,
+        ]);
+    }
+
+    pub(super) fn emit_detection(
+        &self,
+        fifo: &mut Fifo,
+        node: &str,
+        receiver: &Receiver,
+        phase_table: u32,
+        decoupling_program: bool,
+    ) {
+        let observe = node == "rf1";
+        let receive = node == "ddr1";
+        let timed = !(node == "lock1" || node == "rf2" && decoupling_program);
+        fifo.code
+            .extend([TASSIGN, phase_table, CT, self.registers.phase]);
+        if observe {
+            fifo.phase(self.registers.phase);
+            fifo.pending.push(0x1c00_0000 | self.power);
+        }
+        if receive {
+            receiver.explicit_segment(fifo, self.windows[0], true);
+        } else if timed {
+            fifo.delay(self.windows[0]);
+        }
+        if timed {
+            fifo.delay(self.gaps[0]);
+        }
+
+        self.emit_loop(fifo, node, receiver, decoupling_program, timed);
+    }
+
+    pub(super) fn acquisition_lead(&self) -> u64 {
+        self.recovery[0]
+    }
+
+    pub(super) fn acquisition_ticks(&self) -> u64 {
+        self.recovery[0]
+            + self.ad
+            + self.windows[0]
+            + self.gaps[0]
+            + self.cycle_ticks() * u64::from(self.repeats)
+    }
+
+    pub(super) fn programmed_ticks(&self) -> u64 {
+        self.recovery[0] + self.ad + self.windows[0] + self.gaps[0] + self.cycle_ticks()
+    }
+
+    pub(super) fn active_ticks(&self) -> u64 {
+        self.duration * u64::from(self.repeats)
+    }
+
     fn shape_id(programmed: bool) -> u32 {
         1 + u32::from(programmed)
     }
@@ -458,7 +520,8 @@ impl Train {
     ) {
         fifo.flush();
         let start = fifo.code.len();
-        fifo.code.extend([LOOP, COUNT, COUNTER, 0]);
+        fifo.code
+            .extend([LOOP, self.registers.count, self.registers.counter, 0]);
         if timed {
             match node {
                 "rf1" => fifo.pending.extend([0x0801_9019, 0x0802_9029, 0x0802_9029]),
@@ -466,7 +529,7 @@ impl Train {
                 _ => {}
             }
             if node == "rf1" {
-                fifo.phase(PHASE);
+                fifo.phase(self.registers.phase);
             }
             fifo.delay(self.recovery[0]);
             if node == "rf1" {
@@ -517,7 +580,7 @@ impl Train {
             // A zero-count loop needs the lock offset to reach ENDNVLOOP.
             fifo.code[start + 3] = length as u32;
         }
-        fifo.code.extend([END_LOOP, 0, COUNTER]);
+        fifo.code.extend([END_LOOP, 0, self.registers.counter]);
     }
 }
 

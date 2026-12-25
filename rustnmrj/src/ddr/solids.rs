@@ -623,7 +623,7 @@ impl IndirectAssets {
             proton_correlation: (params.text("seqfil") == Some("hh2dhdec"))
                 .then(|| hh2dhdec::Settings::read(params).map(Arc::new))
                 .transpose()?,
-            tancpxhdec: (params.text("seqfil") == Some("tancpxhdec"))
+            tancpxhdec: matches!(params.text("seqfil"), Some("tancpxhdec" | "tancpxhdeccpmg"))
                 .then(|| tancpxhdec::Settings::read(params, maximum).map(Arc::new))
                 .transpose()?,
             shaped_jmas: (params.text("seqfil") == Some("jmascacosh2d"))
@@ -1136,7 +1136,7 @@ impl Onepul {
                 let experiment = tancpxhdec::HeteronuclearDecoupling::new(
                     settings, evolution, maximum, increment, quadrature,
                 );
-                tx += experiment.duty_time();
+                tx += experiment.duty_time(&decoupling);
                 tancpxhdec = Some(experiment);
             } else if let Some(settings) = jmas_settings {
                 let experiment = pboxpulse::Jmas::new(settings, evolution, quadrature)?;
@@ -1557,7 +1557,7 @@ impl Onepul {
             + self
                 .tancpxhdec
                 .as_ref()
-                .map_or(0, tancpxhdec::HeteronuclearDecoupling::ticks)
+                .map_or(0, |experiment| experiment.ticks(self))
             + self.shaped_jmas.as_ref().map_or(0, pboxpulse::Jmas::ticks)
             + self
                 .rotational_resonance
@@ -1670,6 +1670,11 @@ impl Onepul {
                     .and_then(qmas::Quadrupolar::initial_phase),
             )
             .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
+            .chain(
+                self.tancpxhdec
+                    .as_ref()
+                    .and_then(tancpxhdec::HeteronuclearDecoupling::initial_phase),
+            )
             .chain(
                 self.repeated_sweep
                     .as_ref()
@@ -2010,6 +2015,9 @@ impl Onepul {
         if let Some(repeat) = &self.repeated_sweep {
             return Ok(repeat.emit(self, node, receiver, index));
         }
+        if let (Some(experiment), Some(contact)) = (&self.tancpxhdec, &self.contact) {
+            return Ok(experiment.instructions(self, contact, node, receiver, index));
+        }
         self.emit(node, Some(startup), |fifo| {
             receiver.sample(fifo, index, self.acquisition_delay, true);
             Ok(())
@@ -2163,8 +2171,6 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(experiment) = &self.moist {
                 experiment.standalone(self, contact, &mut fifo, node, startup, receive)?;
-            } else if let Some(experiment) = &self.tancpxhdec {
-                experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.seac7 {
                 experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(experiment) = &self.rotational_resonance {

@@ -9,6 +9,10 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
+#[path = "tancpxhdec_readout.rs"]
+mod readout;
+use super::super::startup::Receiver;
+use readout::Readout;
 
 const OBSERVE_AMP: u32 = 0x0802_9029;
 const PROTON_AMP: u32 = 0x0802_8028;
@@ -30,6 +34,7 @@ pub(super) struct Settings {
     begins_with_program: bool,
     uses_program: bool,
     constant_time: bool,
+    readout: Option<Readout>,
 }
 
 impl Settings {
@@ -86,6 +91,9 @@ impl Settings {
             begins_with_program: program && number("d2", 0.0, 10.0)? >= threshold,
             uses_program: program && maximum >= threshold,
             constant_time: number("sw1", 1.0, 10_000_000.0)? > 1000.0,
+            readout: (params.text("seqfil") == Some("tancpxhdeccpmg"))
+                .then(|| Readout::read(params))
+                .transpose()?,
         })
     }
 }
@@ -143,11 +151,18 @@ impl HeteronuclearDecoupling {
         }
     }
 
-    pub(super) fn ticks(&self) -> u64 {
-        self.evolution_ticks() + 2 * self.short_ticks() + self.balance
+    pub(super) fn ticks(&self, scan: &Onepul) -> u64 {
+        self.evolution_ticks()
+            + 2 * self.short_ticks()
+            + self.balance
+            + self
+                .settings
+                .readout
+                .as_ref()
+                .map_or(0, |readout| readout.extra_ticks(scan))
     }
 
-    pub(super) fn duty_time(&self) -> f64 {
+    pub(super) fn duty_time(&self, acquisition: &AcquisitionDecoupling) -> f64 {
         let ticks = match &self.settings.evolution {
             Evolution::Carbon(decoupling)
                 if self.active && !matches!(decoupling, AcquisitionDecoupling::Cpm(Cpm::Off)) =>
@@ -168,7 +183,12 @@ impl HeteronuclearDecoupling {
             }
             _ => 0,
         };
-        ticks as f64 / super::super::CLOCK
+        let extra = self
+            .settings
+            .readout
+            .as_ref()
+            .map_or(0, |readout| readout.extra_duty(acquisition));
+        (ticks + extra) as f64 / super::super::CLOCK
     }
 
     fn ramp_count(scan: &Onepul) -> u32 {
@@ -219,21 +239,92 @@ impl HeteronuclearDecoupling {
         }
     }
 
-    pub(super) fn emit(
+    pub(super) fn initial_phase(&self) -> Option<(usize, u32)> {
+        self.settings.readout.as_ref()?.initial_phase()
+    }
+
+    pub(super) fn instructions(
+        &self,
+        scan: &Onepul,
+        contact: &Contact,
+        node: &str,
+        receiver: &Receiver,
+        element: u32,
+    ) -> Vec<u32> {
+        let mut fifo = Fifo::default();
+        if node == "rf1" {
+            fifo.pending.push(OBSERVE_AMP);
+            fifo.flush();
+        }
+        let readout = self.settings.readout.as_ref();
+        let receiver_table = if readout.is_some() { 4 } else { 3 };
+        if let Some(readout) = readout {
+            readout.initialize(&mut fifo);
+        }
+        self.evolve(scan, contact, &mut fifo, node, receiver_table);
+        self.cross_polarize(scan, contact, &mut fifo, node);
+
+        let id = self.acquisition_id(scan);
+        if let Some(readout) = readout {
+            readout.emit(scan, &mut fifo, node, receiver, element, id);
+        } else {
+            match node {
+                "rf1" => scan.observe_sampling(&mut fifo),
+                "rf2" => {
+                    fifo.delay(scan.receiver_delay);
+                    transfers::start(&scan.decoupling, &mut fifo, id, scan.scans);
+                    transfers::stop(
+                        &scan.decoupling,
+                        &mut fifo,
+                        id,
+                        &[scan.acquisition_delay, scan.acquisition],
+                    );
+                }
+                "ddr1" => {
+                    fifo.delay(scan.receiver_delay);
+                    receiver.sample(&mut fifo, element, scan.acquisition_delay, true);
+                }
+                "lock1" => {}
+                _ => {
+                    for ticks in [
+                        scan.receiver_delay,
+                        scan.acquisition_delay,
+                        scan.acquisition,
+                    ] {
+                        fifo.delay(ticks);
+                    }
+                }
+            }
+        }
+        if let Evolution::Carbon(decoupling) = &self.settings.evolution {
+            self.carbon_window(&mut fifo, scan, node, decoupling, self.balance);
+        } else if node != "lock1" {
+            fifo.delay(self.balance);
+        }
+        match node {
+            "rf1" => fifo.pending.push(OBSERVE_AMP),
+            "rf2" => fifo.pending.push(PROTON_AMP),
+            _ => {}
+        }
+        fifo.flush();
+        fifo.code
+    }
+
+    fn evolve(
         &self,
         scan: &Onepul,
         contact: &Contact,
         fifo: &mut Fifo,
         node: &str,
-        receive: impl FnOnce(&mut Fifo) -> Result<()>,
-    ) -> Result<()> {
+        receiver_table: u32,
+    ) {
         let array = [0, 2, 0, 2].map(|phase| (phase + self.phase) % 4);
         transfers::prepare_contact(
             scan,
             fifo,
             node,
             contact,
-            [3, 1],
+            [receiver_table, 1],
             [[0, 2, 1, 3], [0, 0, 1, 1], array],
         );
         fifo.flush();
@@ -298,53 +389,25 @@ impl HeteronuclearDecoupling {
                 self.short_pulse(scan, fifo, node, short, PHASE_ZERO + 1);
             }
         }
+    }
 
+    fn cross_polarize(&self, scan: &Onepul, contact: &Contact, fifo: &mut Fifo, node: &str) {
         match node {
             "rf1" => {
                 fifo.pending.push(OBSERVE_AMP);
                 observe_phase(fifo, 1);
                 scan.contact_pulse(fifo, contact, scan.observe_power, true);
                 fifo.pending.extend([0x0800_6000, OBSERVE_AMP]);
-                scan.observe_sampling(fifo);
-                if let Evolution::Carbon(decoupling) = &self.settings.evolution {
-                    self.carbon_window(fifo, scan, node, decoupling, self.balance);
-                } else {
-                    fifo.delay(self.balance);
-                }
-                fifo.pending.push(OBSERVE_AMP);
             }
             "rf2" => {
                 fifo.pending.push(PROTON_AMP);
                 observe_phase(fifo, 2);
                 scan.contact_pulse(fifo, contact, contact.proton_power, false);
                 fifo.pending.extend([0x0800_6000, PROTON_AMP]);
-                fifo.delay(scan.receiver_delay);
-                let id = self.acquisition_id(scan);
-                transfers::start(&scan.decoupling, fifo, id, scan.scans);
-                transfers::stop(
-                    &scan.decoupling,
-                    fifo,
-                    id,
-                    &[scan.acquisition_delay, scan.acquisition],
-                );
-                fifo.delay(self.balance);
-                fifo.pending.push(PROTON_AMP);
             }
             "lock1" => {}
-            _ => {
-                fifo.delay(contact.ticks);
-                fifo.delay(scan.receiver_delay);
-                if node == "ddr1" {
-                    fifo.flush();
-                    receive(fifo)?;
-                } else {
-                    fifo.delay(scan.acquisition_delay);
-                    fifo.delay(scan.acquisition);
-                }
-                fifo.delay(self.balance);
-            }
+            _ => fifo.delay(contact.ticks),
         }
-        Ok(())
     }
 
     fn carbon_window(
