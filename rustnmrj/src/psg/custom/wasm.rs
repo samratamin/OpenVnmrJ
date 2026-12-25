@@ -19,6 +19,7 @@ use wasmi::{
 };
 
 const HEADER: &str = include_str!("standard.h");
+const PBOX_PULSE_HEADER: &str = include_str!("pboxpulse.h");
 const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const SOLID_HEADER: &str = include_str!("solidstandard.h");
 const STRING_HEADER: &str = include_str!("string.h");
@@ -102,6 +103,7 @@ impl Compiler {
         let work = workspace.path();
         fs::write(work.join("standard.h"), HEADER)?;
         fs::write(work.join("Pbox_psg.h"), PBOX_HEADER)?;
+        fs::write(work.join("pboxpulse.h"), PBOX_PULSE_HEADER)?;
         fs::write(work.join("solidstandard.h"), SOLID_HEADER)?;
         fs::write(work.join("soliddseq.h"), DSEQ_HEADER)?;
         fs::write(work.join("solidmpseqs.h"), MPSEQ_HEADER)?;
@@ -260,6 +262,7 @@ impl Program {
         linker.func_wrap("psg", "parameter_active", parameter_active)?;
         linker.func_wrap("psg", "parameter_array", parameter_array)?;
         linker.func_wrap("psg", "pbox_header", pbox_header)?;
+        linker.func_wrap("psg", "define_pbox_shape", define_pbox_shape)?;
         linker.func_wrap("psg", "status", status)?;
         linker.func_wrap("psg", "receiver_gate", receiver_gate)?;
         linker.func_wrap("psg", "spare_line", spare_line)?;
@@ -977,6 +980,38 @@ fn acquire(mut caller: Caller<'_, State<'_>>, points: f64, dwell: f64) -> Result
         ));
     }
     caller.data_mut().emit(Event::Acquire { points, dwell })
+}
+
+fn define_pbox_shape(
+    mut caller: Caller<'_, State<'_>>,
+    name: i32,
+    width: f64,
+    offset: f64,
+    phase: f64,
+) -> Result<(), Error> {
+    if !(10e-6..=0.05).contains(&width)
+        || !(-50_000.0..=50_000.0).contains(&offset)
+        || !(-360.0..=360.0).contains(&phase)
+    {
+        return Err(Error::new("400-MR r-SNOB pulse bounds exceeded"));
+    }
+    let name = read_string(&caller, name)?;
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(Error::new("Invalid 400-MR Pbox pattern name"));
+    }
+    caller.data_mut().emit(Event::DefinePboxShape {
+        name,
+        shape: crate::ddr::PboxRsnob {
+            width,
+            offset,
+            phase,
+        },
+    })
 }
 
 fn adc_window(mut caller: Caller<'_, State<'_>>, samples: f64, tail: f64) -> Result<(), Error> {

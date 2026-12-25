@@ -159,6 +159,10 @@ pub(crate) enum Event {
         tail: f64,
     },
     EndAcquisition,
+    DefinePboxShape {
+        name: String,
+        shape: crate::ddr::PboxRsnob,
+    },
     ProgramStart {
         channel: usize,
         name: String,
@@ -991,6 +995,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::Acquire { .. }
             | Event::EndAcquisition
             | Event::AdcWindow { .. }
+            | Event::DefinePboxShape { .. }
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
             | Event::CoherentTrainStart { .. }

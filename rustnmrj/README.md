@@ -225,6 +225,9 @@ in the new acquisition's parameter copy.
   and single-pulse waveform modules.
   `getpmlg` and `getdumbo` preserve the original single-supercycle
   variants and the plain DUMBO timing grid.
+  `getpboxpulse` and `update_PBOXPULSE` generate r-SNOB RF waveforms
+  from saved settings. Custom single, paired, and three-channel Pbox
+  calls use the original path for a two-transmitter console.
   `update_mpseq` preserves the requested repeat count, phase, and supercycle.
   `getpulse` and `update_shape` generate constant-amplitude offset pulses
   and carry phase between waveform segments.

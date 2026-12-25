@@ -452,6 +452,22 @@ fn rounded_hundredth(value: f64) -> f64 {
     (100.0 * value).round_ties_even() / 100.0
 }
 
+pub(crate) struct PboxRsnob {
+    pub width: f64,
+    pub offset: f64,
+    pub phase: f64,
+}
+
+impl PboxRsnob {
+    pub(in super::super) fn waveform(&self) -> String {
+        rsnob(
+            rounded_width(self.width),
+            rounded_hundredth(self.offset),
+            rounded_hundredth(self.phase),
+        )
+    }
+}
+
 fn rsnob_amplitudes(states: usize) -> Vec<f64> {
     // r-SNOB coefficients from OpenVnmrJ's common/wavelib/refocusing/rsnob.
     const COEFFICIENTS: [f64; 5] = [0.5, -1.1472, 0.5572, -0.0829, 0.0525];

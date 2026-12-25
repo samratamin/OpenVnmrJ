@@ -74,6 +74,7 @@ mod moist;
 #[path = "solids/pboxpulse.rs"]
 mod pboxpulse;
 pub(super) use pboxpulse::PboxOnepul;
+pub(crate) use pboxpulse::PboxRsnob;
 #[path = "solids/pisema.rs"]
 mod pisema;
 pub(super) use hetcor::Fslg;

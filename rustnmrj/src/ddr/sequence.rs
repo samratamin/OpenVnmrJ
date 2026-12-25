@@ -7,7 +7,7 @@ use super::solids::{self, Onepul};
 use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};
 use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "cpmg.rs"]
 mod cpmg;
@@ -1294,6 +1294,7 @@ impl Custom {
         let saved_offsets = ["tof", "dof"].map(|name| params.number(name).unwrap_or_default());
         let mut offsets = saved_offsets;
         let mut acquisition = ExplicitAcquisition::default();
+        let mut pbox_shapes = BTreeMap::new();
         let nf = |value| -> Result<u32> {
             ensure!(
                 (0.0..=4095.0).contains(&value),
@@ -1358,6 +1359,13 @@ impl Custom {
                 );
             }
             match event {
+                custom::Event::DefinePboxShape { name, shape } => {
+                    ensure!(
+                        pbox_shapes.len() < 128,
+                        "Too many generated 400-MR Pbox waveforms in one element"
+                    );
+                    pbox_shapes.insert(name, shape);
+                }
                 custom::Event::ReceiverGate(on) => {
                     ensure!(
                         !programmed[0]
@@ -2059,7 +2067,11 @@ impl Custom {
                             if delay_ticks(width) > 0 {
                                 let name = if name.is_empty() { "hard" } else { &name };
                                 playback[channel] =
-                                    Some(patterns.playback(channel, runtime, name, width)?);
+                                    Some(if let Some(shape) = pbox_shapes.get(name) {
+                                        patterns.pbox_rsnob(channel, name, shape, width)?
+                                    } else {
+                                        patterns.playback(channel, runtime, name, width)?
+                                    });
                                 transmit[channel] = false;
                             }
                         }
@@ -2105,7 +2117,11 @@ impl Custom {
                         .as_deref()
                         .map(|name| {
                             let name = if name.is_empty() { "hard" } else { name };
-                            patterns.playback(channel, runtime, name, width)
+                            if let Some(shape) = pbox_shapes.get(name) {
+                                patterns.pbox_rsnob(channel, name, shape, width)
+                            } else {
+                                patterns.playback(channel, runtime, name, width)
+                            }
                         })
                         .transpose()?;
                     let width = shape

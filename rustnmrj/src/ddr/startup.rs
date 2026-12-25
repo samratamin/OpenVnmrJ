@@ -54,8 +54,23 @@ impl Startup {
         status_decoupling: bool,
         quadrupolar: bool,
     ) -> Result<Self> {
-        let system = Parameters::open(&runtime.join("conpar")).context("Read the 400-MR conpar")?;
-        let globals = Parameters::open(site_globals).context("Read the 400-MR VNMR globals")?;
+        let conpar = runtime.join("conpar");
+        let system = Parameters::open(&conpar)
+            .with_context(|| format!("Read the 400-MR conpar at {}", conpar.display()))?;
+        let globals = Parameters::open(site_globals).with_context(|| {
+            format!("Read the 400-MR VNMR globals at {}", site_globals.display())
+        })?;
+        let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
+        let display_setting = |number: Option<f64>| {
+            number.map_or_else(|| "missing or invalid".into(), |value| value.to_string())
+        };
+        ensure!(
+            rf == Some(2.0) && receivers == Some(1.0),
+            "400-MR conpar at {} has numrfch={} and numrcvrs={}. The verified startup profile requires numrfch=2 and numrcvrs=1.",
+            conpar.display(),
+            display_setting(rf),
+            display_setting(receivers)
+        );
         let site = Site {
             system: &system,
             globals: &globals,
@@ -65,8 +80,6 @@ impl Startup {
                 .text("consoletype")
                 .is_some_and(|value| matches!(value, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
                 && system.number("h1freq") == Some(400.0)
-                && system.number("numrfch") == Some(2.0)
-                && system.number("numrcvrs") == Some(1.0)
                 && system.number("rfinterface") == Some(1.0)
                 && system.text("rftype") == Some("dd")
                 && system.text("amptype") == Some("aa")

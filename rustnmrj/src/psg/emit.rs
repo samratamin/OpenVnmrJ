@@ -185,6 +185,7 @@ impl PsgParameters {
                             | custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition
                             | custom::Event::AdcWindow { .. }
+                            | custom::Event::DefinePboxShape { .. }
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
                             | custom::Event::CoherentTrainStart { .. }

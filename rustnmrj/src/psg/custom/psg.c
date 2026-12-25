@@ -3,6 +3,7 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 #include "Pbox_psg.h"
+#include "pboxpulse.h"
 #include "soliddutycycle.h"
 #include "soliddseq.h"
 #include "solidelements.h"
@@ -15,6 +16,7 @@
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
+HOST("define_pbox_shape") void psg_define_pbox_shape(const char *name, double width, double offset, double phase);
 HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double *values);
 HOST("number") double psg_number(const char *name, int required);
 HOST("element") int psg_element(int part);
@@ -1536,3 +1538,166 @@ static void toss_play(WMPA train, codeint phase, int five)
 
 void _toss4(WMPA train, codeint phase) { toss_play(train, phase, 0); }
 void _toss5(WMPA train, codeint phase) { toss_play(train, phase, 1); }
+
+PBOXPULSE update_PBOXPULSE(PBOXPULSE pulse, int record)
+{
+    if (record < 0 || record > 255 || strcmp(pulse.wv, "rsnob") ||
+        roundoff(pulse.st, 0.01) != 0.5 || pulse.fla != 180.0)
+        psg_abort("400-MR Pbox generates calibrated r-SNOB refocusing pulses");
+    shape_parameter(pulse.pattern, "", pulse.seqName);
+    char *index = pulse.pattern + strlen(pulse.pattern);
+    if (record >= 100)
+        *index++ = '0' + record / 100;
+    if (record >= 10)
+        *index++ = '0' + (record / 10) % 10;
+    *index++ = '0' + record % 10;
+    strcpy(index, "_0");
+    pulse.nRec = record;
+    pulse.calc = 1;
+    psg_define_pbox_shape(pulse.pattern, pulse.pw, pulse.of, pulse.ph);
+    return pulse;
+}
+
+static int pbox_channel(const PBOXPULSE *pulse)
+{
+    if (!strcmp(pulse->ch, "dec2"))
+        return 2;
+    return transfer_channel(pulse->ch);
+}
+
+static double pbox_parameter(const char *name, const char *prefix)
+{
+    char parameter[24];
+    shape_parameter(parameter, prefix, name);
+    return getval(parameter);
+}
+
+PBOXPULSE getpboxpulse(const char *name, int record, int calculate)
+{
+    if (strlen(name) < 2 || strlen(name) >= 13 || record < 0 || record > 255 ||
+        (calculate != 0 && calculate != 1))
+        psg_abort("Invalid 400-MR Pbox pulse name or generation arguments");
+    PBOXPULSE pulse = {0};
+    strcpy(pulse.seqName, name);
+    pulse.nRec = record;
+    char parameter[24], text[MAXSTR];
+    shape_parameter(parameter, "ch", name);
+    getstr(parameter, text);
+    if (strcmp(text, "obs") && strcmp(text, "dec") && strcmp(text, "dec2"))
+        psg_abort("400-MR Pbox pulse channel must be obs, dec or dec2");
+    strcpy(pulse.ch, text);
+    shape_parameter(parameter, "wv", name);
+    getstr(parameter, text);
+    if (strcmp(text, "rsnob"))
+        psg_abort("400-MR getpboxpulse supports r-SNOB refocusing pulses");
+    strcpy(pulse.wv, text);
+    pulse.db = pbox_parameter(name, "db");
+    pulse.a = pbox_parameter(name, "a");
+    pulse.pw = pbox_parameter(name, "pw");
+    pulse.of = pbox_parameter(name, "of");
+    pulse.st = pbox_parameter(name, "st");
+    pulse.ph = pbox_parameter(name, "ph");
+    pulse.fla = 180.0;
+    double rate = getval("srate");
+    if (!(rate >= 500.0 && rate <= 80000.0) || !(pulse.pw >= 10e-6 && pulse.pw <= 0.05))
+        psg_abort("400-MR Pbox spin rate or pulse duration is out of range");
+    double rotor = roundoff(1.0 / rate, 12.5e-9);
+    int turns = (int)((pulse.pw + 4.95e-6) / rotor);
+    turns += turns % 2;
+    double gap = 0.5 * (turns * rotor - pulse.pw - 5e-6);
+    if (gap < 0.0)
+        gap = 0.5 * ((turns + 2) * rotor - pulse.pw - 5e-6);
+    pulse.t1 = gap > 2.5e-6 ? gap - 2.5e-6 : 0.0;
+    pulse.t2 = gap + 2.5e-6;
+    return calculate ? update_PBOXPULSE(pulse, record) : pulse;
+}
+
+static void pbox_play_one(PBOXPULSE pulse, int channel, codeint phase)
+{
+    if (!pulse.calc)
+        psg_abort("Calculate the 400-MR Pbox waveform before playback");
+    if (channel == 0)
+        shaped_pulse(pulse.pattern, pulse.pw, phase, 0.0, 0.0);
+    else
+        decshaped_pulse(pulse.pattern, pulse.pw, phase, 0.0, 0.0);
+}
+
+void _pboxpulse(PBOXPULSE pulse, codeint phase)
+{
+    int channel = pbox_channel(&pulse);
+    if (channel == 2)
+        psg_abort("400-MR single Pbox playback requires a calibrated obs or dec channel");
+    psg_amplifier_blank(channel, 1);
+    psg_coarse_power(channel, pulse.db);
+    transfer_power(channel, pulse.a);
+    transfer_phase(channel, phase);
+    delay(3.0e-6);
+    transfer_unblank(channel);
+    delay(pulse.t1);
+    delay(2.0e-6);
+    pbox_play_one(pulse, channel, phase);
+    delay(pulse.t2);
+    transfer_unblank(channel);
+}
+
+static void pbox_simultaneous(PBOXPULSE *pulses, const codeint *phases, int count)
+{
+    int active[2] = {-1, -1};
+    int used[3] = {0};
+    int channels[3];
+    for (int i = 0; i < count; ++i) {
+        int channel = pbox_channel(&pulses[i]);
+        if (used[channel]++)
+            psg_abort("400-MR Pbox simultaneous waveforms require distinct channels");
+        channels[i] = channel;
+        if (channel < 2) {
+            if (!pulses[i].calc)
+                psg_abort("Calculate the 400-MR Pbox waveforms before playback");
+            active[channel] = i;
+            psg_amplifier_blank(channel, 1);
+        }
+    }
+    for (int i = 0; i < count; ++i)
+        if (channels[i] < 2)
+            psg_coarse_power(channels[i], pulses[i].db);
+    for (int i = 0; i < count; ++i)
+        if (channels[i] < 2)
+            transfer_power(channels[i], pulses[i].a);
+    for (int i = 0; i < count; ++i)
+        if (channels[i] < 2)
+            transfer_phase(channels[i], phases[i]);
+    delay(3.0e-6);
+    for (int i = 0; i < count; ++i)
+        if (channels[i] < 2)
+            transfer_unblank(channels[i]);
+    delay(pulses[0].t1);
+    delay(2.0e-6);
+    if (active[0] >= 0 && active[1] >= 0) {
+        int obs = active[0], dec = active[1];
+        simshaped_pulse(pulses[obs].pattern, pulses[dec].pattern, pulses[obs].pw,
+                        pulses[dec].pw, phases[obs], phases[dec], 0.0, 0.0);
+    } else {
+        int channel = active[0] >= 0 ? 0 : 1;
+        int index = active[channel];
+        pbox_play_one(pulses[index], channel, phases[index]);
+    }
+    for (int i = 0; i < count; ++i)
+        if (channels[i] < 2)
+            transfer_unblank(channels[i]);
+    delay(pulses[0].t2);
+}
+
+void _pboxsimpulse(PBOXPULSE first, PBOXPULSE second, codeint first_phase, codeint second_phase)
+{
+    PBOXPULSE pulses[] = {first, second};
+    const codeint phases[] = {first_phase, second_phase};
+    pbox_simultaneous(pulses, phases, 2);
+}
+
+void _pboxsim3pulse(PBOXPULSE first, PBOXPULSE second, PBOXPULSE third,
+                    codeint first_phase, codeint second_phase, codeint third_phase)
+{
+    PBOXPULSE pulses[] = {first, second, third};
+    const codeint phases[] = {first_phase, second_phase, third_phase};
+    pbox_simultaneous(pulses, phases, 3);
+}

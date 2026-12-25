@@ -24,7 +24,7 @@ mod solids;
 mod startup;
 use pattern::Patterns;
 use sequence::{Element, Event, Sequence};
-pub(crate) use solids::PhasePulse;
+pub(crate) use solids::{PboxRsnob, PhasePulse};
 
 const CONTROLLERS: [&str; 6] = ["ddr1", "lock1", "master1", "pfg1", "rf1", "rf2"];
 const TIMING_PARAMETERS: [&str; 8] = ["d1", "d2", "p1", "pw", "rof1", "rof2", "nt", "bs"];
@@ -971,6 +971,7 @@ mod tests {
             "psglib/hostoffset.c",
             "psglib/hostoffsetmodules.c",
             "psglib/hostmpseq.c",
+            "psglib/hostpboxmodules.c",
             "psglib/hostplaintrains.c",
             "psglib/hostinept.c",
             "psglib/hostineptdec.c",
@@ -1155,6 +1156,8 @@ mod tests {
                     "400mr-hostoffsetmodules.par",
                     "400mr-hostoffsetmodules-static.par",
                     "400mr-hostmpseq.par",
+                    "400mr-hostpboxmodules.par",
+                    "400mr-hostpboxmodules-off.par",
                     "400mr-hostplaintrains.par",
                     "400mr-hostplaintrains-static.par",
                     "400mr-hostinept.par",
@@ -2526,6 +2529,29 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[test]
+    fn reports_unsupported_400mr_site_topology_before_download() {
+        let site = tempfile::tempdir().unwrap();
+        let procpar = fixture("400mr-s2pul.par/procpar");
+        let calibration = std::fs::read(fixture("conpar")).unwrap();
+        let edits = BTreeMap::from([("numrfch".to_owned(), 3.0), ("numrcvrs".to_owned(), 2.0)]);
+        let conpar = super::apply_numeric_overrides(calibration, &edits).unwrap();
+        let path = site.path().join("conpar");
+        std::fs::write(&path, conpar).unwrap();
+        let error = Program::from_mr_site(
+            &procpar,
+            site.path(),
+            &fixture("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("RF3 and a second receiver require a different calibrated profile");
+        let text = format!("{error:#}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains("numrfch=3 and numrcvrs=2"), "{text}");
     }
 
     #[test]

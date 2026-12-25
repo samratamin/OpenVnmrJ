@@ -32,7 +32,7 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 mod timing;
 
 pub(crate) use timing::{
-    PhasePulse, coherent_train_details, editable_parameter, homonuclear_duration,
+    PboxRsnob, PhasePulse, coherent_train_details, editable_parameter, homonuclear_duration,
     quadrupolar_sequence, quadrupolar_whole_echo,
 };
 
@@ -1816,6 +1816,8 @@ mod tests {
                         "400mr-hostoffsetmodules-static.par",
                     ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostpboxmodules.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostpboxmodules-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostplaintrains.par"),
                     (
                         0,
@@ -1824,6 +1826,8 @@ mod tests {
                         "400mr-hostplaintrains-static.par",
                     ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostpboxmodules.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostpboxmodules-off.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostplaintrains.par"),
                     (
                         0,
@@ -1971,6 +1975,8 @@ mod tests {
                             | "400mr-hosthmqc.par"
                             | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
+                            | "400mr-hostpboxmodules.par"
+                            | "400mr-hostpboxmodules-off.par"
                             | "400mr-hostplaintrains.par"
                             | "400mr-hostplaintrains-static.par"
                             | "400mr-hostmpseq-static.par"
@@ -2045,6 +2051,8 @@ mod tests {
                     | "400mr-hosthmqc-states.par"
                     | "400mr-hostinept-refocused.par"
                     | "400mr-hostmpseq.par"
+                    | "400mr-hostpboxmodules.par"
+                    | "400mr-hostpboxmodules-off.par"
                     | "400mr-hostplaintrains.par"
                     | "400mr-hostplaintrains-static.par"
                     | "400mr-hostmpseq-static.par"

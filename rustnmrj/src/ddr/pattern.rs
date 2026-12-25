@@ -52,17 +52,7 @@ impl Patterns {
         seconds: f64,
     ) -> Result<Playback> {
         let entry = self.get(channel, runtime, name, None)?;
-        let states = u64::from(entry.pattern.states);
-        let state_ticks = delay_ticks(seconds / states as f64);
-        ensure!(
-            (4..TIMER_LIMIT).contains(&state_ticks),
-            "400-MR waveform {name} state duration exceeds the firmware timer range"
-        );
-        Ok(Playback {
-            id: entry.id,
-            state_ticks: state_ticks as u32,
-            ticks: state_ticks * states,
-        })
+        entry.playback(seconds)
     }
 
     pub fn decoupling(
@@ -110,6 +100,25 @@ impl Patterns {
             words_per_state,
             async_scheme: 0,
         })
+    }
+
+    pub fn pbox_rsnob(
+        &mut self,
+        channel: usize,
+        name: &str,
+        shape: &super::PboxRsnob,
+        seconds: f64,
+    ) -> Result<Playback> {
+        let key = format!(
+            "\0pbox/{name}/{:x}/{:x}/{:x}",
+            shape.width.to_bits(),
+            shape.offset.to_bits(),
+            shape.phase.to_bits()
+        );
+        if let Some(entry) = self.0[channel].iter().find(|entry| entry.name == key) {
+            return entry.playback(seconds);
+        }
+        self.generated_playback(channel, &key, &shape.waveform(), seconds)
     }
 
     pub fn generated_playback(
@@ -315,6 +324,23 @@ pub(super) fn generated_rf(name: &str, text: &str, seconds: f64) -> Result<(u32,
 
 pub(super) fn record(number: u32, words: Vec<u32>) -> Record {
     Record::from_words(3, number, words)
+}
+
+impl NamedPattern {
+    fn playback(&self, seconds: f64) -> Result<Playback> {
+        let states = u64::from(self.pattern.states);
+        let state_ticks = delay_ticks(seconds / states as f64);
+        ensure!(
+            (4..TIMER_LIMIT).contains(&state_ticks),
+            "400-MR waveform {} state duration exceeds the firmware timer range",
+            self.name
+        );
+        Ok(Playback {
+            id: self.id,
+            state_ticks: state_ticks as u32,
+            ticks: state_ticks * states,
+        })
+    }
 }
 
 impl RfPattern {
