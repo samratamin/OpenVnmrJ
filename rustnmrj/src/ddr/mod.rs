@@ -298,11 +298,21 @@ pub(crate) fn hardware(
     expected: crate::instrument::ConsoleFamily,
     runtime: &std::path::Path,
     request: crate::inova::control::Request,
+    experiment: Option<&crate::fid::Parameters>,
+    spinner_limit: u16,
 ) -> Result<crate::inova::control::Response> {
     if matches!(request, crate::inova::control::Request::Set { .. }) {
         crate::instrument::require_native_simulator(interface)?;
     }
-    hardware_in_domain(0, interface, expected, runtime, request)
+    hardware_in_domain(
+        0,
+        interface,
+        expected,
+        runtime,
+        request,
+        experiment,
+        spinner_limit,
+    )
 }
 
 fn hardware_in_domain(
@@ -311,6 +321,8 @@ fn hardware_in_domain(
     expected: crate::instrument::ConsoleFamily,
     runtime: &std::path::Path,
     request: crate::inova::control::Request,
+    experiment: Option<&crate::fid::Parameters>,
+    spinner_limit: u16,
 ) -> Result<crate::inova::control::Response> {
     let mut monitor = Monitor::open(participant(domain, interface)?)?;
     let (master, status) = monitor.initial_status()?;
@@ -321,11 +333,14 @@ fn hardware_in_domain(
         status.console_id
     );
     let family = expected.label();
+    let console_id = status.console_id;
     crate::inova::control::run_ddr(
         family,
         status,
         runtime,
         request,
+        experiment,
+        spinner_limit,
         |payload, confirmed, previous: i16| {
             monitor.verify_master(master)?;
             monitor.send(MonitorCommand {
@@ -339,7 +354,7 @@ fn hardware_in_domain(
                 monitor.request_status(Instant::now() + REQUEST_TIMEOUT, |(writer, status)| {
                     // Status polling and the firmware's XPARSER task run separately.
                     *writer == master
-                        && status.family() == Some(expected)
+                        && status.console_id == console_id
                         && status.operations != previous
                         && confirmed(status)
                 })?;
@@ -409,10 +424,12 @@ mod tests {
             let mut saw_version = false;
             let mut operations = 0i16;
             let mut lock_gain = 0i16;
+            let mut spin_target = 18;
+            let mut vt_target = 250;
             while Instant::now() < deadline {
                 if stop.try_recv().is_ok() {
                     assert!(saw_status && saw_version);
-                    assert_eq!(lock_gain, 22);
+                    assert_eq!((lock_gain, spin_target, vt_target), (22, 20, 30_000));
                     return;
                 }
                 if let Some(sample) = command_reader.take_next_sample().unwrap() {
@@ -430,17 +447,26 @@ mod tests {
                                 fid: 7,
                                 transients: 81,
                                 spin_actual: 18,
+                                spin_target,
+                                spin_limit: 30,
                                 vt_actual: 253,
+                                vt_target,
+                                flags: 0x40,
                                 ..ConsoleStatus::default()
                             };
                             next.probe_id[..5].copy_from_slice(b"400MR");
                             status_writer.write(next, None).unwrap();
                             saw_status = true;
                         }
-                        2 => {
-                            assert_eq!(message.msgstr, "2,3,22,");
-                            lock_gain = 22;
-                        }
+                        2 => match message.msgstr.as_str() {
+                            "7,3,22,9,20,51,255,200," => {
+                                lock_gain = 22;
+                                spin_target = 20;
+                                vt_target = 255;
+                            }
+                            "3,51,30000,200," => vt_target = 30_000,
+                            payload => panic!("Unexpected XPARSER payload {payload}"),
+                        },
                         33 => {
                             assert!(saw_status);
                             reply_writer
@@ -466,15 +492,51 @@ mod tests {
         });
         let report = diagnose_in_domain(domain, host, Some(ConsoleFamily::Mr)).unwrap();
         let runtime = tempfile::tempdir().unwrap();
-        let change = crate::inova::control::Request::Set {
-            updates: vec![("lockgain".into(), crate::magic::Value::Real(22.0))],
-            confirm: true,
+        std::fs::write(
+            runtime.path().join("conpar"),
+            "vttype 1 1 2 0 1 2 1 0 1 64\n1 2\n0\n",
+        )
+        .unwrap();
+        let experiment = crate::fid::Parameters::load_bytes(
+            b"temp 1 1 50 0 0.1 2 1 0 1 64\n1 25\n0\nvtc 1 1 50 0 0.1 2 1 0 1 64\n1 20\n0\nspin 1 1 35 0 1 2 1 0 1 64\n1 18\n0\n"
+        ).unwrap();
+        use crate::{inova::control::Request, magic::Value};
+        let change = |updates| {
+            hardware_in_domain(
+                domain,
+                host,
+                ConsoleFamily::Mr,
+                runtime.path(),
+                Request::Set {
+                    updates,
+                    confirm: true,
+                },
+                Some(&experiment),
+                30,
+            )
         };
-        let result = hardware_in_domain(domain, host, ConsoleFamily::Mr, runtime.path(), change);
+        let error = change(vec![("spin".into(), Value::Real(31.0))])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds the configured spinner limit")
+        );
+        let result = change(vec![
+            ("lockgain".into(), Value::Real(22.0)),
+            ("spin".into(), Value::Real(20.0)),
+            ("temp".into(), Value::Real(25.55)),
+        ])
+        .unwrap();
+        assert_eq!(result.snapshot.spin_hz, 18);
+        assert_eq!(result.snapshot.spin_target, 20);
+        assert_eq!(result.snapshot.temp_target, 255);
+        let off = change(vec![("vt".into(), Value::Text("off".into()))]).unwrap();
+        assert_eq!(off.snapshot.temp_target, 30_000);
         done.send(()).unwrap();
-        let result = result.unwrap();
         run.join().unwrap();
-        assert!(result.message.contains("confirmed 1 hardware change"));
+        assert!(result.message.contains("confirmed 3 hardware change(s)"));
         assert!(report.contains("400-MR"));
         assert!(report.contains("completed transients 81"));
         assert!(report.contains("Probe 400MR"));

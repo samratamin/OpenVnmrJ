@@ -276,6 +276,8 @@ pub(crate) fn run_ddr(
     baseline: ConsoleStatus,
     runtime: &Path,
     request: Request,
+    experiment: Option<&Parameters>,
+    spinner_limit: u16,
     transmit: impl FnOnce(String, ConfirmDds<'_>, i16) -> Result<Option<ConsoleStatus>>,
 ) -> Result<Response> {
     let before = Snapshot::from_ddr(&baseline);
@@ -311,7 +313,10 @@ pub(crate) fn run_ddr(
             let shim_requested = updates
                 .iter()
                 .any(|(name, _)| SHIM_NAMES.contains(&name.as_str()));
-            let system = read_system(runtime, shim_requested)?;
+            let temperature_requested = updates
+                .iter()
+                .any(|(name, _)| matches!(name.as_str(), "temp" | "vt"));
+            let system = read_system(runtime, shim_requested || temperature_requested)?;
             let set = configured_shim_set(&system, before)?;
             let mut writes = Vec::new();
             let mut proposed_shims = before.shims;
@@ -324,15 +329,26 @@ pub(crate) fn run_ddr(
                             | Field::LockGain
                             | Field::LockPower
                             | Field::LockPhase
+                            | Field::Spin
+                            | Field::Temperature
+                            | Field::TemperatureSet
                             | Field::Shim(_)
                     ),
                     "{name} is not a supported {family} write"
                 );
+                let write = Write::new(field, &value, before, &system, experiment, spinner_limit)?;
                 ensure!(
-                    !writes.iter().any(|write: &Write| write.field == field),
-                    "Hardware option {name} occurs twice"
+                    !writes
+                        .iter()
+                        .any(|previous: &Write| previous.readback == write.readback),
+                    "Hardware option {name} sets a target already set in this batch"
                 );
-                let write = Write::new(field, &value, before, &system, None, 0)?;
+                if field == Field::Spin && write.expected > 0.0 {
+                    ensure!(
+                        !before.eject_air(),
+                        "Turn off eject air before setting the spinner speed"
+                    );
+                }
                 if let Field::Shim(index) = field {
                     proposed_shims[index] = write.expected as i16;
                     check_shim_current(&system, set, proposed_shims)?;
@@ -673,7 +689,7 @@ impl Write {
             Field::Temperature | Field::TemperatureSet => {
                 ensure!(
                     system.number("vttype").is_some_and(|kind| kind > 0.0),
-                    "The INOVA configuration has no VT controller"
+                    "The console configuration has no VT controller"
                 );
                 ensure!(
                     (status.flags >> 11) & 3 != 3,
@@ -755,7 +771,7 @@ fn tenths(value: f64) -> Result<i16> {
     let scaled = (value * 10.0).trunc();
     ensure!(
         (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&scaled),
-        "Temperature cannot be encoded by the INOVA controller"
+        "Temperature cannot be encoded by the console controller"
     );
     Ok(scaled as i16)
 }

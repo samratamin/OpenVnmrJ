@@ -668,6 +668,17 @@ The finished workstation should require no Java runtime or OpenVnmrJ
 executables.
 
 
+### 400-MR and DDR console controls
+
+The DDS profiles use the original monitor commands for lock, shims, spinner
+speed, and variable temperature. Use `readhw('spin','spinset','temp','vt')`
+to distinguish measured values from requested targets. RustNMRJ checks
+the configured limits before applying `sethw('spin',20)` and uses the
+saved `temp` limits and `vtc` when applying `sethw('temp',25)` or
+`sethw('vt','off')`. Commands can confirm the firmware's setpoint or return
+immediately with the existing `'nowait'` option. Simulator verification
+checks the original XPARSER words and the reply from the same console.
+
 ### INOVA live console controls
 
 Save the console address in **Instrument Configuration** and use **Refresh

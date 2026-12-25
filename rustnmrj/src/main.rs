@@ -1472,12 +1472,14 @@ impl App {
                         );
                         ui.end_row();
                     }
-                    if self.draft.console == ConsoleFamily::Inova {
+                    if self.draft.console == ConsoleFamily::Inova || self.draft.console.is_dds() {
                         ui.label("Spinner limit (Hz)");
                         ui.add(egui::DragValue::new(&mut self.draft.inova_spinner_limit_hz)
                             .range(0..=i16::MAX as u16))
                             .on_hover_text("Set the installed spinner's calibrated limit. Zero uses the firmware limit.");
                         ui.end_row();
+                    }
+                    if self.draft.console == ConsoleFamily::Inova {
                         ui.label("CM MAS serial port");
                         let mut port = self.draft.inova_mas_port.to_string_lossy().into_owned();
                         if ui

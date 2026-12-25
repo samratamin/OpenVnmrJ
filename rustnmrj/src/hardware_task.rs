@@ -63,7 +63,14 @@ impl App {
                 );
             }
             let result = if family.is_dds() {
-                crate::ddr::hardware(address, family, &runtime, request)
+                crate::ddr::hardware(
+                    address,
+                    family,
+                    &runtime,
+                    request,
+                    parameters.as_ref(),
+                    spinner_limit,
+                )
             } else {
                 control::run(
                     address,
