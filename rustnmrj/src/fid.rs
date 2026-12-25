@@ -682,11 +682,16 @@ impl Processing {
         }
         spectrum.resize(spectrum.len().max(size), Complex32::default());
         correction.apply(&mut spectrum);
+        let mut extent = correction.used();
+        if let Some(prediction) = crate::prediction::Prediction::direct(params, extent, size)? {
+            prediction.extend(&mut spectrum)?;
+            extent = prediction.extent(extent);
+        }
         if self.weighted || params.is_active("fpmult") || ddr {
             let weights = crate::two_d::weights(
                 params,
                 "",
-                correction.used(),
+                extent,
                 sweep,
                 self.weighted,
                 if ddr { 0.5 } else { 1.0 },
@@ -800,6 +805,105 @@ mod tests {
                 let relative = (error / total).sqrt();
                 eprintln!("1D preprocessing relative RMS error {relative:.3e} across 1024 points");
                 assert!(relative < 5e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_linear_prediction_matches_openvnmrj() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
+        let data = Dataset::open(&archive).unwrap();
+        let trace = data.trace(0).unwrap();
+        for (name, algorithm, forward, weighted, expected) in [
+            (
+                "lpar-forward",
+                "lparfft",
+                true,
+                true,
+                [0.04309064, -0.0032295058],
+            ),
+            (
+                "ls-forward",
+                "lpfft",
+                true,
+                false,
+                [0.043296613, -0.000601728],
+            ),
+            (
+                "ls-back",
+                "lpfft",
+                false,
+                false,
+                [0.042531703, -0.0009300129],
+            ),
+            (
+                "lp-combined",
+                "lpfft",
+                false,
+                false,
+                [0.042531703, -0.0009300129],
+            ),
+        ] {
+            let mut params = data.params.clone();
+            let (first_fit, first_extension, count) = if forward {
+                ("16384", "16385", "512")
+            } else {
+                ("9", "8", "8")
+            };
+            for (key, value) in [
+                ("proc", "lp"),
+                ("lpalg", algorithm),
+                ("lpopt", if forward { "f" } else { "b" }),
+                ("strtlp", first_fit),
+                ("strtext", first_extension),
+                ("lpext", count),
+                ("lpfilt", "8"),
+                ("lpnupts", "256"),
+                ("lb", "2"),
+            ] {
+                params.set(key, value.into());
+            }
+            if name == "lp-combined" {
+                for (key, value) in [
+                    ("lpalg", "lparfft"),
+                    ("lpopt", "f"),
+                    ("strtlp", "16384"),
+                    ("strtext", "16385"),
+                    ("lpext", "512"),
+                ] {
+                    params.values.get_mut(key).unwrap().push(value.into());
+                }
+            }
+            let spectrum = Processing {
+                params,
+                weighted,
+                dc: Some(false),
+            }
+            .transform(&trace, Some(32_768), true)
+            .unwrap();
+            assert!(
+                (spectrum[13054] - Complex32::new(expected[0], expected[1])).norm() < 2e-6,
+                "{name}: {:?}",
+                spectrum[13054]
+            );
+            if let Some(directory) = std::env::var_os("RUSTNMRJ_REFERENCE_2D") {
+                let path = Path::new(&directory).join(format!("{name}.dat"));
+                if path.is_file() {
+                    let original = Dataset::open(&path).unwrap().trace(0).unwrap();
+                    let mut total = 0.0_f64;
+                    let mut error = 0.0_f64;
+                    assert_eq!(original.points.len(), spectrum.len());
+                    for (actual, expected) in spectrum.iter().zip(original.points) {
+                        total += f64::from(expected.norm_sqr());
+                        error += f64::from((*actual - expected).norm_sqr());
+                    }
+                    let relative = (error / total).sqrt();
+                    eprintln!(
+                        "{name} relative RMS error {relative:.3e} across {} points",
+                        spectrum.len()
+                    );
+                    assert!(relative < 1e-5, "{name}: {relative}");
+                }
             }
         }
     }

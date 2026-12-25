@@ -41,55 +41,76 @@ impl Prediction {
             Some("lp") => (),
             Some(method) => anyhow::bail!("Unsupported F1 processing method {method}"),
         }
-        Self::read(params, acquired, transformed).map(Some)
+        Self::read(params, "1", acquired, transformed).map(Some)
+    }
+
+    pub(crate) fn direct(
+        params: &Parameters,
+        acquired: usize,
+        transformed: usize,
+    ) -> Result<Option<Self>> {
+        match params.text("proc") {
+            None | Some("ft") => Ok(None),
+            Some("lp") => Self::read(params, "", acquired, transformed).map(Some),
+            Some(method) => {
+                anyhow::bail!("Unsupported direct-dimension processing method {method}")
+            }
+        }
     }
 
     pub(crate) fn extent(&self, acquired: usize) -> usize {
         acquired.max(self.extension.end)
     }
 
-    fn read(params: &Parameters, acquired: usize, transformed: usize) -> Result<Self> {
-        // The legacy F1 transform takes the first saved value of each LP parameter.
-        let value = |name: &str| params.text(name);
+    fn read(
+        params: &Parameters,
+        suffix: &str,
+        acquired: usize,
+        transformed: usize,
+    ) -> Result<Self> {
+        // OpenVnmrJ findLPsize returns one pass when P_getsize returns a
+        // nonzero count. Both transforms therefore read the first saved value.
+        let value = |name: &str| params.text(&format!("{name}{suffix}"));
         let integer = |name: &str| -> Result<usize> {
-            let raw = value(name).with_context(|| format!("Missing F1 LP parameter {name}"))?;
+            let raw =
+                value(name).with_context(|| format!("Missing LP parameter {name}{suffix}"))?;
             let number = raw
                 .parse::<f64>()
-                .with_context(|| format!("Invalid F1 LP parameter {name}"))?;
+                .with_context(|| format!("Invalid LP parameter {name}{suffix}"))?;
             let rounded = (number + 0.5).floor();
             ensure!(
                 rounded >= 1.0 && rounded <= transformed as f64,
-                "F1 LP parameter {name} is out of range"
+                "LP parameter {name}{suffix} is out of range"
             );
             Ok(rounded as usize)
         };
-        let method = match value("lpalg1") {
+        let method = match value("lpalg") {
             Some("lpfft") => Method::LeastSquares,
             Some("lparfft") => Method::Autoregressive,
-            _ => anyhow::bail!("F1 LP method lpalg1 must be lpfft or lparfft"),
+            _ => anyhow::bail!("LP method lpalg{suffix} must be lpfft or lparfft"),
         };
-        let direction = match value("lpopt1") {
+        let direction = match value("lpopt") {
             Some("f") => Direction::Forward,
             Some("b") => Direction::Backward,
-            _ => anyhow::bail!("F1 LP direction lpopt1 must be f or b"),
+            _ => anyhow::bail!("LP direction lpopt{suffix} must be f or b"),
         };
-        let order = integer("lpfilt1")?;
+        let order = integer("lpfilt")?;
         ensure!(
             order <= MAX_ORDER && order < acquired / 2,
-            "F1 LP filter length must be at most {MAX_ORDER} and less than half the acquired increments"
+            "LP filter length must be at most {MAX_ORDER} and less than half the acquired points"
         );
-        let fit_count = if value("lpnupts1").is_some() {
-            integer("lpnupts1")?
+        let fit_count = if value("lpnupts").is_some() {
+            integer("lpnupts")?
         } else {
             order * 2
         };
         ensure!(
             fit_count >= order * 2,
-            "F1 LP fit window must contain twice the filter length"
+            "LP fit window must contain twice the filter length"
         );
-        let fit_at = integer("strtlp1")?;
-        let extension_at = integer("strtext1")?;
-        let extension_count = integer("lpext1")?;
+        let fit_at = integer("strtlp")?;
+        let extension_at = integer("strtext")?;
+        let extension_count = integer("lpext")?;
         let (fit, extension) = match direction {
             Direction::Forward => {
                 let end = extension_at - 1 + extension_count;
@@ -99,7 +120,7 @@ impl Prediction {
                         && extension_at > order
                         && extension_at - 1 <= acquired
                         && end <= transformed,
-                    "Inconsistent forward F1 LP training window or extension range"
+                    "Inconsistent forward LP training window or extension range"
                 );
                 (fit_at - fit_count..fit_at, extension_at - 1..end)
             }
@@ -109,7 +130,7 @@ impl Prediction {
                     end <= acquired
                         && extension_count <= extension_at
                         && extension_at + order <= acquired,
-                    "Inconsistent backward F1 LP training window or extension range"
+                    "Inconsistent backward LP training window or extension range"
                 );
                 (
                     fit_at - 1..end,
@@ -174,7 +195,7 @@ impl Prediction {
                     )
                 }
             };
-            ensure!(predicted.is_finite(), "F1 linear prediction overflow");
+            ensure!(predicted.is_finite(), "Linear prediction overflow");
             data[point] = predicted;
         }
         Ok(())
@@ -198,7 +219,7 @@ fn least_squares(data: &[Complex64], order: usize) -> Result<Vec<Complex64>> {
     if trace == 0.0 {
         return Ok(rhs);
     }
-    ensure!(trace.is_finite(), "F1 LP fitting data overflow");
+    ensure!(trace.is_finite(), "LP fitting data overflow");
     // The real block form of the Hermitian system retains both complex
     // quadratures, including when the fitted model has deficient rank.
     let mut real = vec![0.0; width * width];

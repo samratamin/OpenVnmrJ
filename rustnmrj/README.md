@@ -68,6 +68,8 @@ Use the usual spelling for the native commands currently available:
   and Gaussian weighting and reports weighting functions that are still
   missing. Both use saved FID point shifts, FID phase, and frequency shifts.
   `ft('dodc')` and `ft('nodc')` select the direct time-domain DC correction.
+  Set `proc='lp'` to use the saved forward or backward linear prediction
+  recipe. As in OpenVnmrJ, the transform uses the first saved value of arrayed LP parameters.
 - `dc` fits a 1D baseline to the edges of the displayed spectral region.
   Use `dc(n)` to set the edge window in points and `cdc` to clear the correction.
   The FID stays intact and `svf` stores the fitted `lvl` and `tlt`.
