@@ -583,7 +583,7 @@ impl Sequence {
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
                 None,
             )),
-            Some("exsy2d" | "wisetancp2d" | "wiselgcp2d" | "cpinad2d") => {
+            Some("exsy2d" | "wisetancp2d" | "wiselgcp2d" | "lgcp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
             Some("hetcortancp2d" | "hetcorlgcp2d") => Ok(Self::SolidIndirect(
@@ -892,6 +892,7 @@ impl Sequence {
                     .then(|| solids::QuadrupolarSweeps::read(params))
                     .transpose()?;
                 let maximum = plan.delay(plan.increments - 1);
+                let lg_programs = solids::lg_programs(params, maximum)?;
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
                     for phase in 1..=plan.phases {
@@ -903,6 +904,7 @@ impl Sequence {
                             phase == 2,
                             fslg.clone(),
                             sweeps.clone(),
+                            lg_programs.clone(),
                         )?;
                         elements.push(Element {
                             events: Vec::new(),

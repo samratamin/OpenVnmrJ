@@ -144,6 +144,11 @@ impl Decoupler {
     }
 }
 
+pub(super) fn phase_word_precise(angle: f64) -> u32 {
+    let steps = (angle.rem_euclid(360.0) * 65536.0 / 360.0 + 0.5 + 1e-14).floor();
+    0x9000_0000 | (steps as u32 & 0xffff)
+}
+
 fn phase_word(angle: f64) -> u32 {
     // The original solidspack writes decoupling phases to three decimals.
     let decimal = (angle * 1000.0).round_ties_even() / 1000.0;
@@ -187,7 +192,7 @@ pub(super) fn stop_program(fifo: &mut Fifo, id: u32, state: u32, ticks: u64) {
     );
 }
 
-fn stop_on_channel(
+pub(super) fn stop_on_channel(
     fifo: &mut Fifo,
     id: u32,
     state: u32,

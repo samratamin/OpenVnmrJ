@@ -246,3 +246,7 @@ capacity reply and requires the host to retry the query before download.
   The cases compare both CP waveform channels, the zero first evolution
   delay, and the optional proton tilt. They also exercise 2D processing
   and abort with the first complete FID preserved.
+- `400mr-lgcp2d.par` and `400mr-lgcp2d-zero.par` compare the paired
+  constant-amplitude phase ramps on both RF channels, including zero
+  offsets and a zero first contact time. They use six FIDs and check
+  the saved indirect timing and abort.

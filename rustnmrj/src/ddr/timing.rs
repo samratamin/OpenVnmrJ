@@ -1246,6 +1246,8 @@ mod tests {
             ),
             ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
             ("400mr-lgcp.par", "pwHtilt", 101.0, "solids pwHtilt"),
+            ("400mr-lgcp2d.par", "ofHlg", 200_001.0, "lgcp2d ofHlg"),
+            ("400mr-lgcp2d.par", "sw1", 10.0, "lgcp2d contact waveform"),
             ("400mr-wiselgcp2d.par", "aXtppm", 4096.0, "WISE aXtppm"),
             (
                 "400mr-wiselgcp2d.par",

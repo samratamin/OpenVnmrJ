@@ -103,6 +103,9 @@ impl Compiler {
         if self.zig {
             command.args(["cc", "-target", "wasm32-freestanding"]);
             command.env("ZIG_LOCAL_CACHE_DIR", work.join("cache"));
+            if std::env::var_os("ZIG_GLOBAL_CACHE_DIR").is_none() {
+                command.env("ZIG_GLOBAL_CACHE_DIR", work.join("global-cache"));
+            }
         } else {
             command.arg("--target=wasm32-unknown-unknown");
         }

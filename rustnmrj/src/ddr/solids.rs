@@ -32,6 +32,7 @@ mod hetcor;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
 pub(super) use hetcor::Fslg;
+pub(super) use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
 #[path = "solids/inad.rs"]
 mod inad;
 #[path = "solids/inversion.rs"]
@@ -200,6 +201,10 @@ pub(super) const PARAMETERS: &[&str] = &[
     "pwXtppm",
     "phXtppm",
     "aXspinal",
+    "aHlg",
+    "aXlg",
+    "ofHlg",
+    "ofXlg",
     "pwXspinal",
     "phXspinal",
     "srate",
@@ -244,6 +249,7 @@ pub(super) struct Onepul {
     cpmg: Option<cpmg::Train>,
     diagnostic: Option<diagnostics::Diagnostic>,
     lg_tilt: Option<u64>,
+    lg_evolution: Option<lgcp::Evolution>,
 }
 
 enum AcquisitionDecoupling {
@@ -377,7 +383,7 @@ impl Onepul {
             .filter(|name| is_quadrupolar(name))
             .map(|_| QuadrupolarSweeps::read(params))
             .transpose()?;
-        Self::read_for_scan(params, None, None, None, sweeps)
+        Self::read_for_scan(params, None, None, None, sweeps, None)
     }
 
     pub fn read_indirect(
@@ -388,6 +394,7 @@ impl Onepul {
         quadrature: bool,
         fslg: Option<Arc<Fslg>>,
         sweeps: Option<Arc<QuadrupolarSweeps>>,
+        lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
     ) -> Result<Self> {
         Self::read_for_scan(
             params,
@@ -395,11 +402,12 @@ impl Onepul {
             None,
             fslg,
             sweeps,
+            lg_programs,
         )
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay), None, None)
+        Self::read_for_scan(params, None, Some(delay), None, None, None)
     }
 
     fn read_for_scan(
@@ -408,6 +416,7 @@ impl Onepul {
         relaxation: Option<f64>,
         fslg: Option<Arc<Fslg>>,
         sweeps: Option<Arc<QuadrupolarSweeps>>,
+        lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
     ) -> Result<Self> {
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -489,7 +498,7 @@ impl Onepul {
         let quadrupole_echo = sequence == Some("ssecho1d");
         let (observe_power, observe_width) = if cross_polarization {
             (power("aXhx")?, 0.0)
-        } else if quadrupolar_sequence {
+        } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
             (0, 0.0)
         } else {
             (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
@@ -637,6 +646,7 @@ impl Onepul {
         let mut wise = None;
         let mut hetcor = None;
         let mut inad = None;
+        let mut lg_evolution = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
@@ -676,6 +686,21 @@ impl Onepul {
                     inad::Inad::read(params, evolution, maximum, increment, quadrature)?;
                 tx += rf_window;
                 inad = Some(experiment);
+            } else if sequence == Some("lgcp2d") {
+                let width = seconds("pwH90", 0.05e-6, 100e-6)?;
+                let tilt = seconds("pwHtilt", 0.0, 100e-6)?;
+                ensure!(
+                    tilt == 0.0 || tilt >= 0.05e-6,
+                    "400-MR lgcp2d tilt must reach four ticks"
+                );
+                lg_evolution = Some(lgcp::Evolution {
+                    excitation: power("aH90")?,
+                    proton_width: delay_ticks(width),
+                    tilt: delay_ticks(tilt),
+                    contact: delay_ticks(evolution),
+                    program: lg_programs.context("Missing 400-MR lgcp2d phase patterns")?,
+                });
+                tx += width + tilt + maximum + seconds("tHX", 0.0, 0.05)?;
             } else if matches!(sequence, Some("wisetancp2d" | "wiselgcp2d")) {
                 let mixing = seconds("tHmix", 0.0, 600.0)?;
                 tx += 2.0 * seconds("pwH90", 0.05e-6, 100e-6)?;
@@ -906,11 +931,13 @@ impl Onepul {
             cpmg,
             diagnostic,
             lg_tilt,
+            lg_evolution,
         })
     }
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self.lg_evolution.is_some()
             || self
                 .quadrupolar
                 .as_ref()
@@ -935,6 +962,7 @@ impl Onepul {
             + trigger_time
             + self.observe_width
             + self.lg_tilt.unwrap_or(0)
+            + self.lg_evolution.as_ref().map_or(0, lgcp::Evolution::ticks)
             + self.diagnostic.as_ref().map_or(0, |diagnostic| {
                 diagnostic.estimated_ticks(self.observe_width)
             })
@@ -1011,6 +1039,9 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if let Some(experiment) = &self.lg_evolution {
+            records.extend(experiment.pattern(node));
+        }
         if node == "rf1" {
             records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
         }
@@ -1057,6 +1088,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if self.lg_evolution.is_some() {
+            return 3;
+        }
         let ramp = self
             .contact
             .as_ref()
@@ -1074,7 +1108,10 @@ impl Onepul {
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
         ensure!(
-            self.cpmg.is_none() && self.diagnostic.is_none() && self.lg_tilt.is_none(),
+            self.cpmg.is_none()
+                && self.diagnostic.is_none()
+                && self.lg_tilt.is_none()
+                && self.lg_evolution.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1137,6 +1174,11 @@ impl Onepul {
         if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(experiment) = &self.lg_evolution {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(diagnostic) = &self.diagnostic {
             diagnostic.emit(self, &mut fifo, node, receive)?;

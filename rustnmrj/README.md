@@ -304,7 +304,9 @@ in the new acquisition's parameter copy.
   receiver gates for the refocusing pulses. `phasetest` runs the original
   back-to-back phase check. `spsmall` uses the saved fractional observe
   phase and the original phase register. `lgcp` uses the saved H-to-X
-  contact offset and optional proton tilt pulse. `rotorsynctest` requires
+  contact offset and optional proton tilt pulse. `lgcp2d` uses the saved
+  RF1/RF2 carrier offsets and the indirect contact-time schedule.
+  `rotorsynctest` requires
   an MAS global configuration and waits for the rotor and external timing
   inputs with transmit gates off. `trapdor1d`
   uses the saved RF2 irradiation window and supports the original carbon
