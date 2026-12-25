@@ -283,3 +283,183 @@ impl OffsetPattern {
         );
     }
 }
+
+pub(super) struct FmContact {
+    observe: OffsetPattern,
+    proton: OffsetPattern,
+    excitation: u32,
+    proton_width: u64,
+    tilt: u64,
+    contact: u64,
+    saved_contact: u64,
+}
+
+impl FmContact {
+    pub(super) fn read(params: &Parameters) -> Result<Self> {
+        let value = |name: &str| {
+            params
+                .number(name)
+                .with_context(|| format!("Missing 400-MR LG-FM CP {name}"))
+        };
+        let validate = |name: &str, value, min, max| -> Result<f64> {
+            ensure!(
+                (min..=max).contains(&value),
+                "400-MR LG-FM CP {name} is outside {min}–{max}"
+            );
+            Ok(value)
+        };
+        let time = |name: &str, min, max| {
+            let unit = if params.is_pulse(name) { 1e-6 } else { 1.0 };
+            validate(name, value(name)? * unit, min, max)
+        };
+        let power = |name: &str| -> Result<u32> {
+            Ok((validate(name, value(name)?, 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32)
+        };
+        let width = time("pwXsfm", 0.2e-6, 0.05)?;
+        let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
+        let states = (width / step + 0.5).floor() as u32;
+        let fm = validate("of1Xsfm", value("of1Xsfm")?, -20_000.0, 20_000.0)?;
+        let shift = validate("ofXsfm", value("ofXsfm")?, -50_000.0, 50_000.0)?;
+        let proton_shift = validate("ofHlg", value("ofHlg")?, -50_000.0, 50_000.0)?;
+        Ok(Self {
+            observe: OffsetPattern {
+                power: power("aXsfm")?,
+                states,
+                words: sfm_words(states, fm, shift),
+            },
+            proton: OffsetPattern::new(power("aHlg")?, proton_shift, states),
+            excitation: power("aH90")?,
+            proton_width: super::delay_ticks(time("pwH90", 0.05e-6, 100e-6)?),
+            tilt: super::delay_ticks(time("pwHtilt", 0.0, 100e-6)?),
+            contact: super::delay_ticks(width),
+            saved_contact: super::delay_ticks(time("tHX", 0.0, 0.05)?),
+        })
+    }
+
+    pub(super) fn ticks(&self) -> u64 {
+        self.proton_width + self.tilt + self.contact
+    }
+
+    pub(super) fn duty_ticks(&self) -> u64 {
+        self.proton_width + self.tilt + self.contact.max(self.saved_contact)
+    }
+
+    pub(super) fn pattern(&self, node: &str) -> Option<Record> {
+        let (id, pattern) = match node {
+            "rf1" => (1, &self.observe),
+            "rf2" => (2, &self.proton),
+            _ => return None,
+        };
+        Some(super::super::pattern::record(id, pattern.words.clone()))
+    }
+
+    pub(super) fn emit(
+        &self,
+        scan: &Onepul,
+        fifo: &mut Fifo,
+        node: &str,
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
+        prepare(
+            scan,
+            fifo,
+            node,
+            [self.observe.power, self.excitation],
+            self.proton_width,
+            self.tilt,
+        );
+        match node {
+            "rf1" => {
+                fifo.pending.push(0x0802_9029);
+                observe_phase(fifo, 2);
+                self.observe.start(fifo, 1, scan.scans);
+            }
+            "rf2" => {
+                fifo.pending.push(0x0802_8028);
+                fifo.flush();
+            }
+            _ => fifo.flush(),
+        }
+        table(fifo, 3, &[0, 0, 2, 2]);
+        match node {
+            "rf1" => {
+                decoupling::stop_on_channel(
+                    fifo,
+                    1,
+                    ramp::STEP_TICKS,
+                    self.contact,
+                    [0x0803_f03f, 0x0800_f000, 0x0802_9029],
+                );
+                scan.observe_acquire(fifo);
+            }
+            "rf2" => {
+                observe_phase(fifo, 3);
+                self.proton.start(fifo, 2, scan.scans);
+                decoupling::stop_program(fifo, 2, ramp::STEP_TICKS, self.contact);
+                super::transfers::start(&scan.decoupling, fifo, 3, scan.scans);
+                super::transfers::stop(
+                    &scan.decoupling,
+                    fifo,
+                    3,
+                    &[
+                        scan.receiver_delay,
+                        scan.acquisition_delay,
+                        scan.acquisition,
+                    ],
+                );
+                fifo.pending.push(0x0802_8028);
+            }
+            "lock1" => {}
+            _ => {
+                fifo.delay(self.contact);
+                fifo.delay(scan.receiver_delay);
+                if node == "ddr1" {
+                    fifo.flush();
+                    receive(fifo)?;
+                } else {
+                    fifo.delay(scan.acquisition_delay);
+                    fifo.delay(scan.acquisition);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sfm_words(states: u32, modulation: f64, offset: f64) -> Vec<u32> {
+    const SHAPE_PHASE_STEP: f64 = 360.0 / 8192.0;
+    let offset_per_tick = if offset.abs() > 1.0 {
+        360.0 * offset * ramp::TICK
+    } else {
+        0.0
+    };
+    let duration = f64::from(states * ramp::STEP_TICKS) * ramp::TICK;
+    let mut words = vec![0x0800_4004, 0x1800_ffff];
+    let mut phase = 0.0;
+    let mut previous = 0.0;
+    let mut time = 0.0;
+    let mut span = 0;
+    for state in 1..=states {
+        let mut delta = 0.0;
+        for _ in 0..ramp::STEP_TICKS {
+            time += ramp::TICK;
+            delta += offset_per_tick;
+        }
+        phase += delta;
+        let angle = std::f64::consts::TAU * time / duration;
+        let shift = duration * modulation * 360.0 * (1.0 - angle.cos());
+        let modulation_phase =
+            (shift.rem_euclid(360.0) / SHAPE_PHASE_STEP + 0.5 + 1e-14).floor() * SHAPE_PHASE_STEP;
+        let current = phase + modulation_phase;
+        span += 1;
+        if (current - previous).abs() >= SHAPE_PHASE_STEP || span == 5 || state == states {
+            words.push(decoupling::phase_word_precise((current + previous) / 2.0));
+            if span > 1 {
+                words.push(0x9200_0000 | (span - 1) << 16);
+            }
+            previous = current;
+            span = 0;
+        }
+    }
+    words
+}

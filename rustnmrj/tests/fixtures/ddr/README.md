@@ -342,3 +342,7 @@ capacity reply and requires the host to retry the query before download.
   RF1 and RF2, and zero-duration FSLG windows with the original receiver phases.
 - The custom FSLG fixture compares both simultaneous phase-offset
   waveforms, the saved waveform duration, and gate and receiver restoration.
+- LG-FM CP uses a reference capture with the SFM element count set to
+  one because the unmodified `getsfmpulse` produces an empty waveform.
+  Three settings cover signed modulation, programmed or CW decoupling,
+  and a zero-tilt acquisition with readout decoupling disabled.

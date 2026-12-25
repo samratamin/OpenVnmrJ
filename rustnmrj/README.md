@@ -335,6 +335,9 @@ in the new acquisition's parameter copy.
   when it reuses a generated waveform.
   `masapt1d` preserves both pulse-width orders for the paired refocusing
   pulses, the two FSLG windows, and zero-length windows from saved settings.
+  `lgfmcp1d` uses the saved sinusoidal FM and Lee–Goldburg spinlocks
+  with an optional proton tilt. The native compiler initializes the
+  SFM waveform element that the original source leaves unset.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

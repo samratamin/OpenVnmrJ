@@ -415,6 +415,7 @@ pub(super) struct Onepul {
     cpmg: Option<cpmg::Train>,
     diagnostic: Option<diagnostics::Diagnostic>,
     lg_tilt: Option<u64>,
+    lg_fm: Option<lgcp::FmContact>,
     lg_evolution: Option<lgcp::Evolution>,
     gradient: Option<gradients::Experiment>,
     transfer: Option<transfers::Transfer>,
@@ -685,6 +686,9 @@ impl Onepul {
         let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
         let transfer_name = sequence.filter(|name| transfers::NAMES.contains(name));
         let uses_recoupling = recoupling_programs.is_some();
+        let lg_fm = (sequence == Some("lgfmcp1d"))
+            .then(|| lgcp::FmContact::read(params))
+            .transpose()?;
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
         let masapt = (sequence == Some("masapt1d"))
@@ -711,6 +715,7 @@ impl Onepul {
             || presto_name.is_some()
             || interrupted
             || optional_dec2
+            || lg_fm.is_some()
             || masapt.is_some()
         {
             qmas::decoupling(params)?
@@ -760,7 +765,7 @@ impl Onepul {
             );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
-        let (observe_power, observe_width) = if presto_name.is_some() {
+        let (observe_power, observe_width) = if presto_name.is_some() || lg_fm.is_some() {
             (0, 0.0)
         } else if cross_polarization {
             (power("aXhx")?, 0.0)
@@ -784,6 +789,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &lg_fm {
+            tx += experiment.duty_ticks() as f64 / super::CLOCK;
+        }
         if let Some(experiment) = &masapt {
             tx += experiment.ticks() as f64 / super::CLOCK;
         }
@@ -1296,6 +1304,7 @@ impl Onepul {
             cpmg,
             diagnostic,
             lg_tilt,
+            lg_fm,
             lg_evolution,
             gradient,
             transfer,
@@ -1322,6 +1331,7 @@ impl Onepul {
         self.contact.is_some()
             || self.presto.is_some()
             || self.lg_evolution.is_some()
+            || self.lg_fm.is_some()
             || self
                 .quadrupolar
                 .as_ref()
@@ -1354,6 +1364,7 @@ impl Onepul {
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.presto.as_ref().map_or(0, presto::Presto::ticks)
             + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
+            + self.lg_fm.as_ref().map_or(0, lgcp::FmContact::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1465,6 +1476,9 @@ impl Onepul {
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
         if let Some(experiment) = &self.lg_evolution {
+            records.extend(experiment.pattern(node));
+        }
+        if let Some(experiment) = &self.lg_fm {
             records.extend(experiment.pattern(node));
         }
         if node == "rf1" {
@@ -1590,7 +1604,7 @@ impl Onepul {
         if let Some(presto) = &self.presto {
             return presto.acquisition_id();
         }
-        if self.lg_evolution.is_some() {
+        if self.lg_evolution.is_some() || self.lg_fm.is_some() {
             return 3;
         }
         let ramp = self
@@ -1704,6 +1718,11 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(experiment) = &self.lg_evolution {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.lg_fm {
             experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
