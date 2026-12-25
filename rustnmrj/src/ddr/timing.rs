@@ -2194,6 +2194,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_c7_windowed_dumbo_overdrive_and_invalid_storage() {
+        for (case, name, value, diagnostic) in [
+            ("c7inadwdumbot2d", "tXzf", 1.0e-6, "Z filter must fit"),
+            (
+                "c7inadwdumbogen2d",
+                "qXdcf1",
+                47.0,
+                "qXdcf1 must be an even integer",
+            ),
+            ("c7inadwdumbogen2d", "aXdumbo", 4096.0, "aXdumbo=4096"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(&format!("400mr-{case}.par/procpar")),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe C7 DUMBO must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_c7_windowed_pmlg_invalid_power_and_cycle_settings() {
         for (name, value, diagnostic) in [
             ("aXc7", 4096.0, "aXc7=4096"),

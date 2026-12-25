@@ -319,3 +319,6 @@ capacity reply and requires the host to retry the query before download.
   evolution and compensation for a negative C7 offset.
 - `400mr-hostvartxpower.par` compares loop-controlled fine-power
   registers on both RF channels and the 400-MR factory step coefficient.
+- Four C7 INADEQUATE DUMBO settings compare F1 shapes, F2 windows,
+  receiver phase cycling, Fourier coefficients and supercycles, and
+  zero or nonzero saved offsets.

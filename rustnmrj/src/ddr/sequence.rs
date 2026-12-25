@@ -41,7 +41,7 @@ pub(super) enum Sequence {
     Windowed(super::solid_windows::Windowed),
     WindowedPhaseTrain(super::solid_windows::phase_train::WindowedPhaseTrain),
     WindowedShapedPmlg,
-    WindowedPmlg2d(
+    WindowedIndirect(
         Indirect,
         super::solid_windows::phase_train::WindowedPhaseTrain,
     ),
@@ -627,7 +627,9 @@ impl Sequence {
                 Ok(Self::Onepul)
             }
             Some("wpmlgxmx1d1") => Ok(Self::WindowedShapedPmlg),
-            Some(name @ ("wpmlg2d" | "c7inadwpmlg2d")) => Ok(Self::WindowedPmlg2d(
+            Some(
+                name @ ("wpmlg2d" | "c7inadwpmlg2d" | "c7inadwdumbot2d" | "c7inadwdumbogen2d"),
+            ) => Ok(Self::WindowedIndirect(
                 Indirect::saved(params, false)?,
                 super::solid_windows::phase_train::WindowedPhaseTrain::read(params, name)?,
             )),
@@ -776,7 +778,7 @@ impl Sequence {
             Self::Roesy(roesy) => roesy.plan.increments,
             Self::Tocsy(tocsy) => tocsy.plan.increments,
             Self::Heteronuclear(correlation) => correlation.plan.increments,
-            Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _) => plan.increments,
+            Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
             _ => 1,
         };
@@ -795,7 +797,7 @@ impl Sequence {
             Self::Roesy(roesy) => roesy.plan.phases,
             Self::Tocsy(tocsy) => tocsy.plan.phases,
             Self::Heteronuclear(correlation) => correlation.plan.phases,
-            Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _) => plan.phases,
+            Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.phases,
             _ => 1,
         }
     }
@@ -805,7 +807,7 @@ impl Sequence {
     }
 
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
-        let (Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _)) = self else {
+        let (Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _)) = self else {
             return None;
         };
         let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
@@ -832,8 +834,10 @@ impl Sequence {
     pub fn allows_parameter(&self, name: &str) -> bool {
         name == "seqfil"
             || matches!(self, Self::Windowed(_)) && super::solid_windows::PARAMETERS.contains(&name)
-            || matches!(self, Self::WindowedPhaseTrain(_) | Self::WindowedPmlg2d(..))
-                && super::solid_windows::phase_train::PARAMETERS.contains(&name)
+            || matches!(
+                self,
+                Self::WindowedPhaseTrain(_) | Self::WindowedIndirect(..)
+            ) && super::solid_windows::phase_train::PARAMETERS.contains(&name)
             || matches!(self, Self::WindowedShapedPmlg)
                 && (super::solid_windows::phase_train::PARAMETERS.contains(&name)
                     || matches!(name, "nXwpmlg" | "ofXwpmlg"))
@@ -943,28 +947,37 @@ impl Sequence {
                     params, patterns,
                 )?);
             }
-            Self::WindowedPmlg2d(plan, window)
-                if params.text("seqfil") == Some("c7inadwpmlg2d") =>
-            {
-                let pulse = solids::windowed_c7_pmlg(params, patterns)?;
-                window.check_c7_duty(params, pulse, plan.delay(plan.increments - 1))?;
-                for index in 0..plan.increments {
-                    for phase in 0..plan.phases {
-                        elements.push(window.c7_element(pulse, plan.delay(index), phase == 1));
-                    }
-                }
-            }
-            Self::WindowedPmlg2d(plan, window) => {
-                let mix = window.pmlg_mix(params, plan.delay(plan.increments - 1))?;
-                let (power, waveform) = solids::pmlg_evolution(params, patterns)?;
-                let pulse = super::solid_windows::phase_train::PmlgEvolution {
-                    power,
-                    waveform,
-                    mix,
+            Self::WindowedIndirect(plan, window) => {
+                let maximum = plan.delay(plan.increments - 1);
+                let (recoupling, pmlg) = if let Some(kind) = window.c7_kind() {
+                    let pulse = solids::windowed_c7(params, patterns, kind)?;
+                    window.check_c7_duty(params, pulse, maximum)?;
+                    (Some(pulse), None)
+                } else {
+                    let mix = window.pmlg_mix(params, maximum)?;
+                    let (power, waveform) = solids::pmlg_evolution(params, patterns)?;
+                    (
+                        None,
+                        Some(super::solid_windows::phase_train::PmlgEvolution {
+                            power,
+                            waveform,
+                            mix,
+                        }),
+                    )
                 };
                 for index in 0..plan.increments {
+                    let delay = plan.delay(index);
                     for phase in 0..plan.phases {
-                        elements.push(window.pmlg_element(pulse, plan.delay(index), phase == 1));
+                        let element = if let Some(pulse) = recoupling {
+                            window.c7_element(pulse, delay, phase == 1)
+                        } else {
+                            window.pmlg_element(
+                                pmlg.expect("PMLG experiment has a waveform"),
+                                delay,
+                                phase == 1,
+                            )
+                        };
+                        elements.push(element);
                     }
                 }
             }

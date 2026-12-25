@@ -152,10 +152,12 @@ fn build(params: &Parameters, suffix: &str) -> Result<Programs> {
     })
 }
 
-pub(super) fn windowed_pmlg(
+pub(super) fn windowed(
     params: &Parameters,
     patterns: &mut super::super::pattern::Patterns,
+    kind: super::super::solid_windows::phase_train::C7Kind,
 ) -> Result<super::super::solid_windows::phase_train::C7Evolution> {
+    use super::super::solid_windows::phase_train::C7Kind;
     let Programs {
         power,
         offset,
@@ -169,7 +171,19 @@ pub(super) fn windowed_pmlg(
         first.states,
         first.words,
     )?;
-    let (pmlg_power, pmlg) = super::pmlg_evolution(params, patterns)?;
+    let (wave_power, waveform) = match kind {
+        C7Kind::Pmlg => super::pmlg_evolution(params, patterns)?,
+        C7Kind::TiltedDumbo => {
+            super::multipulse::Acquisition::read_on(params, super::multipulse::Method::Dumbo, "X")?
+                .evolution(patterns, "dumboX")?
+        }
+        C7Kind::FourierDumbo => super::multipulse::Acquisition::read_on(
+            params,
+            super::multipulse::Method::FourierDumbo,
+            "X",
+        )?
+        .evolution(patterns, "dumboX")?,
+    };
     let refocusing = patterns.generated_decoupling(
         0,
         "\0solid/c7X1".into(),
@@ -181,8 +195,8 @@ pub(super) fn windowed_pmlg(
         pulses: [excitation, refocusing],
         power,
         offset,
-        pmlg,
-        pmlg_power,
+        waveform,
+        wave_power,
         tilt: super::delay_ticks(seconds(params, "pwXtilt", 0.05e-6, 100e-6)?),
     })
 }

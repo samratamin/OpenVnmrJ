@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 pub(super) enum Method {
     Blew,
     Dumbo,
+    FourierDumbo,
     Pmlg,
     WindowedPmlg,
     Pips,
@@ -42,7 +43,7 @@ impl Acquisition {
     pub(super) fn read_on(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
         let suffix = match method {
             Method::Blew => "blew",
-            Method::Dumbo => "dumbo",
+            Method::Dumbo | Method::FourierDumbo => "dumbo",
             Method::Pmlg => "pmlg",
             Method::WindowedPmlg => "wpmlg",
             Method::Pips => "pips",
@@ -60,7 +61,16 @@ impl Acquisition {
         let repeats = if gated {
             get("q", 1.0, 8_192.0)?
         } else {
-            get("n", 1.0, 8_192.0)?
+            get(
+                "n",
+                if method == Method::FourierDumbo {
+                    0.0
+                } else {
+                    1.0
+                },
+                8_192.0,
+            )?
+            .max(1.0)
         };
         ensure!(
             repeats.fract() == 0.0,
@@ -80,6 +90,46 @@ impl Acquisition {
                     DUMBO.iter().map(|value| value + phase).collect(),
                     step_lengths(states(width), DUMBO.len()),
                 )
+            }
+            Method::FourierDumbo => {
+                let count = number(params, "qXdcf1", 2.0, 512.0)?;
+                ensure!(
+                    count % 2.0 == 0.0,
+                    "400-MR Fourier DUMBO qXdcf1 must be an even integer"
+                );
+                let phase = get("ph", -360.0, 360.0)?;
+                ensure!(
+                    params.text("chXdumbo") == Some("obs"),
+                    "400-MR Fourier DUMBO evolution requires the saved observe channel"
+                );
+                let mut a = [0.0; 6];
+                let mut b = [0.0; 6];
+                for index in 0..6 {
+                    a[index] = number(params, &format!("ca{}Xdcf1", index + 1), -360.0, 360.0)?;
+                    b[index] = number(params, &format!("cb{}Xdcf1", index + 1), -360.0, 360.0)?;
+                }
+                let angles =
+                    super::super::solid_windows::phase_train::fourier_angles(count as u32, a, b)
+                        .into_iter()
+                        .map(|angle| {
+                            let step = 360.0 / 65536.0;
+                            (angle.mul_add(1.0, phase).rem_euclid(360.0) / step + 0.5).floor()
+                                * step
+                        })
+                        .collect();
+                let half = count as usize / 2;
+                let pulse = (width / 0.1e-6 + 0.5 + 1e-14).floor() * 0.1e-6;
+                let mut previous = 0.0;
+                let widths: Vec<_> = (1..=half)
+                    .map(|index| {
+                        let boundary =
+                            (index as f64 * pulse / count / 0.1e-6 + 0.5 + 1e-14).floor() * 0.1e-6;
+                        let duration = states(boundary - previous);
+                        previous = boundary;
+                        duration
+                    })
+                    .collect();
+                (angles, widths.repeat(2))
             }
             Method::Pmlg | Method::WindowedPmlg => {
                 let count = get("q", -128.0, 128.0)?;

@@ -327,6 +327,9 @@ in the new acquisition's parameter copy.
   `c7inadwpmlg2d` uses the two POST-C7 pulse trains and F1 PMLG
   evolution with offset phase correction and States quadrature,
   followed by the same F2 receiver loop.
+  `c7inadwdumbot2d` and `c7inadwdumbogen2d` use the same C7 transfer
+  with a saved Z filter and tilted or Fourier-generated DUMBO
+  readout, including the saved optional Fourier supercycle.
   `wpmlgxmx1d1` plays the PMLG waveform between receiver windows and
   advances the original XMX and offset phase increments.
   `wsam1d` uses the saved SAM rotor-cycle count and RF level to

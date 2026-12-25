@@ -80,6 +80,28 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
     "qXc7",
     "aXc7",
     "ofXc7",
+    "tXzf",
+    "aX90",
+    "pwX90",
+    "ofXdumbo",
+    "nXdumbo",
+    "pwXdumbo",
+    "aXdumbo",
+    "phXdumbo",
+    "qXdcf1",
+    "scXdcf1",
+    "ca1Xdcf1",
+    "ca2Xdcf1",
+    "ca3Xdcf1",
+    "ca4Xdcf1",
+    "ca5Xdcf1",
+    "ca6Xdcf1",
+    "cb1Xdcf1",
+    "cb2Xdcf1",
+    "cb3Xdcf1",
+    "cb4Xdcf1",
+    "cb5Xdcf1",
+    "cb6Xdcf1",
     "qXdcf",
     "scXdcf",
     "ca1Xdcf",
@@ -108,6 +130,8 @@ pub(in super::super) fn supports(name: &str) -> bool {
             | "wsam1d"
             | "wpmlg2d"
             | "c7inadwpmlg2d"
+            | "c7inadwdumbot2d"
+            | "c7inadwdumbogen2d"
     )
 }
 
@@ -118,13 +142,31 @@ pub(in super::super) struct PmlgEvolution {
     pub mix: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum C7Kind {
+    Pmlg,
+    TiltedDumbo,
+    FourierDumbo,
+}
+
+impl C7Kind {
+    fn for_sequence(name: &str) -> Option<Self> {
+        match name {
+            "c7inadwpmlg2d" => Some(Self::Pmlg),
+            "c7inadwdumbot2d" => Some(Self::TiltedDumbo),
+            "c7inadwdumbogen2d" => Some(Self::FourierDumbo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in super::super) struct C7Evolution {
     pub pulses: [Decoupling; 2],
     pub power: u32,
     pub offset: f64,
-    pub pmlg: Decoupling,
-    pub pmlg_power: u32,
+    pub waveform: Decoupling,
+    pub wave_power: u32,
     pub tilt: u64,
 }
 
@@ -145,7 +187,10 @@ enum Preparation {
 pub(in super::super) struct WindowedPhaseTrain {
     phases: Vec<u32>,
     amplitudes: Option<Vec<u32>>,
-    receiver_phases: [u32; 4],
+    receiver_phases: &'static [u32],
+    c7: Option<C7Kind>,
+    storage: u64,
+    skip_tilt: bool,
     steps_per_cycle: u32,
     base_phase_scale: u32,
     count: u32,
@@ -184,13 +229,14 @@ impl WindowedPhaseTrain {
         };
         let level =
             |key: &str| number(key, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
-        let tilted = name == "wdumbot1d";
+        let c7 = C7Kind::for_sequence(name);
+        let tilted = name == "wdumbot1d" || c7 == Some(C7Kind::TiltedDumbo);
         let sam = name == "wsam1d";
-        let two_dimensional = matches!(name, "wpmlg2d" | "c7inadwpmlg2d");
-        let pmlg = two_dimensional || matches!(name, "wpmlg1d" | "wpmlgxmx1d");
-        let generated = name == "wdumbogen1d";
+        let pmlg = c7 == Some(C7Kind::Pmlg) || matches!(name, "wpmlg1d" | "wpmlgxmx1d" | "wpmlg2d");
+        let generated_c7 = c7 == Some(C7Kind::FourierDumbo);
+        let generated = name == "wdumbogen1d" || generated_c7;
         let xmx = matches!(name, "wdumboxmx1d" | "wpmlgxmx1d");
-        let two_prep = !tilted && !xmx && !sam;
+        let two_prep = !tilted && !xmx && !sam && !generated_c7;
         let suffix = if pmlg {
             "wpmlg"
         } else if sam {
@@ -219,10 +265,23 @@ impl WindowedPhaseTrain {
                 delay_ticks(time("pw2Xprep1", 0.05e-6, 100e-6)?),
             ]
         } else {
-            [delay_ticks(time("pwXprep", 0.05e-6, 100e-6)?), 0]
+            [
+                delay_ticks(time(
+                    if generated_c7 { "pwX90" } else { "pwXprep" },
+                    0.05e-6,
+                    100e-6,
+                )?),
+                0,
+            ]
         };
-        let prep_power = level(if two_prep { "aXprep1" } else { "aXprep" })?;
-        let prep_phase = if two_dimensional {
+        let prep_power = level(if two_prep {
+            "aXprep1"
+        } else if generated_c7 {
+            "aX90"
+        } else {
+            "aXprep"
+        })?;
+        let prep_phase = if generated_c7 || (pmlg && (c7.is_some() || name == "wpmlg2d")) {
             0.0
         } else {
             number(if two_prep { "phXprep1" } else { "phXprep" }, -360.0, 360.0)?
@@ -295,14 +354,14 @@ impl WindowedPhaseTrain {
                     .map(|angle| phase_word(angle + 180.0)),
             );
         }
-        let receiver_phases = if two_dimensional {
-            [0, 2, 1, 3]
-        } else if tilted {
-            [2, 0, 2, 0]
-        } else if pmlg || sam {
-            [2, 0, 3, 1]
-        } else {
-            [2, 0, 1, 3]
+        let receiver_phases: &'static [u32] = match c7 {
+            Some(C7Kind::TiltedDumbo) => &[0, 2, 0, 2, 2, 0, 2, 0],
+            Some(C7Kind::FourierDumbo) => &[0, 2, 0, 2, 2, 0, 2, 0, 1, 3, 1, 3, 3, 1, 3, 1],
+            Some(C7Kind::Pmlg) => &[0, 2, 1, 3],
+            None if name == "wpmlg2d" => &[0, 2, 1, 3],
+            None if tilted => &[2, 0, 2, 0],
+            None if pmlg || sam => &[2, 0, 3, 1],
+            None => &[2, 0, 1, 3],
         };
         let base_phase_scale = if generated || xmx && !pmlg {
             16384
@@ -310,6 +369,26 @@ impl WindowedPhaseTrain {
             2048
         };
         let before = setting("r1")?;
+        let storage = if matches!(c7, Some(C7Kind::TiltedDumbo | C7Kind::FourierDumbo)) {
+            let delay = time("tXzf", 0.0, 1.0)? - (5e-6 + before);
+            ensure!(
+                delay >= 0.0,
+                "400-MR C7 DUMBO Z filter must fit receiver startup"
+            );
+            delay_ticks(delay)
+        } else {
+            0
+        };
+        let skip_tilt = if generated_c7 {
+            let flag = number("scXdcf1", 0.0, 1.0)?;
+            ensure!(
+                flag.fract() == 0.0,
+                "400-MR Fourier DUMBO scXdcf1 must be 0 or 1"
+            );
+            flag != 0.0
+        } else {
+            false
+        };
         let after = setting("r2")?;
         let r3 = setting("r3")?;
         let tau = setting("tau")?;
@@ -359,6 +438,9 @@ impl WindowedPhaseTrain {
             phases,
             amplitudes,
             receiver_phases,
+            c7,
+            storage,
+            skip_tilt,
             steps_per_cycle,
             base_phase_scale,
             count,
@@ -432,13 +514,18 @@ impl WindowedPhaseTrain {
         }))
     }
 
+    pub(in super::super) fn c7_kind(&self) -> Option<C7Kind> {
+        self.c7
+    }
+
     pub(in super::super) fn check_c7_duty(
         &self,
         params: &Parameters,
         pulse: C7Evolution,
         maximum: f64,
     ) -> Result<()> {
-        let train = u64::from(self.count) * u64::from(self.steps_per_cycle) * self.step;
+        let inner = u64::from(self.steps_per_cycle) * self.step + 2 * self.tilt.unwrap_or(0);
+        let train = u64::from(self.count) * inner;
         let excitation = pulse
             .pulses
             .iter()
@@ -447,13 +534,19 @@ impl WindowedPhaseTrain {
             + 2 * pulse.tilt
             + self.prep.iter().sum::<u64>()
             + delay_ticks(maximum);
+        let extra = if self.c7 == Some(C7Kind::FourierDumbo) {
+            self.storage + 400 + self.before + self.after
+        } else {
+            0
+        };
         let total = self.recycle
             + 320
             + excitation
+            + extra
             + delay_ticks(params.number("at").context("Missing at")?);
         ensure!(
             excitation + train <= total / 10,
-            "400-MR C7 PMLG exceeds the original 10% RF duty limit"
+            "400-MR windowed C7 exceeds the original 10% RF duty limit"
         );
         Ok(())
     }
@@ -476,15 +569,15 @@ impl WindowedPhaseTrain {
     fn build_element(&self, evolution: Option<Preparation>) -> Element {
         let tilted = self.tilt.is_some();
         let two_prep = self.prep[1] > 0;
-        let c7 = matches!(evolution, Some(Preparation::C7 { .. }));
-        let [phase_register, zero_register, receiver, window, steps] = if evolution.is_some() {
-            [0, 0, 8, 7, if c7 { 20 } else { 10 }]
-        } else if tilted {
-            [49, 48, 2, 1, 20]
-        } else if two_prep {
-            [51, 50, 3, 2, 10]
-        } else {
-            [51, 50, 2, 1, 10]
+        let c7 = self.c7;
+        let [phase_register, zero_register, receiver, window, steps] = match c7 {
+            Some(C7Kind::Pmlg) => [0, 0, 8, 7, 20],
+            Some(C7Kind::TiltedDumbo) => [49, 0, 7, 6, 20],
+            Some(C7Kind::FourierDumbo) => [51, 0, 5, 4, 20],
+            None if evolution.is_some() => [0, 0, 8, 7, 10],
+            None if tilted => [49, 48, 2, 1, 20],
+            None if two_prep => [51, 50, 3, 2, 10],
+            None => [51, 50, 2, 1, 10],
         };
         let sam = self.amplitudes.is_some();
         let [
@@ -552,6 +645,11 @@ impl WindowedPhaseTrain {
             setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
             initial_phase.push((QUARTER_TURN as usize, self.base_phase_scale));
         }
+        if matches!(c7, Some(C7Kind::TiltedDumbo | C7Kind::FourierDumbo)) {
+            allocate(&mut setup, phase_register);
+            setup.extend([0xacd0_0067, self.prep_phase, phase_register]);
+            initial_phase.push((phase_register as usize, self.prep_phase));
+        }
         if let Some(Preparation::C7 {
             phases: [first, second],
             ..
@@ -570,7 +668,7 @@ impl WindowedPhaseTrain {
             ]);
             initial_phase.extend([(30, first), (31, second)]);
         }
-        setup.extend(table(receiver, &self.receiver_phases));
+        setup.extend(table(receiver, self.receiver_phases));
         setup.extend([0xacd0_007f, receiver, CTSS, 13]);
         if evolution.is_none() {
             initial_phase.push((phase_register as usize, self.prep_phase));
@@ -580,13 +678,13 @@ impl WindowedPhaseTrain {
             setup.extend([0xacd0_0067, 0, zero_register]);
         }
         let mut events = vec![Event::PhaseCode(setup)];
-        if c7 {
+        if c7.is_some() {
             events.push(fine_phase(30));
         } else if evolution.is_none() {
             events.push(fine_phase(phase_register));
         }
         let excitation = if evolution.is_some() {
-            [0; 4]
+            &[0; 4][..]
         } else {
             self.receiver_phases
         };
@@ -595,7 +693,7 @@ impl WindowedPhaseTrain {
             _ => self.prep_power,
         };
         events.extend([
-            Event::PhaseCode(table(0, &excitation)),
+            Event::PhaseCode(table(0, excitation)),
             phase(PHASE_TABLE, Some([0, CTSS])),
             Event::FinePower(excitation_power),
             blank(0, false),
@@ -646,6 +744,11 @@ impl WindowedPhaseTrain {
             evolution, delay, ..
         }) = evolution
         {
+            let kind = c7.expect("C7 experiment uses a saved waveform kind");
+            let [first_tilt, evolution_table, second_tilt, refocusing] = match kind {
+                C7Kind::FourierDumbo => [6, 1, 7, 2],
+                _ => [1, 2, 3, 4],
+            };
             pulse_train(
                 &mut events,
                 0,
@@ -654,32 +757,77 @@ impl WindowedPhaseTrain {
                 evolution.pulses[0],
                 evolution.pulses[0].cycle_ticks,
             );
-            events.extend([
-                Event::FinePower(self.prep_power),
-                prep_pulse(1, evolution.tilt, table(1, &[1; 4])),
-            ]);
+            if kind != C7Kind::Pmlg {
+                events.push(fine_phase(32));
+            }
+            if !self.skip_tilt {
+                events.extend([
+                    Event::FinePower(self.prep_power),
+                    prep_pulse(first_tilt, evolution.tilt, table(first_tilt, &[1; 4])),
+                ]);
+            }
+            if kind == C7Kind::FourierDumbo {
+                events.push(Event::FinePower(evolution.wave_power));
+            }
+            if kind != C7Kind::Pmlg {
+                events.push(blank(0, false));
+            }
             pulse_train(
                 &mut events,
-                2,
-                table(2, &[0; 4]),
-                evolution.pmlg_power,
-                evolution.pmlg,
+                evolution_table,
+                table(evolution_table, &[0; 4]),
+                evolution.wave_power,
+                evolution.waveform,
                 delay,
             );
-            events.extend([
-                Event::FinePower(self.prep_power),
-                prep_pulse(3, evolution.tilt, table(3, &[3; 4])),
-                fine_phase(31),
-            ]);
+            if !self.skip_tilt {
+                events.extend([
+                    Event::FinePower(self.prep_power),
+                    prep_pulse(second_tilt, evolution.tilt, table(second_tilt, &[3; 4])),
+                ]);
+            }
+            if kind == C7Kind::FourierDumbo {
+                events.push(Event::FinePower(self.prep_power));
+            }
+            if kind != C7Kind::Pmlg {
+                events.push(blank(0, false));
+            }
+            events.push(fine_phase(31));
+            let refocusing_phases = if kind == C7Kind::Pmlg {
+                [0, 2, 1, 3]
+            } else {
+                [0, 1, 2, 3]
+            };
             pulse_train(
                 &mut events,
-                4,
-                table(4, &self.receiver_phases),
+                refocusing,
+                table(refocusing, &refocusing_phases),
                 evolution.power,
                 evolution.pulses[1],
                 evolution.pulses[1].cycle_ticks,
             );
-            events.extend([fine_phase(32), Event::FinePower(self.prep_power)]);
+            match kind {
+                C7Kind::Pmlg => events.push(fine_phase(32)),
+                C7Kind::TiltedDumbo => {
+                    events.extend([
+                        Event::Delay(self.storage),
+                        fine_phase(phase_register),
+                        Event::PhaseCode(table(5, &[0, 0, 0, 0, 2, 2, 2, 2])),
+                        phase(PHASE_TABLE, Some([5, CTSS])),
+                    ]);
+                }
+                C7Kind::FourierDumbo => {
+                    events.extend([
+                        Event::Delay(self.storage),
+                        Event::PhaseCode(table(
+                            3,
+                            &[0, 0, 0, 0, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3],
+                        )),
+                        phase(PHASE_TABLE, Some([3, CTSS])),
+                    ]);
+                }
+            }
+            events.push(Event::FinePower(self.prep_power));
         }
         events.extend([
             Event::StartAcquisition(400),
@@ -689,9 +837,20 @@ impl WindowedPhaseTrain {
             },
             Event::Delay(self.before),
         ]);
-        if evolution.is_some() {
+        if matches!(c7, Some(C7Kind::TiltedDumbo | C7Kind::FourierDumbo)) {
+            let prep = if c7 == Some(C7Kind::TiltedDumbo) {
+                5
+            } else {
+                3
+            };
             events.extend([
-                prep_pulse(5, self.prep[0], table(5, &self.receiver_phases)),
+                prep_pulse(prep, self.prep[0], Vec::new()),
+                blank(0, false),
+                fine_phase(32),
+            ]);
+        } else if evolution.is_some() {
+            events.extend([
+                prep_pulse(5, self.prep[0], table(5, self.receiver_phases)),
                 prep_pulse(6, self.prep[1], table(6, &[1; 4])),
             ]);
         } else {
@@ -701,10 +860,15 @@ impl WindowedPhaseTrain {
             }
             events.push(fine_phase(zero_register));
         }
+        let window_phases = if c7 == Some(C7Kind::TiltedDumbo) {
+            [1; 4]
+        } else {
+            [0; 4]
+        };
         events.extend([
             Event::Delay(self.after),
             blank(1, true),
-            Event::PhaseCode(table(window, &[0; 4])),
+            Event::PhaseCode(table(window, &window_phases)),
         ]);
         let mut base = vec![0xacd0_007f, window, 2, base_phase];
         if tilted {
@@ -882,7 +1046,7 @@ fn pmlg_angles(q: f64) -> Vec<f64> {
         .collect()
 }
 
-fn fourier_angles(steps: u32, a: [f64; 6], b: [f64; 6]) -> Vec<f64> {
+pub(in super::super) fn fourier_angles(steps: u32, a: [f64; 6], b: [f64; 6]) -> Vec<f64> {
     let half = steps / 2;
     let mut angles: Vec<_> = (0..half)
         .map(|index| {
