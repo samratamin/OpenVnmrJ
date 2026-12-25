@@ -237,7 +237,10 @@ impl Parameters {
     }
 
     pub(crate) fn load_bytes(text: &[u8]) -> Result<Self> {
-        Self::parse(&String::from_utf8_lossy(text))
+        match std::str::from_utf8(text) {
+            Ok(text) => Self::parse(text),
+            Err(_) => Self::parse(&text.iter().copied().map(char::from).collect::<String>()),
+        }
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -428,6 +431,114 @@ pub(crate) fn apply_scalar_overrides(
         text.replace_range(range, &value);
     }
     Ok(if legacy_encoding {
+        text.chars().map(|ch| ch as u8).collect()
+    } else {
+        text.into_bytes()
+    })
+}
+
+pub(crate) fn edit_archive_parameters(
+    input: Vec<u8>,
+    changes: &BTreeMap<String, crate::magic::Value>,
+    activation: &BTreeMap<String, bool>,
+) -> Result<Vec<u8>> {
+    use crate::magic::Value;
+    if changes.is_empty() && activation.is_empty() {
+        return Ok(input);
+    }
+    let (mut text, legacy) = match String::from_utf8(input) {
+        Ok(text) => (text, false),
+        Err(error) => (
+            error.into_bytes().into_iter().map(char::from).collect(),
+            true,
+        ),
+    };
+    let format_value = |value: &Value| -> Result<(&str, String)> {
+        match value {
+            Value::Real(number) => {
+                ensure!(
+                    number.is_finite(),
+                    "Use a finite VNMR archive parameter value"
+                );
+                Ok(("1", number.to_string()))
+            }
+            Value::Text(text) => {
+                ensure!(
+                    text.chars()
+                        .all(|ch| !matches!(ch, '\\' | '\0' | '\r' | '\n')
+                            && (!legacy || u32::from(ch) <= 255)),
+                    "Cannot encode the edited VNMR archive parameter"
+                );
+                Ok(("2", format!("\"{}\"", text.replace('"', r#"\""#))))
+            }
+        }
+    };
+    let mut tokens = Tokens::new(&text);
+    let mut seen = BTreeSet::new();
+    let mut patches = Vec::new();
+    while let Some(name) = tokens.next()? {
+        tokens.next()?;
+        let kind = tokens.next()?;
+        for _ in 0..6 {
+            tokens.next()?;
+        }
+        tokens
+            .next()?
+            .context("Missing saved VNMR parameter activation")?;
+        if let Some(on) = activation
+            .get(&name)
+            .copied()
+            .or_else(|| changes.contains_key(&name).then_some(true))
+        {
+            patches.push((tokens.range.clone(), usize::from(on).to_string()));
+        }
+        tokens.next()?;
+        let count = tokens.count(&name)?;
+        if let Some(replacement) = changes.get(&name) {
+            let (new_kind, value) = format_value(replacement)?;
+            ensure!(
+                kind.as_deref() == Some(new_kind) && count > 0,
+                "Cannot save edited type of {name}"
+            );
+            tokens
+                .next()?
+                .context("Missing value in saved VNMR parameter")?;
+            patches.push((tokens.range.clone(), value));
+            for _ in 1..count {
+                tokens.next()?;
+            }
+        } else {
+            for _ in 0..count {
+                tokens.next()?;
+            }
+        }
+        let enums = tokens.count(&name)?;
+        for _ in 0..enums {
+            tokens.next()?;
+        }
+        seen.insert(name);
+    }
+    for (range, replacement) in patches.into_iter().rev() {
+        text.replace_range(range, &replacement);
+    }
+    for (name, value) in changes.iter().filter(|(name, _)| !seen.contains(*name)) {
+        ensure!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "Invalid new VNMR archive parameter name"
+        );
+        let (kind, value) = format_value(value)?;
+        let active = usize::from(activation.get(name).copied().unwrap_or(true));
+        let numeric_range = if kind == "1" {
+            "1e30 -1e30 0"
+        } else {
+            "256 0 0"
+        };
+        text.push_str(&format!(
+            "\n{name} {kind} {kind} {numeric_range} 3 1 0 {active} 64\n1 {value}\n0\n"
+        ));
+    }
+    Ok(if legacy {
         text.chars().map(|ch| ch as u8).collect()
     } else {
         text.into_bytes()

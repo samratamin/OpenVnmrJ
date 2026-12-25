@@ -324,6 +324,20 @@ impl App {
                 }
                 Command::Retrieve(path)
             }
+            "svf" | "SVF" => {
+                ensure!(wanted <= 1, "svf returns one archive name");
+                let saved = self.save_fid(native::save(args)?)?;
+                if let Some(path) = &saved {
+                    self.notice = Some(format!("Saving VNMR FID to {}…", path.display()));
+                }
+                return Ok(Some(if wanted == 1 {
+                    vec![Value::Text(saved.map_or_else(String::new, |path| {
+                        path.to_string_lossy().into_owned()
+                    }))]
+                } else {
+                    Vec::new()
+                }));
+            }
             "select" => {
                 let index = one()?.real()?;
                 let view = self.loaded.as_ref().context("Open an experiment first")?;

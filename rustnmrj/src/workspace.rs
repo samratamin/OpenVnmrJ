@@ -225,6 +225,18 @@ impl App {
                             ui.close();
                             self.choose_dataset(false);
                         }
+                        let can_save = self
+                            .loaded
+                            .as_ref()
+                            .is_some_and(|view| !view.dataset.header.is_spectrum())
+                            && !self.processing();
+                        if ui
+                            .add_enabled(can_save, Button::new("Save FID As…"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.run_command("svf", false);
+                        }
                         if let Some(path) = example_path()
                             && ui.button("Open Example").clicked()
                         {

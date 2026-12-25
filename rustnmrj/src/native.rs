@@ -3,13 +3,14 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use crate::{
+    archive::{Existing, Save},
     magic::Value,
     two_d::{MasReference, Options},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -18,6 +19,7 @@ pub enum Command {
     Abort,
     Clear,
     Retrieve(PathBuf),
+    SaveFid(Save),
     Fid,
     Fourier { weighted: bool, dc: Option<bool> },
     Spectrum,
@@ -36,6 +38,7 @@ pub fn parse(line: &str) -> Result<Command> {
     match line {
         "help" => Ok(Command::Help),
         "clear" => Ok(Command::Clear),
+        "svf" | "SVF" => Ok(Command::SaveFid(Save::default())),
         "go" | "go()" => Ok(Command::Go(None)),
         "aa" | "aa()" => Ok(Command::Abort),
         "df" => Ok(Command::Fid),
@@ -133,6 +136,29 @@ pub(crate) fn rotation(angle: Option<f64>) -> Result<Command> {
         "The VNMR rotation angle must have a magnitude below 89.9 degrees"
     );
     Ok(Command::Rotate(angle))
+}
+
+pub(crate) fn save(args: &[Value]) -> Result<Save> {
+    let mut options = Save::default();
+    let Some((path, flags)) = args.split_first() else {
+        return Ok(options);
+    };
+    let path = path.text()?;
+    ensure!(!path.is_empty(), "Provide a VNMR FID archive name");
+    options.path = Some(PathBuf::from(path));
+    for flag in flags {
+        match flag.text()? {
+            "nolog" => options.omit_log = true,
+            "nodb" => {}
+            "force" => options.existing = Existing::Force,
+            "replace" if options.existing != Existing::Force => {
+                options.existing = Existing::Replace
+            }
+            "replace" => {}
+            other => bail!("Unsupported svf option {other}"),
+        }
+    }
+    Ok(options)
 }
 
 pub(crate) fn fourier(name: &str, arguments: &[Value]) -> Result<Command> {

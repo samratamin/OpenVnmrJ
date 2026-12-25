@@ -1,3 +1,4 @@
+mod archive;
 mod console;
 mod contour;
 mod ddr;
@@ -307,6 +308,7 @@ struct App {
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
+    save_task: Option<Receiver<Result<PathBuf, String>>>,
     two_d_task: Option<Receiver<Result<Processed2d, String>>>,
     two_d_spectrum: Option<two_d::Spectrum>,
     contours: Option<contour::Contours>,
@@ -365,6 +367,7 @@ impl App {
             notice: None,
             loaded: None,
             data_task: None,
+            save_task: None,
             two_d_task: None,
             two_d_spectrum: None,
             contours: None,
@@ -494,7 +497,11 @@ impl App {
                     } else {
                         let points =
                             points.filter(|size| !new_archive || *size >= fid.points.len());
-                        fid::transform_with(&fid, points, None)?
+                        if points.is_none() {
+                            fid::transform(&fid)?
+                        } else {
+                            fid::transform_with(&fid, points, None)?
+                        }
                     })
                 } else {
                     None
@@ -773,6 +780,26 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &self.save_task {
+            match task.try_recv() {
+                Ok(Ok(path)) => {
+                    self.save_task = None;
+                    let message = format!("Saved VNMR FID to {}", path.display());
+                    self.append_transcript(&message);
+                    self.notice = Some(message);
+                }
+                Ok(Err(error)) => {
+                    self.save_task = None;
+                    self.data_error(error);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.save_task = None;
+                    self.data_error("The FID writer stopped before publishing the archive".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(task) = &self.data_task {
             match task.try_recv() {
                 Ok(result) => {
@@ -893,13 +920,89 @@ impl App {
     }
 
     fn processing(&self) -> bool {
-        self.data_task.is_some() || self.two_d_task.is_some()
+        self.data_task.is_some() || self.two_d_task.is_some() || self.save_task.is_some()
     }
 
     fn apply_recipe(&self, params: &mut fid::Parameters) {
         for (name, value) in &self.recipe {
             params.set(name, value.display());
         }
+    }
+
+    fn save_fid(&mut self, options: archive::Save) -> anyhow::Result<Option<PathBuf>> {
+        use anyhow::{Context, ensure};
+        ensure!(
+            !self.processing(),
+            "The current VNMR data operation is still running"
+        );
+        let loaded = self
+            .loaded
+            .as_ref()
+            .context("Open a VNMR FID before using svf")?;
+        ensure!(
+            !loaded.dataset.header.is_spectrum(),
+            "Open an acquired FID before using svf"
+        );
+        let mut chosen = options.path.clone();
+        if chosen.is_none() {
+            let mut dialog = rfd::FileDialog::new().set_title("Save VNMR FID");
+            if let Some(parent) = loaded.dataset.directory.parent() {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(filename) = loaded
+                .dataset
+                .directory
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+            {
+                dialog = dialog.set_file_name(format!("{filename}-copy.fid"));
+            }
+            chosen = dialog.save_file();
+        }
+        let Some(mut path) = chosen else {
+            return Ok(None);
+        };
+        if path.is_relative()
+            && let Some(parent) = loaded.dataset.directory.parent()
+        {
+            path = parent.join(path);
+        }
+        let destination = archive::destination(&path)?;
+        let source = loaded.dataset.data_path.clone();
+        let mut edits = self.recipe.clone();
+        for (name, value) in [
+            (
+                "rp",
+                (loaded.dataset.params.number("rp").unwrap_or_default() as f32 != self.phase)
+                    .then_some(f64::from(self.phase)),
+            ),
+            (
+                "lp",
+                (loaded.dataset.params.number("lp").unwrap_or_default() as f32
+                    != self.first_order_phase)
+                    .then_some(f64::from(self.first_order_phase)),
+            ),
+            ("lb", self.line_broadening),
+            ("fn", self.fourier_points.map(|size| (size * 2) as f64)),
+        ] {
+            if let Some(value) = value
+                && loaded.dataset.params.number(name) != Some(value)
+            {
+                edits.insert(name.to_owned(), Value::Real(value));
+            }
+        }
+        let active = self.recipe_active.clone();
+        let (send, receive) = mpsc::channel();
+        self.save_task = Some(receive);
+        self.last_error = None;
+        let target = destination.clone();
+        thread::spawn(move || {
+            let result = Dataset::open(&source)
+                .and_then(|data| data.save_fid(&target, &options, &edits, &active))
+                .map_err(|error| format!("{error:#}"));
+            let _ = send.send(result);
+        });
+        Ok(Some(destination))
     }
 
     fn process_2d(&mut self, options: two_d::Options) -> anyhow::Result<String> {
@@ -1097,6 +1200,11 @@ impl App {
                 self.component = Component::Real;
                 self.build_plot();
                 Ok(String::new())
+            }
+            Command::SaveFid(options) => {
+                Ok(self.save_fid(options)?.map_or_else(String::new, |path| {
+                    format!("Saving VNMR FID to {}…", path.display())
+                }))
             }
             Command::TwoD(options) => self.process_2d(options),
             Command::Rotate(angle) => self.update_2d(move |spectrum| spectrum.rotate(angle)),

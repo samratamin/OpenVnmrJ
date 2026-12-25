@@ -49,6 +49,12 @@ The VNMR command field stays above the graphics canvas.
 Use the usual spelling for the native commands currently available:
 
 - `rt('path')` opens a VNMR experiment directory.
+- `svf('path')` or **File → Save FID As…** saves a VNMR `.fid` archive with the
+  current parameter edits, experiment text, acquisition log, and sampling
+  schedule. Relative names resolve beside the current archive. Use `'nolog'`
+  to omit the source log, `'replace'` to replace the standard files, or
+  `'force'` to replace the full destination archive. Existing macros can pass
+  `'nodb'` and request the saved path as a return value.
 - `df` displays the FID.
 - `ft` processes the selected trace. `wft` supports exponential
   and Gaussian weighting and reports weighting functions that are still
