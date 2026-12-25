@@ -658,7 +658,7 @@ impl Sequence {
             Some(
                 "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d" | "sammymstlk2d"
                 | "jmascacosh2d" | "mashmqc2d" | "mashsqc2d" | "tancpxhdec" | "tancpxhdeccpmg"
-                | "hh2dhdec",
+                | "hh2dhdec" | "idHetcor",
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None)),
             Some(name) if solids::OFFSET_HETCOR.contains(&name) => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None))

@@ -20,6 +20,8 @@ mod coherent_train;
 pub(super) use coherent_train::Train as CoherentTrain;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
+#[path = "solids/detected_hetcor.rs"]
+mod detected_hetcor;
 #[path = "solids/offset_hetcor.rs"]
 mod offset_hetcor;
 pub(super) use offset_hetcor::NAMES as OFFSET_HETCOR;
@@ -117,8 +119,10 @@ pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
 }
 
 pub(super) fn proton_homodecoupling(params: &Parameters) -> bool {
-    matches!(params.text("seqfil"), Some("ssecho1dhdec" | "hh2dhdec"))
-        && params.text("tn") == Some("H1")
+    matches!(
+        params.text("seqfil"),
+        Some("ssecho1dhdec" | "hh2dhdec" | "idHetcor")
+    ) && params.text("tn") == Some("H1")
         && params.text("dn") == Some("C13")
 }
 
@@ -471,6 +475,7 @@ pub(super) struct Onepul {
     mas_hmqc: Option<mas_hmqc::MasHmqc>,
     mas_hsqc: Option<mas_hsqc::MasHsqc>,
     offset_hetcor: Option<offset_hetcor::OffsetHetcor>,
+    detected_hetcor: Option<detected_hetcor::DetectedHetcor>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -616,6 +621,7 @@ pub(super) struct IndirectAssets {
     mas_hmqc: Option<Arc<mas_hmqc::Settings>>,
     mas_hsqc: Option<Arc<mas_hsqc::Settings>>,
     offset_hetcor: Option<Arc<offset_hetcor::Settings>>,
+    detected_hetcor: Option<Arc<detected_hetcor::Settings>>,
 }
 
 impl IndirectAssets {
@@ -649,6 +655,9 @@ impl IndirectAssets {
                 .text("seqfil")
                 .filter(|name| OFFSET_HETCOR.contains(name))
                 .map(|name| offset_hetcor::Settings::read(params, name).map(Arc::new))
+                .transpose()?,
+            detected_hetcor: (params.text("seqfil") == Some("idHetcor"))
+                .then(|| detected_hetcor::Settings::read(params).map(Arc::new))
                 .transpose()?,
             proton_correlation: (params.text("seqfil") == Some("hh2dhdec"))
                 .then(|| hh2dhdec::Settings::read(params).map(Arc::new))
@@ -723,6 +732,7 @@ impl Onepul {
             mas_hmqc: hmqc_settings,
             mas_hsqc: hsqc_settings,
             offset_hetcor: offset_hetcor_settings,
+            detected_hetcor: detected_hetcor_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -822,6 +832,8 @@ impl Onepul {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if homoecho.is_some() || hh_settings.is_some() {
             qmas::decoupling_on(params, "X")?
+        } else if detected_hetcor_settings.is_some() {
+            AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if quadrupolar_sequence
             || cpmg_sequence
             || sequence == Some("repdfs")
@@ -907,6 +919,7 @@ impl Onepul {
             || lg_fm.is_some()
             || homoecho.is_some()
             || hh_settings.is_some()
+            || detected_hetcor_settings.is_some()
             || shaped_two.is_some()
         {
             (0, 0.0)
@@ -984,7 +997,7 @@ impl Onepul {
             } else {
                 tx += elapsed;
             }
-        } else {
+        } else if detected_hetcor_settings.is_none() {
             let sampling = receiver_delay + acquisition_delay + acquisition;
             if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
                 || matches!(&decoupling, AcquisitionDecoupling::Multipulse(program) if !program.enabled())
@@ -1164,6 +1177,7 @@ impl Onepul {
         let mut mas_hmqc = None;
         let mut mas_hsqc = None;
         let mut offset_hetcor = None;
+        let mut detected_hetcor = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
@@ -1181,6 +1195,18 @@ impl Onepul {
                 tx += active as f64 / super::CLOCK;
                 off += inactive as f64 / super::CLOCK;
                 offset_hetcor = Some(experiment);
+            } else if let Some(settings) = detected_hetcor_settings {
+                let experiment = detected_hetcor::DetectedHetcor::new(
+                    settings, evolution, maximum, increment, quadrature,
+                );
+                let (active, inactive) = experiment.duty_times(
+                    delay_ticks(receiver_delay)
+                        + delay_ticks(acquisition_delay)
+                        + delay_ticks(acquisition),
+                );
+                tx += active as f64 / super::CLOCK;
+                off += inactive as f64 / super::CLOCK;
+                detected_hetcor = Some(experiment);
             } else if let Some(settings) = hh_settings {
                 let experiment =
                     hh2dhdec::ProtonCorrelation::new(settings, evolution, increment, quadrature);
@@ -1543,6 +1569,7 @@ impl Onepul {
             mas_hmqc,
             mas_hsqc,
             offset_hetcor,
+            detected_hetcor,
             rotational_resonance,
             moist,
             rfdr,
@@ -1570,6 +1597,7 @@ impl Onepul {
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self.detected_hetcor.is_some()
             || self
                 .shaped_refocused
                 .as_ref()
@@ -1611,6 +1639,10 @@ impl Onepul {
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
             + self.mas_hmqc.as_ref().map_or(0, mas_hmqc::MasHmqc::ticks)
             + self.mas_hsqc.as_ref().map_or(0, mas_hsqc::MasHsqc::ticks)
+            + self.detected_hetcor.as_ref().map_or(0, |experiment| {
+                let (active, inactive) = experiment.duty_times(0);
+                active + inactive
+            })
             + self.offset_hetcor.as_ref().map_or(0, |experiment| {
                 let (active, inactive) = experiment.duty_ticks();
                 active + inactive
@@ -1761,6 +1793,9 @@ impl Onepul {
     }
 
     pub fn pattern(&self) -> Option<Record> {
+        if self.detected_hetcor.is_some() {
+            return None;
+        }
         if self
             .transfer
             .as_ref()
@@ -1784,6 +1819,9 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if let Some(experiment) = &self.detected_hetcor {
+            experiment.settings.records(node, records);
+        }
         if node == "rf2"
             && let Some(experiment) = &self.offset_hetcor
         {
@@ -2055,6 +2093,7 @@ impl Onepul {
                 && self.mas_hmqc.is_none()
                 && self.mas_hsqc.is_none()
                 && self.offset_hetcor.is_none()
+                && self.detected_hetcor.is_none()
                 && self.tancpxhdec.is_none()
                 && self.proton_correlation.is_none()
                 && self.rotational_resonance.is_none(),
@@ -2252,6 +2291,11 @@ impl Onepul {
                     }
                 }
             }
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.detected_hetcor {
+            experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

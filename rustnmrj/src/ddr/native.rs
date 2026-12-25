@@ -40,7 +40,10 @@ impl Program {
             );
             changes.insert("at".to_owned(), points / (2.0 * sweep));
         }
-        if matches!(params.text("seqfil"), Some("onepulHrr" | "onepulhrr")) {
+        if matches!(
+            params.text("seqfil"),
+            Some("onepulHrr" | "onepulhrr" | "idHetcor")
+        ) {
             let half = super::solids::rotary_duration(&params)?;
             let reported = (2.0 * half * 1e12).round() / 1e6;
             if params.values("tHrrret").is_none() {
