@@ -2142,6 +2142,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_interrupted_decoupling_outside_rotor_timing_and_power() {
+        for (name, value, diagnostic) in [
+            ("t1Xidref", 100e-6, "fit one rotor period"),
+            ("srate", 400.0, "srate=400"),
+            ("aXidref", 4096.0, "aXidref=4096"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture("400mr-tancpxidref.par/procpar"),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe interrupted refocusing must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_400mr_windowed_phase_train_settings() {
         for (case, name, value, diagnostic) in [
             ("wsam1d", "aXwsam", 4096.0, "wsam1d aXwsam"),

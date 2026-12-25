@@ -40,6 +40,8 @@ mod hetcor;
 mod lgcp;
 pub(super) use hetcor::Fslg;
 use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
+#[path = "solids/idref.rs"]
+mod idref;
 #[path = "solids/inad.rs"]
 mod inad;
 #[path = "solids/inversion.rs"]
@@ -339,6 +341,9 @@ pub(super) const PARAMETERS: &[&str] = &[
     "nHpips",
     "qHpips",
     "pwXtoss",
+    "pwXidref",
+    "aXidref",
+    "t1Xidref",
     "aXtoss",
     "rd",
     "ad",
@@ -367,6 +372,7 @@ pub(super) struct Onepul {
     inversion: Option<inversion::Inversion>,
     toss: Option<toss::Toss>,
     toss5: Option<toss5::Toss5>,
+    idref: Option<idref::InterruptedRefocusing>,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
@@ -631,6 +637,13 @@ impl Onepul {
         let transfer_name = sequence.filter(|name| transfers::NAMES.contains(name));
         let uses_recoupling = recoupling_programs.is_some();
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
+        let interrupted = sequence == Some("tancpxidref");
+        if interrupted {
+            ensure!(
+                matches!(params.text("Hseq"), Some("tppm" | "spinal")),
+                "400-MR interrupted refocusing requires saved TPPM or SPINAL decoupling"
+            );
+        }
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if quadrupolar_sequence
@@ -642,6 +655,7 @@ impl Onepul {
             || super_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
+            || interrupted
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -662,6 +676,7 @@ impl Onepul {
                 sequence,
                 Some(
                     "tancpx"
+                        | "tancpxidref"
                         | "tancpxcpm"
                         | "cpcpmg1d"
                         | "tancpechocpmg1d"
@@ -860,6 +875,19 @@ impl Onepul {
             let train = toss5::Toss5::new(rate, width, power("aXtoss")?)?;
             tx += train.ticks() as f64 / super::CLOCK;
             Some(train)
+        } else {
+            None
+        };
+        let idref = if interrupted {
+            let rate = bounded("srate", 500.0, f64::MAX)?;
+            let width = seconds("pwXidref", 0.05e-6, 100e-6)?;
+            let gap = seconds("t1Xidref", 0.05e-6, 2e-3)?;
+            let refocusing =
+                idref::InterruptedRefocusing::new(rate, width, gap, power("aXidref")?)?;
+            let [transmit, idle] = refocusing.duty(&decoupling);
+            tx += transmit;
+            off += idle;
+            Some(refocusing)
         } else {
             None
         };
@@ -1172,6 +1200,7 @@ impl Onepul {
             inversion,
             toss,
             toss5,
+            idref,
             contact_trigger,
             depth,
             quadrupole_echo,
@@ -1278,6 +1307,10 @@ impl Onepul {
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.toss5.as_ref().map_or(0, toss5::Toss5::ticks)
+            + self
+                .idref
+                .as_ref()
+                .map_or(0, idref::InterruptedRefocusing::ticks)
             + self
                 .quadrupolar
                 .as_ref()
@@ -1781,7 +1814,8 @@ impl Onepul {
             } else if self.toss.is_some() {
                 table(fifo, 5, &[0, 2, 1, 3]);
                 5
-            } else if self.flipback.is_some()
+            } else if self.idref.is_some()
+                || self.flipback.is_some()
                 || matches!(self.decoupling, AcquisitionDecoupling::Cpm(_))
             {
                 table(fifo, 4, &[0, 2, 1, 3]);
@@ -1909,6 +1943,9 @@ impl Onepul {
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<()> {
         self.contact_window(fifo, node, contact, [observe_table, proton_table]);
+        if let Some(refocusing) = &self.idref {
+            return refocusing.play(self, fifo, node, receive);
+        }
         if let Some(inad) = &self.inad {
             inad.play(self, fifo, node, self.decoupler_pattern_id() - 1);
         }

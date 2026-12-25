@@ -600,11 +600,12 @@ impl Sequence {
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
                 "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
-                | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
-                | "tancpxblew" | "tancpxdumbo" | "tancpxpmlg" | "tancpxpips" | "tancpxfslg"
-                | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr" | "onepulhrr"
-                | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest" | "trapdor1d"
-                | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest",
+                | "tancpx" | "tancpxidref" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip"
+                | "tancpxedit" | "tancpxblew" | "tancpxdumbo" | "tancpxpmlg" | "tancpxpips"
+                | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
+                | "onepulhrr" | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest"
+                | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp"
+                | "rotorsynctest",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)

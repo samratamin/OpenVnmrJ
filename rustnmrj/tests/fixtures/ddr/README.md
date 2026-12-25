@@ -306,3 +306,6 @@ capacity reply and requires the host to retry the query before download.
 - Two WSAM cases compare the variable fine-power instruction, the
   phase and amplitude tables, and receiver timing at different rotor
   cycle counts and pulse widths.
+- The three interrupted refocusing cases compare the saved RF2 pause,
+  restart, and final stop with programmed, continuous-wave, and zero
+  power decoupling.

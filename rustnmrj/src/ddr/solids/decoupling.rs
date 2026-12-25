@@ -157,6 +157,32 @@ impl Decoupler {
         );
     }
 
+    pub(super) fn interrupt(&self, fifo: &mut Fifo, id: u32, scans: u32, before: u64, gap: u64) {
+        fifo.pending.extend([0x0803_e03e, 0x0400_0000 | self.state]);
+        fifo.flush();
+        fifo.code.extend([
+            DECPROGOFF,
+            id,
+            2,
+            (before >> 32) as u32,
+            before as u32,
+            1,
+            0,
+        ]);
+        // Preset 1 leaves the transmitter off until the restarted program.
+        fifo.pending.extend([0x0800_e000, 0x1800_ffff, 0x0802_8028]);
+        fifo.delay(gap);
+        fifo.pending.extend([0x0802_8028, 0x1c00_0000 | self.power]);
+        start_program(
+            fifo,
+            id,
+            self.state,
+            self.cycle,
+            self.words.len() as u32 / (self.cycle / self.state),
+            scans,
+        );
+    }
+
     pub(super) fn stop(&self, fifo: &mut Fifo, id: u32, ticks: u64) {
         stop_program(fifo, id, self.state, ticks);
     }

@@ -320,6 +320,9 @@ in the new acquisition's parameter copy.
   phase supercycles used in windowed detection.
   `wsam1d` uses the saved SAM rotor-cycle count and RF level to
   generate the phase and amplitude tables inside the receiver loop.
+  `tancpxidref` applies interrupted decoupling around the saved
+  carbon refocusing pulse, including programmed TPPM, continuous
+  proton RF, and zero decoupler amplitude.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct
