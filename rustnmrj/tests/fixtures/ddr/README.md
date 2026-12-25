@@ -209,5 +209,9 @@ capacity reply and requires the host to retry the query before download.
   zero filters, selective echoes, and split delays. Additional fixtures
   cover whole echoes, single increments, repeated conversion loops, carrier
   offsets, and all proton decoupling modes.
+- `400mr-onepuldfs.par`, `400mr-onepulsfs.par`, and
+  `400mr-hahnechodfs1d.par` cover double- and single-frequency sweeps,
+  direct excitation, and the 1D Hahn echo using the original controller
+  records for aluminium, sodium, and rubidium.
 - `400mr-hostparam.par` verifies custom C PSG optional lookup, CURRENT
   activation, and numeric array reads against the original compiler.

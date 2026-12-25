@@ -568,7 +568,7 @@ impl Sequence {
                 "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
                 | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
                 | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
-                | "onepulhrr",
+                | "onepulhrr" | "onepuldfs" | "onepulsfs" | "hahnechodfs1d",
             ) => Ok(Self::Onepul),
             Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
@@ -674,8 +674,7 @@ impl Sequence {
     }
 
     pub fn is_quadrupolar(&self, params: &Parameters) -> bool {
-        matches!(self, Self::SolidIndirect(..))
-            && params.text("seqfil").is_some_and(solids::is_quadrupolar)
+        self.is_solid() && params.text("seqfil").is_some_and(solids::is_quadrupolar)
     }
 
     pub fn is_solid(&self) -> bool {

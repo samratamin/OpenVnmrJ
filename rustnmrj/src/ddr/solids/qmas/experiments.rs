@@ -8,6 +8,9 @@ use Phase::{Table, Zero};
 
 #[derive(Clone, Copy)]
 pub(super) enum Experiment {
+    DirectSweep {
+        echo: bool,
+    },
     MqTwoPulse,
     MqEcho {
         split: bool,
@@ -37,6 +40,8 @@ pub(super) enum Experiment {
 impl Experiment {
     pub(super) fn read(name: &str) -> Option<Self> {
         Some(match name {
+            "onepuldfs" | "onepulsfs" => Self::DirectSweep { echo: false },
+            "hahnechodfs1d" => Self::DirectSweep { echo: true },
             "mqmas3q2d" => Self::MqTwoPulse,
             "mqmas3qse2d" => Self::MqEcho { split: false },
             "mqmas3qspltse2d" => Self::MqEcho { split: true },
@@ -107,6 +112,9 @@ impl Experiment {
         maximum: f64,
         sweeps: &Sweeps,
     ) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
+        if let Self::DirectSweep { echo } = self {
+            return direct_sweep(params, echo, sweeps);
+        }
         let mq = matches!(
             self,
             Self::MqTwoPulse
@@ -448,6 +456,48 @@ fn st_split(params: &Parameters, evolution: f64) -> Result<[f64; 3]> {
     };
     ensure!(evolution.is_finite(), "Invalid STMAS evolution delay");
     Ok(fractions.map(|fraction| fraction * evolution))
+}
+
+fn direct_sweep(
+    params: &Parameters,
+    echo: bool,
+    sweeps: &Sweeps,
+) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
+    let excitation = duration(params, "pwX90", 0.05e-6, 100e-6)?;
+    let power = amplitude_word(bound(params, "aX90", 0.0, 4095.0)?);
+    let (phase, initial_power) = if echo {
+        (Table(1), power)
+    } else {
+        (Table(0), sweeps.0[0].power)
+    };
+    let preparation = vec![ObservePhase(phase), ProtonPhase(Zero), Fine(initial_power)];
+    let settling = 200e-6;
+    let mut acquisition = vec![
+        sweep(0, sweeps, Table(0)),
+        ObservePhase(Table(1)),
+        Fine(power),
+        delay(settling),
+        pulse(excitation, Table(1)),
+    ];
+    let mut observed = excitation + sweeps.width(0) as f64 / super::super::super::CLOCK;
+    let mut conditional = settling;
+    if echo {
+        let width = duration(params, "pwXecho", 0.05e-6, 100e-6)?;
+        let power = amplitude_word(bound(params, "aXecho", 0.0, 4095.0)?);
+        let rd = duration(params, "rd", 0.05e-6, 1e-3)?;
+        let before = (duration(params, "t1Xecho", 0.0, 1.0)? - width / 2.0).max(0.0);
+        let after = (duration(params, "t2Xecho", 0.0, 1.0)? - width / 2.0 - rd).max(0.0);
+        acquisition.extend([
+            ObservePhase(Table(2)),
+            Fine(power),
+            delay(before),
+            pulse(width, Table(2)),
+            delay(after),
+        ]);
+        observed += width;
+        conditional += before + after;
+    }
+    Ok((preparation, acquisition, observed, conditional))
 }
 
 fn delay(seconds: f64) -> Operation {

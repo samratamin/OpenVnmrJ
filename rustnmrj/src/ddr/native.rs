@@ -82,7 +82,7 @@ impl Program {
         );
         let count = sequence.count();
         let phases = sequence.phases();
-        if count > 1 || quadrupolar {
+        if count > 1 || sequence.solid_indirect_timing().is_some() {
             let array = [
                 ("arraydim", f64::from(count)),
                 ("acqcycles", f64::from(count)),

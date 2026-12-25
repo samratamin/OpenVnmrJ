@@ -67,8 +67,10 @@ impl Sweeps {
             .context("Missing quadrupolar seqfil")?;
         let suffixes: &[&str] = if name == "mqmas3qdfs2spltse2d" {
             &["dfsp", "dfs"]
-        } else if name.starts_with("mqmas3qdfs") {
+        } else if name.starts_with("mqmas3qdfs") || matches!(name, "onepuldfs" | "hahnechodfs1d") {
             &["dfs"]
+        } else if name == "onepulsfs" {
+            &["sfs"]
         } else {
             &[]
         };

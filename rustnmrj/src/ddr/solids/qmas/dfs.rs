@@ -1,4 +1,4 @@
-// Double-frequency sweeps from solidstates.h, solidchoppers.h, and RFController.cpp.
+// Frequency sweeps from solidstates.h, solidchoppers.h, and RFController.cpp.
 use super::{amplitude_word, bound, duration};
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
@@ -22,7 +22,7 @@ impl Sweep {
         let states = round(width, STATE_SECONDS) as u32;
         ensure!(
             states >= 1,
-            "400-MR DFS must have at least one waveform state"
+            "400-MR sweep must have at least one waveform state"
         );
         let width = states * STATE_TICKS;
         let initial = bound(params, &format!("of1X{suffix}"), -2_000_000.0, 2_000_000.0)?;
@@ -35,8 +35,17 @@ impl Sweep {
         } else {
             0.0
         };
+        let single_frequency = suffix == "sfs";
         let state = |time: f64| {
-            let raw = 1023.0 * (TAU * (initial * time + rate * time * time / 2.0)).cos();
+            let cycles = initial * time + rate * time * time / 2.0;
+            if single_frequency {
+                let grid = 360.0 / 8192.0;
+                return (
+                    1023.0,
+                    round((360.0 * cycles).rem_euclid(360.0), grid) * grid,
+                );
+            }
+            let raw = 1023.0 * (TAU * cycles).cos();
             (
                 round(raw.abs(), 1.0 / 16.0) / 16.0,
                 if raw < 0.0 { 180.0 } else { 0.0 },

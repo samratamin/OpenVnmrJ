@@ -287,6 +287,8 @@ in the new acquisition's parameter copy.
   The 3Q, 5Q, 7Q, and 9Q MQMAS and STMAS pulse programs use the saved
   quadrupolar nucleus, RF calibration, phase tables, and F1 timing. These
   include DFS, FAM, zero-filter, and single and split spin-echo variants.
+  The 1D `onepuldfs`, `onepulsfs`, and `hahnechodfs1d` programs use
+  the saved frequency sweeps and excitation or Hahn echo settings.
   RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected
   by the saved `Hseq`. Use `wft2da` for paired quadrature or
   `wft2d(1,0,0,1)` with a saved `phase=0` whole echo. The `mqf1shear`,

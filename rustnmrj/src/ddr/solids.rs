@@ -87,6 +87,11 @@ pub(super) const QUADRUPOLAR_PARAMETERS: &[&str] = &[
     "of1Xdfsp",
     "of2Xdfs",
     "of2Xdfsp",
+    "pwXsfs",
+    "aXsfs",
+    "ofXsfs",
+    "of1Xsfs",
+    "of2Xsfs",
     "nXfam1",
     "nXfam2",
     "pwXfam1",
@@ -324,7 +329,12 @@ fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
 
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
-        Self::read_for_scan(params, None, None, None, None)
+        let sweeps = params
+            .text("seqfil")
+            .filter(|name| is_quadrupolar(name))
+            .map(|_| QuadrupolarSweeps::read(params))
+            .transpose()?;
+        Self::read_for_scan(params, None, None, None, sweeps)
     }
 
     pub fn read_indirect(
@@ -445,8 +455,7 @@ impl Onepul {
             tx += sampling;
         }
         let quadrupolar = if quadrupolar_sequence {
-            let (evolution, maximum, _, quadrature) =
-                indirect.context("Missing quadrupolar indirect plan")?;
+            let (evolution, maximum, _, quadrature) = indirect.unwrap_or((0.0, 0.0, 0, false));
             let enabled = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
             let (quad, active, idle) = qmas::Quadrupolar::read(
                 params,
