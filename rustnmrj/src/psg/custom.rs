@@ -93,6 +93,10 @@ pub(crate) enum Event {
     Delay(f64),
     ObserveFinePower(f64),
     DecouplerFinePower(f64),
+    VariableFineStep {
+        channel: usize,
+        step: u32,
+    },
     VariableFinePower {
         channel: usize,
         register: u32,
@@ -979,7 +983,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
     let mut intervals = Vec::new();
     for event in events {
         match event {
-            Event::Status { .. } => {}
+            Event::Status { .. } | Event::VariableFineStep { .. } => {}
             Event::ObserveFinePower(_)
             | Event::Gradient { .. }
             | Event::PhaseCode(_)

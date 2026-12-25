@@ -1233,8 +1233,24 @@ pub(crate) fn run_dds_experiment(
     if cancel.load(Ordering::Acquire) {
         return Ok(canceled());
     }
+    // The external C compiler produces a portable pulse module. Do this
+    // before opening the DDS monitor. The live ID is used when that module
+    // is evaluated and the hardware records are generated.
     log(format!(
-        "Discovering {} on {interface} before RF compilation",
+        "Preparing pulse sequence for {}",
+        experiment.procpar.display()
+    ));
+    let prepared = Program::prepare_dds_site(
+        &experiment.procpar,
+        &experiment.runtime,
+        &experiment.edits,
+        experiment.decoupling.as_deref(),
+    )?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(canceled());
+    }
+    log(format!(
+        "Discovering {} on {interface} before generating controller records",
         family.label()
     ));
     let mut monitor = Monitor::open(participant(0, interface)?)?;
@@ -1252,12 +1268,10 @@ pub(crate) fn run_dds_experiment(
         experiment.runtime.join("conpar").display(),
         experiment.globals.display(),
     ));
-    let program = Program::from_dds_site(
-        &experiment.procpar,
+    let program = Program::compile_dds_site(
+        prepared,
         &experiment.runtime,
         &experiment.globals,
-        &experiment.edits,
-        experiment.decoupling.as_deref(),
         console_id,
         &experiment.lock_calibration,
     )?;
@@ -1278,7 +1292,7 @@ pub(crate) fn run_dds_experiment(
         log,
         observe,
     }
-    .run_on(monitor, family, Some(master))
+    .run_on(monitor, family, Some((master, status.operations)))
 }
 
 pub(crate) struct DdsExperiment {
@@ -1312,14 +1326,18 @@ impl Acquisition<'_> {
         &self,
         mut monitor: Monitor,
         family: ConsoleFamily,
-        compiled_for: Option<GUID>,
+        compiled_for: Option<(GUID, i16)>,
     ) -> Result<Outcome> {
-        let (master, status) = monitor.initial_status()?;
+        let (master, status) = if let Some((expected, operations)) = compiled_for {
+            monitor
+                .request_status(Instant::now() + DISCOVERY_TIMEOUT, |(writer, next)| {
+                    *writer == expected && next.operations != operations
+                })?
+                .context("The DDS master did not send a current status after pulse compilation")?
+        } else {
+            monitor.initial_status()?
+        };
         let console_id = ready_console(&status, family)?;
-        ensure!(
-            compiled_for.is_none_or(|expected| master == expected),
-            "The DDS master changed during compilation"
-        );
         ensure!(
             self.program
                 .console_id
@@ -2348,13 +2366,47 @@ mod tests {
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hmqc-bird.par", 6),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-homo2dj.par", 3),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hetero2dj.par", 3),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hosthwloop.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostnestedacq.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostvartxpower.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostrtacq.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostspinlock.par", 1),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hosthwloop.par",
+                1,
+            ),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hostnestedacq.par",
+                1,
+            ),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hostvartxpower.par",
+                1,
+            ),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hostrtacq.par", 1),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hostspinlock.par",
+                1,
+            ),
         ];
-        let native_profiles = profiles.iter().flat_map(|&(id, _, fixture, _)| {
-            [
-                (0, id.family(), false, fixture),
-                (0, id.family(), true, fixture),
-            ]
-        });
+        let has_compiler = std::env::var_os("RUSTNMRJ_PSG_CC").is_some();
+        let native_profiles = profiles
+            .iter()
+            .filter(|(_, _, fixture, _)| has_compiler || !fixture.contains("-host"))
+            .flat_map(|&(id, _, fixture, _)| {
+                [
+                    (0, id.family(), false, fixture),
+                    (0, id.family(), true, fixture),
+                ]
+            });
         let selection = std::env::var("RUSTNMRJ_DDS_CASE").ok();
         let selection = selection.as_ref().map(|selection| {
             selection
@@ -2377,6 +2429,15 @@ mod tests {
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let streamed = fixture_name == "400mr-cosy-streaming.par";
+            // Custom fixtures invoke Zig before the second monitor connection.
+            // The simulator must stay available through that compilation.
+            let scenario_timeout = Duration::from_secs(if fixture_name.contains("-host") {
+                60
+            } else if streamed {
+                45
+            } else {
+                20
+            });
             let profile = profiles
                 .iter()
                 .find(|(_, _, name, _)| *name == fixture_name);
@@ -2605,6 +2666,13 @@ mod tests {
                             .unwrap();
                     }
                 }
+                let params = Parameters::open(&original.join("procpar")).unwrap();
+                let source_name = format!("{}.c", params.text("seqfil").unwrap());
+                let source = fixtures.join("psglib").join(&source_name);
+                if source.is_file() {
+                    fs::create_dir_all(runtime.join("psglib")).unwrap();
+                    fs::copy(source, runtime.join("psglib").join(source_name)).unwrap();
+                }
                 runtime
             } else {
                 fixtures.clone()
@@ -2830,7 +2898,7 @@ mod tests {
                 let mut queried = BTreeSet::new();
                 let mut pending = BTreeSet::new();
                 let mut uploaded = 0;
-                let deadline = Instant::now() + Duration::from_secs(if streamed { 45 } else { 20 });
+                let deadline = Instant::now() + scenario_timeout;
                 while Instant::now() < deadline {
                     client_finished |= stop.try_recv().is_ok();
                     if client_finished {
@@ -3175,7 +3243,7 @@ mod tests {
                     destination.path().into(),
                 );
                 loop {
-                    match job.progress.recv_timeout(Duration::from_secs(20)).unwrap() {
+                    match job.progress.recv_timeout(scenario_timeout).unwrap() {
                         Event::Complete(result) => break result,
                         Event::Progress(text) => {
                             if should_abort(&text) {

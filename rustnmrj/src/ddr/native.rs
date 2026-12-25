@@ -13,6 +13,12 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
+pub(in crate::ddr::acquisition) struct PreparedExperiment {
+    bytes: Vec<u8>,
+    params: Parameters,
+    sequence: Sequence,
+}
+
 impl Program {
     #[cfg(test)]
     pub(in crate::ddr::acquisition) fn from_mr_site(
@@ -42,6 +48,16 @@ impl Program {
         console_id: ConsoleId,
         lock_calibration: &BTreeMap<String, f64>,
     ) -> Result<Self> {
+        let prepared = Self::prepare_dds_site(procpar, runtime, edits, decoupling)?;
+        Self::compile_dds_site(prepared, runtime, globals, console_id, lock_calibration)
+    }
+
+    pub(in crate::ddr::acquisition) fn prepare_dds_site(
+        procpar: &Path,
+        runtime: &Path,
+        edits: &BTreeMap<String, f64>,
+        decoupling: Option<&str>,
+    ) -> Result<PreparedExperiment> {
         let bytes = read(procpar, 8 * 1024 * 1024)?;
         let mut bytes =
             apply_scalar_overrides(bytes, edits, decoupling.map(|mode| ("Hseq", mode)))?;
@@ -52,9 +68,6 @@ impl Program {
             .filter(|name| params.values(name).is_some() && params.number(name) != Some(0.0))
             .map(|name| (name.to_owned(), 0.0))
             .collect();
-        if params.values("consoleIdNumber").is_some() {
-            changes.insert("consoleIdNumber".to_owned(), f64::from(console_id as i16));
-        }
         if edits.contains_key("np")
             || edits.contains_key("sw")
             || params.text("seqfil") == Some("phtran")
@@ -91,8 +104,35 @@ impl Program {
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
+        Ok(PreparedExperiment {
+            bytes,
+            params,
+            sequence,
+        })
+    }
+
+    pub(in crate::ddr::acquisition) fn compile_dds_site(
+        prepared: PreparedExperiment,
+        runtime: &Path,
+        globals: &Path,
+        console_id: ConsoleId,
+        lock_calibration: &BTreeMap<String, f64>,
+    ) -> Result<Self> {
+        let PreparedExperiment {
+            mut bytes,
+            mut params,
+            sequence,
+        } = prepared;
+        if params.values("consoleIdNumber").is_some() {
+            bytes = apply_numeric_overrides(
+                bytes,
+                &BTreeMap::from([("consoleIdNumber".to_owned(), f64::from(console_id as i16))]),
+            )?;
+            params = Parameters::load_bytes(&bytes)?;
+        }
         ensure!(
             !console_id.uses_icat()
+                || matches!(sequence, Sequence::Custom(_))
                 || matches!(
                     params.text("seqfil"),
                     Some(
@@ -585,8 +625,17 @@ impl Timeline<'_> {
                         fifo.phase(register);
                     }
                 }
-                Event::VariableFinePower { channel, register } if self.channel == Some(channel) => {
-                    emit_phase_code(fifo, &[0xacd0_012d, 16, register]);
+                Event::VariableFinePower {
+                    channel,
+                    register,
+                    icat_step,
+                } if self.channel == Some(channel) => {
+                    let step = if self.startup.channels[channel].uses_icat() {
+                        icat_step
+                    } else {
+                        16
+                    };
+                    emit_phase_code(fifo, &[0xacd0_012d, step, register]);
                 }
                 Event::ExternalGate(count) => fifo.external_gate(self.node, count),
                 Event::VariableDelay {

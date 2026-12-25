@@ -170,6 +170,7 @@ impl PsgParameters {
                                 self.emit_status(&mut code, &mut waveforms, acquire)?;
                             }
                             custom::Event::Delay(seconds) => code.delay(seconds),
+                            custom::Event::VariableFineStep { .. } => {}
                             custom::Event::ObserveFinePower(_)
                             | custom::Event::Gradient { .. }
                             | custom::Event::PhaseCode(_)

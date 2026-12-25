@@ -301,6 +301,7 @@ impl Program {
         linker.func_wrap("psg", "delay", delay)?;
         linker.func_wrap("psg", "fine_power", fine_power)?;
         linker.func_wrap("psg", "variable_fine_power", variable_fine_power)?;
+        linker.func_wrap("psg", "variable_fine_step", variable_fine_step)?;
         linker.func_wrap("psg", "coarse_power", coarse_power)?;
         linker.func_wrap("psg", "carrier_offset", carrier_offset)?;
         linker.func_wrap("psg", "offset_delay", offset_delay)?;
@@ -1541,6 +1542,23 @@ fn fine_power(
         _ => return Err(Error::new("Invalid 400-MR RF channel")),
     };
     caller.data_mut().emit(event)
+}
+
+fn variable_fine_step(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    step: f64,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    if !step.is_finite() {
+        return Err(Error::new("C PSG real-time amplitude step must be finite"));
+    }
+    // RFController::setVAmpScale uses the same amplitude DAC conversion
+    // as fixed power, scaled by the nominal 16-count step.
+    let step = (step.clamp(1.0, 16.0) / 16.0 * (65535.0 / 4095.0)) as u32;
+    caller
+        .data_mut()
+        .emit(Event::VariableFineStep { channel, step })
 }
 
 fn variable_fine_power(

@@ -963,6 +963,7 @@ impl WindowedPhaseTrain {
             steps_body.push(Event::VariableFinePower {
                 channel: 0,
                 register: amplitude_register,
+                icat_step: 16,
             });
         }
         steps_body.push(Event::Delay(self.step));

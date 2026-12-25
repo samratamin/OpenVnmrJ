@@ -536,8 +536,11 @@ single-receiver site configuration. VNMRS and the original 400-MR share
 the native VARDDS sequence compiler for this topology. On both iCAT DD2
 variants, plain `go` also supports `exsy2d`, `mqmas3qdfsspltse2d`, `stmas2d`,
 `gDQCOSY`, `NOESY`, `ROESY`, `TOCSY`, `zTOCSY`, `gHSQC`, `gHSQCAD`,
-`gHMBC`, `HMQC`, `HOMO2DJ`, and `HETERO2DJ`. Other iCAT sequences currently
-require a matching compiled bundle.
+`gHMBC`, `HMQC`, `HOMO2DJ`, and `HETERO2DJ`. Supported custom C PSG also
+compiles on iCAT from saved parameters. The compiler uses the original
+programmable fine-power step on iCAT and the fixed step on VARDDS. The
+workstation prepares the C module before discovery and uses the firmware
+console ID when generating and validating controller records.
 
 Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
 or `--inspect-ddr-site` to compile offline. The commands default to console

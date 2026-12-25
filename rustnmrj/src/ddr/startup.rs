@@ -689,6 +689,10 @@ impl Rf {
         tuning(actual + self.system_if)
     }
 
+    pub fn uses_icat(&self) -> bool {
+        self.console_id.uses_icat()
+    }
+
     pub fn coarse_word(&self, power: f64) -> Result<u32> {
         let minimum = minimum_power(self.console_id);
         ensure!(

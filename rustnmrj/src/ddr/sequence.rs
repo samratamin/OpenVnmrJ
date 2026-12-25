@@ -354,6 +354,7 @@ pub(super) enum Event {
     VariableFinePower {
         channel: usize,
         register: u32,
+        icat_step: u32,
     },
     DecFinePower(u32),
     CoarsePower {
@@ -1277,6 +1278,7 @@ impl Sequence {
                 }
             }
             Self::Custom(source) => {
+                let mut fine_steps = [16; 2];
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
                     for index in 0..plan.increments {
@@ -1291,6 +1293,7 @@ impl Sequence {
                                 runtime,
                                 patterns,
                                 [index * plan.phases + phase, index],
+                                &mut fine_steps,
                             )?);
                         }
                     }
@@ -1305,6 +1308,7 @@ impl Sequence {
                             runtime,
                             patterns,
                             [index + 1, 0],
+                            &mut fine_steps,
                         )?);
                     }
                 } else {
@@ -1315,6 +1319,7 @@ impl Sequence {
                         runtime,
                         patterns,
                         [1, 0],
+                        &mut fine_steps,
                     )?);
                 }
             }
@@ -1516,6 +1521,7 @@ impl Custom {
         runtime: &Path,
         patterns: &mut Patterns,
         element: [u32; 2],
+        fine_steps: &mut [u32; 2],
     ) -> Result<Element> {
         let input = self.program.events_from_saved(
             params,
@@ -1551,6 +1557,12 @@ impl Custom {
         };
         let firmware_phase = |phase| if phase == 6 { PHASE_OPH } else { phase + 8 };
         for event in input {
+            if let custom::Event::VariableFineStep { channel, step } = event {
+                if !programmed[channel] {
+                    fine_steps[channel] = step;
+                }
+                continue;
+            }
             if acquisition.active {
                 ensure!(
                     matches!(
@@ -2262,7 +2274,14 @@ impl Custom {
                         "400-MR real-time fine power requires RF{} outside programmable decoupling",
                         channel + 1
                     );
-                    events.push(Event::VariableFinePower { channel, register });
+                    events.push(Event::VariableFinePower {
+                        channel,
+                        register,
+                        icat_step: fine_steps[channel],
+                    });
+                }
+                custom::Event::VariableFineStep { .. } => {
+                    unreachable!("The host applies the fine step before generating an event")
                 }
                 custom::Event::ObserveFinePower(value) if !programmed[0] => {
                     events.push(Event::FinePower(nf(value)?))
