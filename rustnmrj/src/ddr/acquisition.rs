@@ -1435,6 +1435,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostparam.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostparam.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostquad.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostquad.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostquad-carbon.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostquad-carbon.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
@@ -1513,6 +1517,8 @@ mod tests {
                             | "400mr-hostgates.par"
                             | "400mr-hostpbox.par"
                             | "400mr-hostparam.par"
+                            | "400mr-hostquad.par"
+                            | "400mr-hostquad-carbon.par"
                     ));
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
@@ -1542,6 +1548,8 @@ mod tests {
                     | "400mr-hostgates.par"
                     | "400mr-hostpbox.par"
                     | "400mr-hostparam.par"
+                    | "400mr-hostquad.par"
+                    | "400mr-hostquad-carbon.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();

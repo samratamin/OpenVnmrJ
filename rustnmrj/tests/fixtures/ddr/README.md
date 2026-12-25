@@ -215,3 +215,6 @@ capacity reply and requires the host to retry the query before download.
   records for aluminium, sodium, and rubidium.
 - `400mr-hostparam.par` verifies custom C PSG optional lookup, CURRENT
   activation, and numeric array reads against the original compiler.
+- `400mr-hostquad.par` and `400mr-hostquad-carbon.par` verify RF1
+  gating, coarse and fine power, and the original duty-cycle calculation
+  with the saved aluminium and carbon profiles.

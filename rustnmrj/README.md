@@ -198,7 +198,7 @@ in the new acquisition's parameter copy.
   uses the saved RF1 refocusing shape and a centered carbon pulse.
   After `ft2d` or `wft2d`, use `rotate` (45° by default) and `foldj`
   for J-resolved spectra. Use `wft2da` to apply the saved F1 coefficients.
-- Custom H1 `pulsesequence()` uses the saved `seqfil` and the configured
+- Custom `pulsesequence()` uses the saved `seqfil` and the configured
   installation or user `psglib` and `shapelib` directories. Supported
   scalar-only programs compile directly in Rust. Other C sources use
   Zig or a WebAssembly-capable Clang with `wasm-ld`. Packaged builds
@@ -250,6 +250,9 @@ in the new acquisition's parameter copy.
   the saved waveforms and calibration. Custom sequences can also read
   optional parameters, CURRENT activation flags, and saved numeric arrays
   through `getvalnwarn`, `getstrnwarn`, `var_active`, and `getarray`.
+  Custom RF1 programs can observe H1, C13, and the supported quadrupolar
+  nuclei. Custom solids can include `soliddutycycle.h` to calculate and
+  enforce their duty limit before any controller download.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences

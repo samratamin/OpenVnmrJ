@@ -61,7 +61,11 @@ impl Program {
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
-        let quadrupolar = sequence.is_quadrupolar(&params);
+        let custom_low_band = sequence.allows_custom_low_band_observe()
+            && params.text("tn").is_some_and(|nucleus| {
+                nucleus == "C13" || super::startup::quadrupolar_frequency(nucleus).is_some()
+            });
+        let quadrupolar = sequence.is_quadrupolar(&params) || custom_low_band;
         let startup = Startup::read(
             &params,
             runtime,
@@ -73,7 +77,7 @@ impl Program {
             .text("tn")
             .context("Missing 400-MR observe nucleus")?;
         ensure!(
-            (sequence.is_solid()
+            ((sequence.is_solid() || custom_low_band)
                 && (nucleus == "C13"
                     || quadrupolar && super::startup::quadrupolar_frequency(nucleus).is_some())
                 && startup.is_shared_rf())
@@ -306,7 +310,12 @@ fn scan_words(
         fifo.code
             .extend(solid.native_instructions(node, startup, number)?);
     } else {
-        fifo.code.extend_from_slice(&element.phase_code);
+        if node == "rf1" && startup.is_shared_rf() {
+            fifo.pending.push(0x0802_9029);
+        }
+        if !element.phase_code.is_empty() {
+            emit_phase_code(&mut fifo, &element.phase_code);
+        }
         let (acquiring_with_rf, pulse_gate) =
             scan_events(startup, node, &mut fifo, element, scan.nt, number)?;
         if !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition()) {
@@ -387,9 +396,6 @@ fn scan_events(
         0x0802_9000
     };
     let rf_gates = [[0x0803_9039, observe_post], [0x0803_8038, 0x0802_8000]];
-    if channel == Some(0) && startup.is_shared_rf() {
-        fifo.pending.push(0x0802_9029);
-    }
     let mut compiler = Timeline {
         startup,
         node,

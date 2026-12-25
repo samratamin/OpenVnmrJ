@@ -1,4 +1,5 @@
 #include "Pbox_psg.h"
+#include "soliddutycycle.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
@@ -205,6 +206,44 @@ void decshaped_pulse(const char *name, double width, codeint phase,
 void abort_message(const char *message, ...)
 {
     psg_abort(message);
+}
+
+DUTY init_dutycycle(void)
+{
+    return (DUTY){.duty = 105.0, .c1 = -1, .c2 = -1, .c3 = -1, .c4 = -1,
+                  .c5 = -1, .c6 = -1, .c7 = -1, .c8 = -1};
+}
+
+DUTY update_dutycycle(DUTY duty)
+{
+    const int condition[] = {duty.c1, duty.c2, duty.c3, duty.c4,
+                             duty.c5, duty.c6, duty.c7, duty.c8};
+    const double interval[] = {duty.t1, duty.t2, duty.t3, duty.t4,
+                               duty.t5, duty.t6, duty.t7, duty.t8};
+    double total = duty.dutyon + duty.dutyoff;
+    if (!__builtin_isfinite(total) || duty.dutyon < 0.0 || duty.dutyoff < 0.0)
+        psg_abort("400-MR solids duty-cycle times must be finite and nonnegative");
+    for (int i = 0; i < 8; ++i) {
+        if (condition[i] < 0) continue;
+        if (!__builtin_isfinite(interval[i]) || interval[i] < 0.0)
+            psg_abort("400-MR solids duty-cycle intervals must be finite and nonnegative");
+        total += interval[i];
+        if (condition[i] > 0) duty.dutyon += interval[i];
+    }
+    if (!__builtin_isfinite(total)) psg_abort("400-MR solids duty-cycle total exceeds range");
+    duty.duty = total == 0.0 ? 0.0 : 100.0 * duty.dutyon / total;
+    return duty;
+}
+
+double abort_dutycycle(DUTY duty, double percent)
+{
+    if (!__builtin_isfinite(percent) || percent < 0.0 || percent > 100.0)
+        psg_abort("400-MR solids duty-cycle limit must be between 0 and 100 percent");
+    if (!__builtin_isfinite(duty.duty) || duty.duty < 0.0 || duty.duty > 100.0)
+        psg_abort("400-MR solids duty cycle has not been determined");
+    if (duty.duty > percent)
+        psg_abort("400-MR solids duty cycle exceeds the limit set by the sequence");
+    return duty.duty;
 }
 
 extern void pulsesequence(void);

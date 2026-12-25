@@ -20,6 +20,8 @@ use wasmi::{
 
 const HEADER: &str = include_str!("standard.h");
 const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
+const SOLID_HEADER: &str = include_str!("solidstandard.h");
+const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
 const RUNTIME: &str = include_str!("psg.c");
 const TEXT_BYTES: usize = 256;
 const MAX_MODULE: u64 = 1024 * 1024;
@@ -92,6 +94,8 @@ impl Compiler {
         let work = workspace.path();
         fs::write(work.join("standard.h"), HEADER)?;
         fs::write(work.join("Pbox_psg.h"), PBOX_HEADER)?;
+        fs::write(work.join("solidstandard.h"), SOLID_HEADER)?;
+        fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
         let log = work.join("compile.log");

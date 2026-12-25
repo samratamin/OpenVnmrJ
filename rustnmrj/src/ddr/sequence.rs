@@ -677,6 +677,10 @@ impl Sequence {
         self.is_solid() && params.text("seqfil").is_some_and(solids::is_quadrupolar)
     }
 
+    pub fn allows_custom_low_band_observe(&self) -> bool {
+        matches!(&self, Self::Custom(_))
+    }
+
     pub fn is_solid(&self) -> bool {
         matches!(
             self,

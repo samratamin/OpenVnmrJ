@@ -912,6 +912,7 @@ mod tests {
             "psglib/hostgates.c",
             "psglib/hostpbox.c",
             "psglib/hostparam.c",
+            "psglib/hostquad.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1035,6 +1036,8 @@ mod tests {
                     "400mr-hostgates.par",
                     "400mr-hostpbox.par",
                     "400mr-hostparam.par",
+                    "400mr-hostquad.par",
+                    "400mr-hostquad-carbon.par",
                     "400mr-hosttabmath.par",
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
@@ -1092,6 +1095,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_400mr_solids_duty_rejects_before_download() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let error = Program::from_mr_site(
+            &fixture("400mr-hostquad.par").join("procpar"),
+            &fixture(""),
+            &fixture("global"),
+            &BTreeMap::from([("d1".to_owned(), 0.0)]),
+            None,
+        )
+        .err()
+        .expect("the declared duty cycle must fail before download");
+        assert!(
+            format!("{error:#}").contains("duty cycle exceeds the limit"),
+            "{error:#}"
+        );
     }
 
     #[test]
