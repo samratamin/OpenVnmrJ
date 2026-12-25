@@ -963,6 +963,7 @@ mod tests {
             "psglib/hostquadprog.c",
             "psglib/hostinterleave.c",
             "psglib/hostdseq.c",
+            "psglib/hostrepeatacq.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1092,6 +1093,8 @@ mod tests {
                     "400mr-hostquadprog.par",
                     "400mr-hostinterleave.par",
                     "400mr-hostdseq.par",
+                    "400mr-hostrepeatacq.par",
+                    "400mr-hostrepeatacq-off.par",
                     "400mr-hostdseq-spinal.par",
                     "400mr-hostdseq-cw.par",
                     "400mr-hostdseq-off.par",
@@ -1150,6 +1153,51 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_receiver_loops_reject_runtime_counts_unbalanced_gates_and_extra_samples() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostrepeatacq.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostrepeatacq.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (find, replace, expected) in [
+            (
+                "initval(count, v1);",
+                "mod2(ct, v1); incr(v1);",
+                "fixed positive count",
+            ),
+            (
+                "endloop(v2);",
+                "rcvroff(); endloop(v2);",
+                "restore its receiver gate state",
+            ),
+            ("np / (count + 1)", "np / 2", "more than saved np"),
+        ] {
+            std::fs::write(&source, original.replace(find, replace)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostrepeatacq.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid acquisition loop must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

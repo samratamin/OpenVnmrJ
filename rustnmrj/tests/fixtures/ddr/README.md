@@ -263,3 +263,7 @@ capacity reply and requires the host to retry the query before download.
   settings, constant-time refocusing, and the change from mixing to
   acquisition decoupling. Each case collects and processes six FIDs, and
   the abort cases retain the first complete FID.
+- `400mr-hostrepeatacq.par` and `400mr-hostrepeatacq-off.par` collect
+  four windows in one FID, with three repeats of the same receiver gate
+  and RF1 pulse. The reference cases verify both programmed RF2 and
+  decoupling off.

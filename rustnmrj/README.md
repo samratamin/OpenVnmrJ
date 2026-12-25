@@ -261,7 +261,10 @@ in the new acquisition's parameter copy.
   programmable proton decoupling. Include `soliddutycycle.h` to calculate
   and enforce the sequence's RF duty limit before controller download.
   A custom sequence can use `rcvroff` and `rcvron` around an RF1 pulse
-  between finite `acquire` windows in one explicit acquisition. The saved
+  between finite `acquire` windows in one explicit acquisition.
+  After the first sampling window, a fixed positive firmware loop can repeat
+  receiver windows and refocusing pulses. The compiler checks the total
+  saved sample count and the receiver gate at each loop boundary. The saved
   `np` and `sw` still determine the required samples and dwell.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and

@@ -1501,6 +1501,10 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostinterleave.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdseq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostdseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostrepeatacq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostrepeatacq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostrepeatacq-off.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostrepeatacq-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdseq-spinal.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostdseq-spinal.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdseq-cw.par"),
@@ -1605,6 +1609,8 @@ mod tests {
                             | "400mr-hostquadprog.par"
                             | "400mr-hostinterleave.par"
                             | "400mr-hostdseq.par"
+                            | "400mr-hostrepeatacq.par"
+                            | "400mr-hostrepeatacq-off.par"
                             | "400mr-hostdseq-spinal.par"
                             | "400mr-hostdseq-cw.par"
                             | "400mr-hostdseq-off.par"
@@ -1644,6 +1650,8 @@ mod tests {
                     | "400mr-hostquadprog.par"
                     | "400mr-hostinterleave.par"
                     | "400mr-hostdseq.par"
+                    | "400mr-hostrepeatacq.par"
+                    | "400mr-hostrepeatacq-off.par"
                     | "400mr-hostdseq-spinal.par"
                     | "400mr-hostdseq-cw.par"
                     | "400mr-hostdseq-off.par"

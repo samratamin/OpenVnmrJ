@@ -978,7 +978,7 @@ impl Sequence {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct ExplicitAcquisition {
     active: bool,
     closed: bool,
@@ -1024,6 +1024,23 @@ impl ExplicitAcquisition {
         Ok(Event::Acquire(ticks))
     }
 
+    fn repeat(&mut self, before: Self, count: u32, params: &Parameters) -> Result<()> {
+        ensure!(
+            self.receiver_off == before.receiver_off
+                && self.between_windows == before.between_windows,
+            "400-MR acquisition loop must restore its receiver gate state"
+        );
+        let points =
+            u64::from(self.points - before.points) * u64::from(count) + u64::from(before.points);
+        ensure!(
+            points as f64 <= params.number("np").context("Missing 400-MR np")?,
+            "400-MR acquisition loop collects more than saved np"
+        );
+        self.points = points as u32;
+        self.ticks = (self.ticks - before.ticks) * u64::from(count) + before.ticks;
+        Ok(())
+    }
+
     fn finish(&mut self, params: &Parameters) -> Result<Event> {
         ensure!(self.active, "400-MR endacq needs an open acquisition");
         ensure!(
@@ -1049,6 +1066,7 @@ struct LoopFrame {
     programmed: [bool; 2],
     transmit: [bool; 2],
     gradient: u32,
+    acquisition: Option<ExplicitAcquisition>,
 }
 
 struct ConditionalFrame {
@@ -1106,6 +1124,8 @@ impl Custom {
                             | custom::Event::EndAcquisition
                             | custom::Event::Delay(_)
                             | custom::Event::ReceiverGate(_)
+                            | custom::Event::LoopBegin { .. }
+                            | custom::Event::LoopEnd
                     ) || acquisition.receiver_off
                         && matches!(
                             event,
@@ -1140,9 +1160,12 @@ impl Custom {
                     ensure!(
                         !programmed[0]
                             && !transmit[0]
-                            && loops.is_empty()
+                            && (loops.is_empty()
+                                || loops
+                                    .last()
+                                    .is_some_and(|frame| frame.acquisition.is_some()))
                             && conditionals.is_empty(),
-                        "400-MR receiver switching requires idle RF1 outside loops and conditionals"
+                        "400-MR receiver switching needs idle RF1 outside conditionals and unvalidated loops"
                     );
                     let ticks = if on {
                         let recovery = params.number("rof3").unwrap_or(2e-6);
@@ -1294,6 +1317,18 @@ impl Custom {
                         loops.is_empty() || !programmed.contains(&true),
                         "The 400-MR firmware accepts one hardware loop depth during programmable decoupling"
                     );
+                    let acquiring = if acquisition.active {
+                        ensure!(
+                            loops.is_empty()
+                                && acquisition.points > 0
+                                && repetitions[0] == repetitions[1]
+                                && repetitions[0] > 0,
+                            "400-MR receiver loops need one prior sample window and a fixed positive count without nesting"
+                        );
+                        Some(acquisition)
+                    } else {
+                        None
+                    };
                     loops.push(LoopFrame {
                         count,
                         counter,
@@ -1302,6 +1337,7 @@ impl Custom {
                         programmed,
                         transmit,
                         gradient: gradient_level,
+                        acquisition: acquiring,
                     });
                 }
                 custom::Event::LoopEnd => {
@@ -1312,6 +1348,9 @@ impl Custom {
                             && programmed == frame.programmed,
                         "400-MR hardware loop must restore its RF and held-gradient state before repeating"
                     );
+                    if let Some(before) = frame.acquisition {
+                        acquisition.repeat(before, frame.repetitions[0], params)?;
+                    }
                     let body = std::mem::replace(&mut events, frame.outer);
                     let body_ticks = Event::total_ticks(&body);
                     ensure!(
@@ -1379,8 +1418,13 @@ impl Custom {
                 }
                 custom::Event::Acquire { points, dwell } => {
                     ensure!(
-                        loops.is_empty() && !programmed[0] && !transmit[0],
-                        "400-MR acquire needs an idle observe transmitter outside hardware loops"
+                        (loops.is_empty()
+                            || loops
+                                .last()
+                                .is_some_and(|frame| frame.acquisition.is_some()))
+                            && !programmed[0]
+                            && !transmit[0],
+                        "400-MR acquire needs idle RF1 and a validated receiver loop"
                     );
                     if !acquisition.active {
                         let delay = if params.is_active("alfa") {
@@ -1392,7 +1436,13 @@ impl Custom {
                     }
                     events.push(acquisition.segment(params, points, dwell)?);
                 }
-                custom::Event::EndAcquisition => events.push(acquisition.finish(params)?),
+                custom::Event::EndAcquisition => {
+                    ensure!(
+                        loops.is_empty(),
+                        "400-MR endacq must be outside a hardware loop"
+                    );
+                    events.push(acquisition.finish(params)?);
+                }
                 custom::Event::SolidDseqStart {
                     channel,
                     power,
