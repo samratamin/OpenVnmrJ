@@ -87,16 +87,17 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
-    if case != "400mr-hostwinacq.par"
-        || node != "lock1"
-        || record[0] >> 4 != 2
-        || record[..4] == [0x20, 0, 0, 0]
-    {
+    let (count, index) = match case {
+        "400mr-hostwinacq.par" => (30, 31),
+        "400mr-qcpmg-one-cycle.par" => (59, 58),
+        _ => return,
+    };
+    if node != "lock1" || record[0] >> 4 != 2 || record[..4] == [0x20, 0, 0, 0] {
         return;
     }
     // NVPSG leaves the lock controller's offset unset. Firmware's zero-count
     // branch pops the loop and must jump past ENDNVLOOP and its two operands.
-    let original = [0xacd0_0082_u32, 30, 31, 0, 0xacd0_0083, 0, 31].map(u32::to_be_bytes);
+    let original = [0xacd0_0082_u32, count, index, 0, 0xacd0_0083, 0, index].map(u32::to_be_bytes);
     let (words, trailing) = record.as_chunks_mut::<4>();
     assert!(trailing.is_empty());
     let start = words
@@ -108,6 +109,12 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const QUADRUPOLAR_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-qcpmg1d.par", 1),
+    ("400mr-qcpmg-off.par", 1),
+    ("400mr-qcpmg-aluminium.par", 1),
+    ("400mr-qcpmg-one-cycle.par", 1),
+    ("400mr-cpcpmg1d.par", 1),
+    ("400mr-tancpechocpmg1d.par", 1),
     ("400mr-phasetest.par", 1),
     ("400mr-trapdor1d.par", 1),
     ("400mr-trapdor1d-off.par", 1),
@@ -1468,6 +1475,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostquadduplex.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostquadprog.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostquadprog.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostinterleave.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostinterleave.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
@@ -1550,6 +1559,7 @@ mod tests {
                             | "400mr-hostquad-carbon.par"
                             | "400mr-hostquadduplex.par"
                             | "400mr-hostquadprog.par"
+                            | "400mr-hostinterleave.par"
                     ));
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
@@ -1583,6 +1593,7 @@ mod tests {
                     | "400mr-hostquad-carbon.par"
                     | "400mr-hostquadduplex.par"
                     | "400mr-hostquadprog.par"
+                    | "400mr-hostinterleave.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();

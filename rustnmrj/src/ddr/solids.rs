@@ -12,6 +12,9 @@ use anyhow::{Context, Result, ensure};
 
 #[path = "solids/cpm.rs"]
 mod cpm;
+#[path = "solids/cpmg.rs"]
+mod cpmg;
+pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
 #[path = "solids/spin.rs"]
@@ -44,6 +47,10 @@ pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
 pub(super) fn is_quadrupolar(name: &str) -> bool {
     qmas::supports(name)
 }
+pub(super) fn supports_quadrupolar_observe(name: &str) -> bool {
+    is_quadrupolar(name) || name == "qcpmg1d"
+}
+
 pub(super) fn whole_echo(name: &str) -> bool {
     qmas::supports_whole_echo(name)
 }
@@ -224,6 +231,7 @@ pub(super) struct Onepul {
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
     quadrupolar: Option<qmas::Quadrupolar>,
+    cpmg: Option<cpmg::Train>,
 }
 
 enum AcquisitionDecoupling {
@@ -391,9 +399,10 @@ impl Onepul {
     ) -> Result<Self> {
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
+        let cpmg_sequence = matches!(sequence, Some("qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d"));
         ensure!(
             ((params.text("tn") == Some("C13")
-                || quadrupolar_sequence
+                || (quadrupolar_sequence || sequence == Some("qcpmg1d"))
                     && params
                         .text("tn")
                         .and_then(super::startup::quadrupolar_frequency)
@@ -426,7 +435,7 @@ impl Onepul {
             }
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
-        let decoupling = if quadrupolar_sequence {
+        let decoupling = if quadrupolar_sequence || cpmg_sequence {
             qmas::decoupling(params)?
         } else if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
@@ -440,6 +449,8 @@ impl Onepul {
             Some(
                 "tancpx"
                     | "tancpxcpm"
+                    | "cpcpmg1d"
+                    | "tancpechocpmg1d"
                     | "tancpxecho"
                     | "tancpxhahnecho"
                     | "wisetancp2d"
@@ -470,13 +481,27 @@ impl Onepul {
         let acquisition_delay = microseconds("ad", 2.05, 1000.0)?;
         let acquisition = bounded("at", 1e-6, (TIMER_LIMIT - 1) as f64 / super::CLOCK)?;
         // The stock solidspack sequence calls abort_dutycycle(d,10.0).
-        let sampling = receiver_delay + acquisition_delay + acquisition;
+        let cpmg = cpmg_sequence
+            .then(|| cpmg::Train::read(params, acquisition_delay))
+            .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
-        if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
-            off += sampling;
+        if let Some(train) = &cpmg {
+            let observed = train.observe_ticks() as f64 / super::CLOCK;
+            let elapsed = train.ticks() as f64 / super::CLOCK;
+            if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
+                tx += observed;
+                off += elapsed - observed;
+            } else {
+                tx += elapsed;
+            }
         } else {
-            tx += sampling;
+            let sampling = receiver_delay + acquisition_delay + acquisition;
+            if matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off)) {
+                off += sampling;
+            } else {
+                tx += sampling;
+            }
         }
         let quadrupolar = if quadrupolar_sequence {
             let (evolution, maximum, _, quadrature) = indirect.unwrap_or((0.0, 0.0, 0, false));
@@ -821,6 +846,7 @@ impl Onepul {
             depth,
             quadrupole_echo,
             quadrupolar,
+            cpmg,
         })
     }
 
@@ -834,6 +860,13 @@ impl Onepul {
     }
 
     pub fn seconds(&self) -> f64 {
+        if let Some(train) = &self.cpmg {
+            let excitation = self
+                .contact
+                .as_ref()
+                .map_or(self.observe_width, |cp| cp.proton_width + cp.ticks);
+            return (self.d1 + 2 * TICKS_2US + excitation + train.ticks()) as f64 / super::CLOCK;
+        }
         let trigger_time = if self.contact_trigger {
             0
         } else {
@@ -893,6 +926,7 @@ impl Onepul {
                     .as_ref()
                     .and_then(qmas::Quadrupolar::initial_phase),
             )
+            .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
             .collect()
     }
 
@@ -959,6 +993,8 @@ impl Onepul {
     }
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
+        ensure!(self.cpmg.is_none(), "Use --inspect-mr-site for 400-MR CPMG");
+
         ensure!(
             self.contact
                 .as_ref()
@@ -991,6 +1027,9 @@ impl Onepul {
             self.acquisition == receiver.acquire,
             "400-MR solids receiver timing disagrees with at"
         );
+        if let Some(train) = &self.cpmg {
+            return Ok(train.emit(self, node, receiver, index));
+        }
         self.emit(node, Some(startup), |fifo| {
             receiver.sample(fifo, index, self.acquisition_delay, true);
             Ok(())

@@ -573,7 +573,7 @@ impl Sequence {
                 | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
                 | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
                 | "onepulhrr" | "onepuldfs" | "onepulsfs" | "hahnechodfs1d" | "phasetest"
-                | "trapdor1d",
+                | "trapdor1d" | "qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d",
             ) => Ok(Self::Onepul),
             Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
@@ -679,7 +679,10 @@ impl Sequence {
     }
 
     pub fn is_quadrupolar(&self, params: &Parameters) -> bool {
-        self.is_solid() && params.text("seqfil").is_some_and(solids::is_quadrupolar)
+        self.is_solid()
+            && params
+                .text("seqfil")
+                .is_some_and(solids::supports_quadrupolar_observe)
     }
 
     pub fn allows_custom_low_band_observe(&self) -> bool {
@@ -860,12 +863,15 @@ impl Sequence {
                     }
                 }
             }
-            Self::Onepul => elements.push(Element {
-                events: Vec::new(),
-                phase_code: Vec::new(),
-                initial_phase: Vec::new(),
-                solid: Some(Onepul::read(params)?),
-            }),
+            Self::Onepul => {
+                let solid = Onepul::read(params)?;
+                elements.push(Element {
+                    events: Vec::new(),
+                    phase_code: Vec::new(),
+                    initial_phase: solid.initial_phase(),
+                    solid: Some(solid),
+                });
+            }
             Self::SolidRecovery { delays, .. } => {
                 for &delay in delays {
                     elements.push(Element {
@@ -964,6 +970,8 @@ impl Sequence {
 struct ExplicitAcquisition {
     active: bool,
     closed: bool,
+    receiver_off: bool,
+    between_windows: bool,
     points: u32,
     ticks: u64,
 }
@@ -983,6 +991,11 @@ impl ExplicitAcquisition {
     }
 
     fn segment(&mut self, params: &Parameters, points: f64, dwell: f64) -> Result<Event> {
+        ensure!(
+            !self.receiver_off,
+            "Use rcvron before collecting another 400-MR acquisition window"
+        );
+        self.between_windows = false;
         let sw = params.number("sw").context("Missing 400-MR sweep width")?;
         let expected = params.number("np").context("Missing 400-MR sample count")?;
         ensure!(
@@ -1001,6 +1014,10 @@ impl ExplicitAcquisition {
 
     fn finish(&mut self, params: &Parameters) -> Result<Event> {
         ensure!(self.active, "400-MR endacq needs an open acquisition");
+        ensure!(
+            !self.between_windows,
+            "400-MR explicit acquisition segments must be contiguous to endacq after the last window"
+        );
         ensure!(
             params.number("np") == Some(f64::from(self.points))
                 && params.number("at").map(delay_ticks) == Some(self.ticks),
@@ -1072,9 +1089,19 @@ impl Custom {
                 ensure!(
                     matches!(
                         event,
-                        custom::Event::Acquire { .. } | custom::Event::EndAcquisition
-                    ) || matches!(event, custom::Event::Delay(value) if value == 0.0),
-                    "400-MR explicit acquisition segments must be contiguous"
+                        custom::Event::Acquire { .. }
+                            | custom::Event::EndAcquisition
+                            | custom::Event::Delay(_)
+                            | custom::Event::ReceiverGate(_)
+                    ) || acquisition.receiver_off
+                        && matches!(
+                            event,
+                            custom::Event::Pulse { channel: 0, .. }
+                                | custom::Event::SetPhase { channel: 0, .. }
+                                | custom::Event::ObserveFinePower(_)
+                                | custom::Event::CoarsePower { channel: 0, .. }
+                        ),
+                    "400-MR explicit acquisition requires rcvroff before RF1 operations between receiver windows"
                 );
             }
             if !conditionals.is_empty() {
@@ -1116,6 +1143,10 @@ impl Custom {
                     } else {
                         0
                     };
+                    if acquisition.active {
+                        acquisition.receiver_off = !on;
+                        acquisition.between_windows = true;
+                    }
                     receiver_on = on;
                     events.push(Event::ReceiverGate { on, ticks });
                 }
@@ -1418,7 +1449,13 @@ impl Custom {
                         events.push(Event::TransmitGate { channel, on });
                     }
                 }
-                custom::Event::Delay(seconds) => events.push(Event::Delay(delay_ticks(seconds))),
+                custom::Event::Delay(seconds) => {
+                    let ticks = delay_ticks(seconds);
+                    if acquisition.active && ticks > 0 {
+                        acquisition.between_windows = true;
+                    }
+                    events.push(Event::Delay(ticks));
+                }
                 custom::Event::ObserveFinePower(value) if !programmed[0] => {
                     events.push(Event::FinePower(nf(value)?))
                 }

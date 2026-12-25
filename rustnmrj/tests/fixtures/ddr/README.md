@@ -224,3 +224,8 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-phasetest.par` covers back-to-back phase cycling. The TRAPDOR fixtures
   compare the observe pulses and RF2 irradiation under both nucleus mappings
   and with acquisition decoupling disabled.
+- The QCPMG and CP-CPMG fixtures cover receiver gate windows, refocusing
+  phases and pulse power, carbon and aluminium profiles, and proton
+  decoupling on or off. The one-window case corrects the original lock
+  controller's zero-count jump offset, as for the custom zero-count case.
+- `400mr-hostinterleave.par` tests a custom PSG pulse between receiver windows.

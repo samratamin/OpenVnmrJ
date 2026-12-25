@@ -254,6 +254,9 @@ in the new acquisition's parameter copy.
   nuclei on RF1 with H1 on RF2. The solids mapping supports RF2 pulses and
   programmable proton decoupling. Include `soliddutycycle.h` to calculate
   and enforce the sequence's RF duty limit before controller download.
+  A custom sequence can use `rcvroff` and `rcvron` around an RF1 pulse
+  between finite `acquire` windows in one explicit acquisition. The saved
+  `np` and `sw` still determine the required samples and dwell.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences
@@ -293,7 +296,10 @@ in the new acquisition's parameter copy.
   include DFS, FAM, zero-filter, and single and split spin-echo variants.
   The 1D `onepuldfs`, `onepulsfs`, and `hahnechodfs1d` programs use
   the saved frequency sweeps and excitation or Hahn echo settings.
-  `phasetest` runs the original back-to-back phase check. `trapdor1d`
+  `qcpmg1d`, `cpcpmg1d`, and `tancpechocpmg1d` run the saved
+  windowed CPMG train. The 400-MR keeps one FID open while cycling the
+  receiver gates for the refocusing pulses. `phasetest` runs the original
+  back-to-back phase check. `trapdor1d`
   uses the saved RF2 irradiation window and supports the original carbon
   observe mapping and H1 observe with a quadrupolar nucleus on RF2.
   RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected

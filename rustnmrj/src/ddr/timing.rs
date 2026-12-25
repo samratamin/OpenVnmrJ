@@ -66,6 +66,7 @@ pub(crate) fn quadrupolar_whole_echo(name: &str) -> bool {
 pub(crate) fn editable_parameter(name: &str) -> bool {
     crate::psg::editable_parameter(name)
         || solids::QUADRUPOLAR_PARAMETERS.contains(&name)
+        || solids::CPMG_PARAMETERS.contains(&name)
         || matches!(
             name,
             "sfrq"
@@ -919,6 +920,7 @@ mod tests {
             "psglib/hostquad.c",
             "psglib/hostquadduplex.c",
             "psglib/hostquadprog.c",
+            "psglib/hostinterleave.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1046,6 +1048,7 @@ mod tests {
                     "400mr-hostquad-carbon.par",
                     "400mr-hostquadduplex.par",
                     "400mr-hostquadprog.par",
+                    "400mr-hostinterleave.par",
                     "400mr-hosttabmath.par",
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
@@ -1102,6 +1105,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_400mr_receiver_windows_require_safe_gate_transitions() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostinterleave.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostinterleave.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (command, expected) in [
+            ("rcvroff();", "requires rcvroff before RF1 operations"),
+            ("rcvron();", "Use rcvron before collecting another"),
+        ] {
+            std::fs::write(&source, original.replace(command, "")).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostinterleave.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid receiver gate sequence must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 
@@ -1163,6 +1202,19 @@ mod tests {
             ),
             ("400mr-gdqcosy.par", "gstab2", -0.1, "gDQCOSY gstab2"),
             ("400mr-mqmas3q2d.par", "sfrq", 100.4, "sfrq=100.4"),
+            (
+                "400mr-qcpmg1d.par",
+                "tauXcpmg",
+                10.0,
+                "leaves less than 1 µs",
+            ),
+            ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
+            (
+                "400mr-qcpmg1d.par",
+                "d1",
+                0.01,
+                "above the original 10% limit",
+            ),
             ("400mr-trapdor1d-inverse.par", "dfrq", 399.95, "dfrq=399.95"),
             (
                 "400mr-trapdor1d.par",
