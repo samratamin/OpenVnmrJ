@@ -11,6 +11,10 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::fmt::Write;
 
+#[path = "pboxpulse/r2inv.rs"]
+mod r2inv;
+pub(super) use r2inv::RotationalResonance;
+
 const STEPSIZE: f64 = 0.2e-6;
 const ATTENUATOR_TICKS: u64 = 4;
 const ATTENUATOR_SETTLE: u64 = 240;
@@ -284,10 +288,9 @@ fn rounded_hundredth(value: f64) -> f64 {
     (100.0 * value).round_ties_even() / 100.0
 }
 
-fn rsnob_amplitudes(width: f64) -> Vec<f64> {
+fn rsnob_amplitudes(states: usize) -> Vec<f64> {
     // r-SNOB coefficients from OpenVnmrJ's common/wavelib/refocusing/rsnob.
     const COEFFICIENTS: [f64; 5] = [0.5, -1.1472, 0.5572, -0.0829, 0.0525];
-    let states = (width / STEPSIZE + 0.5).floor() as usize;
     let last = (states - 1) as f64;
     (0..states)
         .map(|index| {
@@ -302,14 +305,22 @@ fn rsnob_amplitudes(width: f64) -> Vec<f64> {
 }
 
 fn rsnob(width: f64, offset: f64, initial_phase: f64) -> String {
-    let amplitudes = rsnob_amplitudes(width);
+    rsnob_wave(shape_states(width), STEPSIZE, offset, initial_phase)
+}
+
+fn shape_states(width: f64) -> usize {
+    (width / STEPSIZE + 0.5).floor() as usize
+}
+
+fn rsnob_wave(states: usize, step_seconds: f64, offset: f64, initial_phase: f64) -> String {
+    let amplitudes = rsnob_amplitudes(states);
     let last = (amplitudes.len() - 1) as f64;
 
     let maximum = amplitudes
         .iter()
         .map(|value| value.abs())
         .fold(0.0, f64::max);
-    let step = 360.0 * offset * STEPSIZE;
+    let step = 360.0 * offset * step_seconds;
     let samples = amplitudes
         .into_iter()
         .enumerate()
@@ -774,7 +785,9 @@ fn combined_rsnob(specs: [Rsnob; 2]) -> Result<CalibratedShape> {
         .sum::<f64>()
         .min(1023.0)
         .round();
-    let amplitudes = specs.each_ref().map(|spec| rsnob_amplitudes(spec.width));
+    let amplitudes = specs
+        .each_ref()
+        .map(|spec| rsnob_amplitudes(shape_states(spec.width)));
     let maximum = amplitudes
         .each_ref()
         .map(|samples| samples.iter().map(|value| value.abs()).fold(0.0, f64::max));

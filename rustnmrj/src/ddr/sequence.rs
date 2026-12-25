@@ -665,14 +665,14 @@ impl Sequence {
             )),
             Some(
                 name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho"
-                | "tancpxt1rho" | "tancpht1rho" | "shapedtwopul1d"),
+                | "tancpxt1rho" | "tancpht1rho" | "shapedtwopul1d" | "r2inv1d"),
             ) => {
-                let parameter = if name.ends_with("t1rho") {
-                    "tlock"
-                } else {
-                    "d2"
+                let parameter = match name {
+                    "r2inv1d" => "tXr2inv",
+                    name if name.ends_with("t1rho") => "tlock",
+                    _ => "d2",
                 };
-                let scale = if parameter == "tlock" && params.is_pulse(parameter) {
+                let scale = if parameter != "d2" && params.is_pulse(parameter) {
                     1e-6
                 } else {
                     1.0

@@ -353,6 +353,8 @@ in the new acquisition's parameter copy.
   `jmascacosh2d` combines the saved r-SNOB offsets, phases, and levels for
   dual-band refocusing and preserves the constant-time evolution and
   mixing-to-readout decoupling transition.
+  `r2inv1d` generates the selective inversion waveform and supports
+  saved rotor-synchronized mixing arrays and zero-mix calibration settings.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.
