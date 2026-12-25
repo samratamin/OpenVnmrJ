@@ -2302,10 +2302,23 @@ mod tests {
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-cosy.par", 5),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-onepul.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-tancpx.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-exsy-tppm.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ghsqcad.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-mqmas3qdfsspltse2d.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-stmas2d.par", 6),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-s2pul.par", 1),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-cosy.par", 5),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-onepul.par", 1),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-tancpx.par", 1),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-exsy-tppm.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ghsqcad.par", 6),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-mqmas3qdfsspltse2d.par",
+                6,
+            ),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-stmas2d.par", 6),
         ];
         let native_profiles = profiles.iter().flat_map(|&(id, _, fixture, _)| {
             [
@@ -2555,6 +2568,14 @@ mod tests {
                     runtime.join("nuctables/lockfreqtab"),
                 )
                 .unwrap();
+                fs::create_dir_all(runtime.join("shapelib")).unwrap();
+                for name in ["sech180.RF", "sech90.RF", "waltz16.DEC"] {
+                    fs::copy(
+                        fixtures.join("shapelib").join(name),
+                        runtime.join("shapelib").join(name),
+                    )
+                    .unwrap();
+                }
                 runtime
             } else {
                 fixtures.clone()

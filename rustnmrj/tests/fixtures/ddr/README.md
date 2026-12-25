@@ -406,3 +406,9 @@ captures exercise the original two-channel VARDDS startup on console
 ID 0 with paired indirect phase cycles, decoupling and shaped RF.
 The simulator compares all download payloads and checks the FID
 count and abort acknowledgement.
+
+The DD2 and 400-MR DD2 EXSY, `gHSQCAD`, MQMAS, and STMAS captures use
+stock NVPSG with console IDs 2 and 3. The six-FID experiments exercise
+paired phases, z-gradients, the saved sech pulses, DFS, and TPPM or WALTZ
+decoupling. The RTPS tests compare every downloaded controller instruction
+and waveform and check acquisition and abort acknowledgements.

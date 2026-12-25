@@ -86,9 +86,18 @@ impl Program {
             !console_id.uses_icat()
                 || matches!(
                     params.text("seqfil"),
-                    Some("s2pul" | "COSY" | "onepul" | "tancpx")
+                    Some(
+                        "s2pul"
+                            | "COSY"
+                            | "onepul"
+                            | "tancpx"
+                            | "exsy2d"
+                            | "gHSQCAD"
+                            | "mqmas3qdfsspltse2d"
+                            | "stmas2d"
+                    )
                 ),
-            "Native console ID {} currently supports s2pul, COSY, onepul, and tancpx. Use a matching compiled bundle for other sequences.",
+            "Native iCAT acquisition for console ID {} does not yet support this sequence. A matching compiled bundle is required.",
             console_id as i16
         );
         let low_band_rf_events = sequence.allows_low_band_rf_events()
