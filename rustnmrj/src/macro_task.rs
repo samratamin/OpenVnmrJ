@@ -1,11 +1,13 @@
 use crate::{
     App,
     appdirs::AppDirs,
-    magic::{self, Value},
+    fid::Parameters,
+    magic::{self, ReturnSlots, Value},
     native::{self, Command},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    borrow::Cow,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -17,7 +19,7 @@ enum Request {
     Call(String, Vec<Value>, usize),
 }
 
-pub(crate) type Reply = Sender<Result<Option<Vec<Value>>>>;
+pub(crate) type Reply = Sender<Result<Option<ReturnSlots>>>;
 
 enum Event {
     Request(Request, Reply),
@@ -26,7 +28,7 @@ enum Event {
 
 pub(crate) struct ScriptTask {
     incoming: Receiver<Event>,
-    after_processing: Option<(Reply, Vec<Value>)>,
+    after_processing: Option<(Reply, ReturnSlots)>,
     libraries: AppDirs,
 }
 
@@ -55,7 +57,7 @@ impl ScriptTask {
 struct Client(Sender<Event>, eframe::egui::Context);
 
 impl Client {
-    fn send(&self, request: Request) -> Result<Option<Vec<Value>>> {
+    fn send(&self, request: Request) -> Result<Option<ReturnSlots>> {
         let (send, receive) = mpsc::channel();
         self.0
             .send(Event::Request(request, send))
@@ -69,7 +71,7 @@ impl Client {
 impl magic::Host for Client {
     fn read(&mut self, name: &str, index: usize) -> Result<Value> {
         self.send(Request::Read(name.to_owned(), index))?
-            .and_then(|values| values.into_iter().next())
+            .and_then(|values| values.into_iter().next().flatten())
             .context("Missing VNMR parameter")
     }
 
@@ -83,8 +85,41 @@ impl magic::Host for Client {
         name: &str,
         arguments: &[Value],
         returns: usize,
-    ) -> Result<Option<Vec<Value>>> {
+    ) -> Result<Option<ReturnSlots>> {
         self.send(Request::Call(name.to_owned(), arguments.to_vec(), returns))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterTree {
+    Current,
+    Processed,
+    Global,
+}
+
+impl ParameterTree {
+    fn parse(name: &str) -> Result<Self> {
+        match name {
+            "current" => Ok(Self::Current),
+            "processed" => Ok(Self::Processed),
+            "global" => Ok(Self::Global),
+            _ => bail!("Unknown VNMR parameter tree {name:?}"),
+        }
+    }
+}
+
+enum ParameterQuery {
+    Element(i32),
+    Size,
+}
+
+impl ParameterQuery {
+    fn parse(argument: &str) -> Option<Self> {
+        if argument == "size" {
+            return Some(Self::Size);
+        }
+        let number = argument.trim_ascii().parse::<f64>().ok()?;
+        number.is_finite().then_some(Self::Element(number as i32))
     }
 }
 
@@ -128,9 +163,9 @@ impl App {
         match task.incoming.try_recv() {
             Ok(Event::Request(request, reply)) => {
                 let result = match request {
-                    Request::Read(name, index) => {
-                        self.read_parameter(&name, index).map(|v| Some(vec![v]))
-                    }
+                    Request::Read(name, index) => self
+                        .read_parameter(&name, index)
+                        .map(|v| Some(vec![Some(v)])),
                     Request::Assign(name, index, value) => self
                         .assign_parameter(&name, index, value)
                         .map(|_| Some(Vec::new())),
@@ -147,14 +182,17 @@ impl App {
                             }
                             Err(error) if name == "sethw" && wanted == 1 => {
                                 self.data_error(format!("{error:#}"));
-                                Ok(Some(vec![Value::Real(0.0)]))
+                                Ok(Some(vec![Some(Value::Real(0.0))]))
                             }
                             Err(error) => Err(error),
                         }
                     }
-                    Request::Call(name, args, wanted) => {
-                        self.invoke(&name, &args, wanted, &task.libraries)
+                    Request::Call(name, args, wanted) if name == "getvalue" => {
+                        self.getvalue(&args, wanted).map(Some)
                     }
+                    Request::Call(name, args, wanted) => self
+                        .invoke(&name, &args, wanted, &task.libraries)
+                        .map(|values| values.map(magic::filled_slots)),
                 };
                 if self.processing()
                     && let Ok(Some(values)) = result
@@ -347,6 +385,20 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
+            "f1coef" => {
+                let matrix = value.text()?;
+                if !matrix.trim().is_empty() {
+                    let coefficients = crate::two_d::parse_coefficient_string(matrix)?;
+                    ensure!(
+                        matches!(coefficients.len(), 4 | 8 | 16),
+                        "Expected four, eight, or sixteen f1coef values"
+                    );
+                }
+                let saved = self.current_parameters().expect("Open experiment checked");
+                let active = saved.values(name).is_none() || saved.is_active(name);
+                self.recipe_active.entry(name.to_owned()).or_insert(active);
+                self.recipe.insert(name.to_owned(), value);
+            }
             "axis" => {
                 ensure!(
                     value
@@ -383,6 +435,167 @@ impl App {
         Ok(())
     }
 
+    fn parameter_tree(&self, tree: ParameterTree) -> Result<Option<Cow<'_, Parameters>>> {
+        match tree {
+            ParameterTree::Current => Ok(self.current_parameters().map(Cow::Borrowed)),
+            ParameterTree::Processed => Ok(self.processed_parameters().map(Cow::Borrowed)),
+            ParameterTree::Global => self
+                .profile
+                .vnmr_globals_file()
+                .ok()
+                .filter(|path| path.is_file())
+                .map(|path| Parameters::open(&path).map(Cow::Owned))
+                .transpose(),
+        }
+    }
+
+    fn global_directory(&self, name: &str) -> Option<Value> {
+        let directory = match name {
+            "systemdir" => Some(self.profile.runtime.as_path()),
+            "userdir" => self.user_directory.as_deref(),
+            _ => None,
+        }?;
+        Some(Value::Text(directory.to_string_lossy().into_owned()))
+    }
+
+    fn getvalue(&mut self, args: &[Value], wanted: usize) -> Result<ReturnSlots> {
+        let [name, options @ ..] = args else {
+            bail!("getvalue requires a parameter name");
+        };
+        let name = name.text()?;
+        let default = ParameterQuery::Element(1);
+        let (query, tree) = match options {
+            [] => (default, ParameterTree::Processed),
+            [option] => {
+                let option = option.display();
+                match ParameterQuery::parse(&option) {
+                    Some(query) => (query, ParameterTree::Processed),
+                    None => (default, ParameterTree::parse(&option)?),
+                }
+            }
+            [query, tree] => (
+                ParameterQuery::parse(&query.display()).context("Expected an index or 'size'")?,
+                ParameterTree::parse(tree.text()?)?,
+            ),
+            _ => bail!("getvalue accepts a parameter name, optional index or 'size', and a tree"),
+        };
+        let directory = if tree == ParameterTree::Global {
+            self.global_directory(name)
+        } else {
+            None
+        };
+        let params = if directory.is_some() {
+            None
+        } else {
+            self.parameter_tree(tree)?
+        };
+        let saved = params.as_ref().and_then(|params| params.values(name));
+        let recipe = (tree == ParameterTree::Current && self.recipe.contains_key(name))
+            || directory.is_some();
+        let count = saved.map_or(usize::from(recipe), <[_]>::len);
+        if matches!(query, ParameterQuery::Size) {
+            if wanted > 0 {
+                return Ok(vec![Some(Value::Real(count as f64))]);
+            }
+            self.append_transcript(&if saved.is_none() && !recipe {
+                format!("getvalue: {name} does not exist")
+            } else {
+                format!("{name} has {count} elements")
+            });
+            return Ok(Vec::new());
+        }
+        let ParameterQuery::Element(index) = query else {
+            unreachable!();
+        };
+        let value = if index == 1 && directory.is_some() {
+            directory
+        } else if (1..=count).contains(&(index as usize)) {
+            if tree == ParameterTree::Current {
+                Some(self.read_parameter(name, index as usize)?)
+            } else {
+                let text = &saved.expect("saved parameter")[index as usize - 1];
+                if params.as_ref().is_some_and(|params| params.is_string(name)) {
+                    Some(Value::Text(text.clone()))
+                } else {
+                    let number: f64 = text.parse().context("Invalid numeric VNMR parameter")?;
+                    ensure!(number.is_finite(), "Non-finite VNMR parameter");
+                    Some(Value::Real(number))
+                }
+            }
+        } else {
+            None
+        };
+        let value = value.map(|mut value| {
+            if let Value::Text(text) = &mut value {
+                let mut end = text.len().min(1022);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            value
+        });
+        match (value, wanted) {
+            (Some(value), 0) => {
+                let label = if index == 1 {
+                    name.to_owned()
+                } else {
+                    format!("{name}[{index}]")
+                };
+                self.append_transcript(&format!("{label} set to {}", value.display()));
+                Ok(Vec::new())
+            }
+            (Some(value), 1) => Ok(vec![Some(value)]),
+            (Some(value), _) => Ok(vec![Some(value), Some(Value::Real(1.0))]),
+            (None, 2..) => Ok(vec![None, Some(Value::Real(0.0))]),
+            (None, _) if count == 0 => bail!("getvalue: variable {name:?} doesn't exist"),
+            (None, _) => bail!("getvalue: index {index} of variable {name:?} doesn't exist"),
+        }
+    }
+
+    fn parameter_is_active(&mut self, args: &[Value], wanted: usize, on: bool) -> Result<Value> {
+        let (name, options) = match args {
+            [name, options @ ..] if options.len() <= 2 => (name, options),
+            _ => {
+                self.append_transcript("on and off require a parameter name and optional tree");
+                return Ok(Value::Real(-1.0));
+            }
+        };
+        let name = name.text()?;
+        let tree = match options.first().map(Value::text).transpose()? {
+            Some(name) => match ParameterTree::parse(name) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    self.append_transcript(&error.to_string());
+                    return Ok(Value::Real(-1.0));
+                }
+            },
+            None => ParameterTree::Current,
+        };
+        let recipe = tree == ParameterTree::Current && self.recipe.contains_key(name);
+        let directory = tree == ParameterTree::Global && self.global_directory(name).is_some();
+        let params = if directory {
+            None
+        } else {
+            self.parameter_tree(tree)?
+        };
+        let saved = params
+            .as_ref()
+            .filter(|params| params.values(name).is_some());
+        let active = recipe || directory || saved.is_some_and(|params| params.is_active(name));
+        let active = if tree == ParameterTree::Current {
+            self.recipe_active.get(name).copied().unwrap_or(active)
+        } else {
+            active
+        };
+        Ok(Value::Real(if recipe || directory || saved.is_some() {
+            ensure!(wanted == 1, "Only one value returned by on or off");
+            f64::from(active == on)
+        } else {
+            -1.0
+        }))
+    }
+
     fn exists(&mut self, args: &[Value], wanted: usize, libraries: &AppDirs) -> Result<Vec<Value>> {
         let [entry, kind, options @ ..] = args else {
             bail!("exists requires a name and type");
@@ -392,29 +605,12 @@ impl App {
         ensure!(options.len() <= 1, "exists accepts one optional argument");
         let option = options.first().map(Value::text).transpose()?;
         let mut found = if kind == "parameter" {
-            let exists = match option.unwrap_or("current") {
-                "current" => {
-                    self.recipe.contains_key(entry)
-                        || self
-                            .current_parameters()
-                            .is_some_and(|params| params.values(entry).is_some())
-                }
-                "processed" => self
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|view| view.dataset.params.values(entry).is_some()),
-                "global" if entry == "systemdir" => true,
-                "global" if entry == "userdir" => self.user_directory.is_some(),
-                "global" => self
-                    .profile
-                    .vnmr_globals_file()
-                    .ok()
-                    .filter(|path| path.is_file())
-                    .map(|path| crate::fid::Parameters::open(&path))
-                    .transpose()?
-                    .is_some_and(|params| params.values(entry).is_some()),
-                tree => bail!("exists parameter tree {tree} is pending"),
-            };
+            let tree = ParameterTree::parse(option.unwrap_or("current"))?;
+            let exists = (tree == ParameterTree::Current && self.recipe.contains_key(entry))
+                || (tree == ParameterTree::Global && self.global_directory(entry).is_some())
+                || self
+                    .parameter_tree(tree)?
+                    .is_some_and(|params| params.values(entry).is_some());
             vec![Value::Real(f64::from(exists))]
         } else {
             ensure!(
@@ -552,6 +748,48 @@ impl App {
                 return Ok(Some(Vec::new()));
             }
             "exists" => return self.exists(args, wanted, libraries).map(Some),
+            "on" | "off" if wanted > 0 => {
+                return Ok(Some(vec![self.parameter_is_active(
+                    args,
+                    wanted,
+                    name == "on",
+                )?]));
+            }
+            "strstr" => {
+                let [text, needle, options @ ..] = args else {
+                    bail!("strstr requires a string and search term");
+                };
+                ensure!(options.len() <= 1, "strstr accepts one search option");
+                let text = text.display();
+                let needle = needle.display();
+                let last = options
+                    .first()
+                    .is_some_and(|option| option.display() == "last");
+                let index = if needle.is_empty() {
+                    Some(0)
+                } else if last {
+                    text.rfind(&needle)
+                } else {
+                    text.find(&needle)
+                };
+                let position = index.map_or(0, |index| index + 1);
+                if wanted == 0 {
+                    self.append_transcript(&format!("strstr match character is {position}"));
+                    return Ok(Some(Vec::new()));
+                }
+                let mut values = vec![Value::Real(position as f64)];
+                if wanted > 1 {
+                    let (before, after) =
+                        index.filter(|_| text != needle).map_or(("", ""), |index| {
+                            (&text[..index], &text[index + needle.len()..])
+                        });
+                    values.push(Value::Text(before.to_owned()));
+                    if wanted > 2 {
+                        values.push(Value::Text(after.to_owned()));
+                    }
+                }
+                return Ok(Some(values));
+            }
             "size" | "on" | "off" => {
                 let key = one()?.text()?;
                 let params = self
@@ -572,6 +810,7 @@ impl App {
                                         | "gfs1"
                                         | "fpmult"
                                         | "fpmult1"
+                                        | "f1coef"
                                         | "fn"
                                         | "fn1"
                                         | "scalesw"
@@ -582,15 +821,6 @@ impl App {
                         );
                         self.recipe_active.insert(key.to_owned(), name == "on");
                         return Ok(Some(Vec::new()));
-                    }
-                    "on" | "off" if !exists => -1.0,
-                    "on" | "off" => {
-                        let active = self
-                            .recipe_active
-                            .get(key)
-                            .copied()
-                            .unwrap_or(params.is_active(key) || self.recipe.contains_key(key));
-                        f64::from(active == (name == "on"))
                     }
                     _ => unreachable!(),
                 };

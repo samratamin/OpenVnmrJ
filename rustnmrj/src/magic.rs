@@ -43,6 +43,12 @@ impl Value {
     }
 }
 
+pub(crate) type ReturnSlots = Vec<Option<Value>>;
+
+pub(crate) fn filled_slots(values: Vec<Value>) -> ReturnSlots {
+    values.into_iter().map(Some).collect()
+}
+
 pub(crate) trait Host {
     fn read(&mut self, name: &str, index: usize) -> Result<Value>;
     fn assign(&mut self, name: &str, index: usize, value: Value) -> Result<()>;
@@ -51,7 +57,7 @@ pub(crate) trait Host {
         name: &str,
         arguments: &[Value],
         returns: usize,
-    ) -> Result<Option<Vec<Value>>>;
+    ) -> Result<Option<ReturnSlots>>;
 }
 
 pub(crate) fn run(source: &str, directories: &[PathBuf], host: &mut impl Host) -> Result<()> {
@@ -551,12 +557,14 @@ impl<H: Host> Machine<'_, H> {
                 let values = self.evaluate_list(arguments, locals)?;
                 let output = match self.host.call(name, &values, returns.len())? {
                     Some(output) => output,
-                    None => self.macro_call(name, &values, returns.len())?,
+                    None => filled_slots(self.macro_call(name, &values, returns.len())?),
                 };
                 // VNMR leaves each destination untouched if the call returns
                 // no value in that position.
                 for (destination, value) in returns.iter().zip(output) {
-                    self.assign(destination, value, locals)?;
+                    if let Some(value) = value {
+                        self.assign(destination, value, locals)?;
+                    }
                 }
             }
             StatementKind::If(branches, otherwise) => {
@@ -707,7 +715,7 @@ impl<H: Host> Machine<'_, H> {
                     return self
                         .host
                         .call("size", &[value], 1)?
-                        .and_then(|values| values.into_iter().next())
+                        .and_then(|values| values.into_iter().next().flatten())
                         .context("size returned no value");
                 }
                 let number = value.real()?;
@@ -805,9 +813,10 @@ mod tests {
             name: &str,
             args: &[Value],
             wanted: usize,
-        ) -> Result<Option<Vec<Value>>> {
+        ) -> Result<Option<ReturnSlots>> {
             if name == "rtv" {
-                return crate::archive::read_values(None, args, wanted).map(Some);
+                return crate::archive::read_values(None, args, wanted)
+                    .map(|v| Some(filled_slots(v)));
             }
             if name != "echo" {
                 return Ok(None);

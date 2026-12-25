@@ -69,6 +69,13 @@ The initial example comes from the checkout's OpenVnmrJ FID library.
 For a quick headless archive check run
 `cargo run --locked -- --inspect ../src/common/fidlib/fid1d.fid`.
 
+Phase-sensitive `wft2d` accepts 16 numeric coefficients for four saved FIDs
+per increment. `wft2da` accepts the saved `f1coef` or one quoted
+coefficient string. This supports the original `gHMBCmeAD_process`
+selector and the paired receiver ordering used by the 400-MR. The original
+comparison covers full phase-sensitive processing. The four-trace path
+requires time-domain solvent filtering to be off.
+
 ## Use VNMR commands
 
 The VNMR command field stays above the graphics canvas.

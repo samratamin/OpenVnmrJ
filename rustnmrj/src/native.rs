@@ -214,34 +214,62 @@ pub(crate) fn fourier(name: &str, arguments: &[Value]) -> Result<Command> {
 }
 
 pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
+    let wrapper = name.ends_with('a');
     let mut options = Options {
         weighted: name.starts_with('w'),
-        archive_coefficients: name.ends_with('a'),
+        archive_coefficients: wrapper,
         ..Options::default()
     };
     let mut coefficients = Vec::new();
+    let mut wrapper_sign = None;
+    let mut quoted_coefficients = false;
     for argument in arguments {
         match argument {
-            Value::Text(mode) if mode == "ptype" => options.positive = Some(true),
-            Value::Text(mode) if mode == "ntype" => options.positive = Some(false),
+            Value::Text(mode) if mode == "ptype" => {
+                options.positive = Some(true);
+                wrapper_sign = Some(false);
+            }
+            Value::Text(mode) if mode == "ntype" => {
+                options.positive = Some(false);
+                wrapper_sign = Some(true);
+            }
             Value::Text(mode) if mode == "t2dc" => options.direct_dc = Some(true),
             Value::Text(mode) if mode == "not2dc" => options.direct_dc = Some(false),
             Value::Text(mode) if mode == "t1dc" => options.indirect_dc = true,
-            Value::Text(mode) if mode == "nopars" && !name.ends_with('a') => {
+            Value::Text(mode) if mode == "nopars" && !wrapper => {
                 options.skip_parameter_copy = true;
+            }
+            Value::Text(matrix) if wrapper && matrix.split_whitespace().count() > 1 => {
+                ensure!(
+                    coefficients.is_empty(),
+                    "Use one coefficient string with {name}"
+                );
+                coefficients = crate::two_d::parse_coefficient_string(matrix)?;
+                quoted_coefficients = true;
             }
             Value::Text(mode) => bail!("Unsupported 2D processing option {mode}"),
             Value::Real(value) => {
+                ensure!(
+                    !quoted_coefficients,
+                    "Use one coefficient string with {name}"
+                );
                 ensure!((*value as f32).is_finite(), "2D coefficient out of range");
                 coefficients.push(*value as f32);
             }
         }
     }
-    match coefficients.as_slice() {
-        [] => {}
-        &[rr, ri, ir, ii] => options.whole_echo_coefficients = Some([rr, ri, ir, ii]),
-        &[a, b, c, d, e, f, g, h] => options.coefficients = Some([a, b, c, d, e, f, g, h]),
-        _ => bail!("Expected four whole-echo or eight paired 2D coefficients"),
+    match coefficients.len() {
+        0 => {}
+        4 => options.whole_echo_coefficients = Some(coefficients.try_into().unwrap()),
+        8 => options.coefficients = Some(coefficients.try_into().unwrap()),
+        16 if !wrapper || quoted_coefficients => {
+            options.four_trace_coefficients = Some(coefficients.try_into().unwrap());
+        }
+        16 => bail!("Pass sixteen coefficients to {name} as one quoted string"),
+        _ => bail!("Expected four, eight, or sixteen 2D coefficients"),
+    }
+    if wrapper {
+        options.four_trace_wrapper_sign = wrapper_sign;
     }
     Ok(Command::TwoD(options))
 }

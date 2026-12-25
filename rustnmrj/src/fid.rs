@@ -442,14 +442,14 @@ impl Parameters {
     }
 
     pub(crate) fn overlay_processing(&mut self, current: &Self) {
-        for name in current
-            .groups
-            .keys()
-            .filter(|name| current.group(name).is_some_and(processing_group))
-        {
+        self.overlay_groups(current, processing_group);
+    }
+
+    pub(crate) fn overlay_groups(&mut self, current: &Self, accepts: impl Fn(u8) -> bool) {
+        for (name, group) in current.groups.iter().filter(|(_, group)| accepts(**group)) {
             self.values
                 .insert(name.clone(), current.values[name].clone());
-            self.groups.insert(name.clone(), current.groups[name]);
+            self.groups.insert(name.clone(), *group);
             self.set_active(name, current.is_active(name));
             self.strings.remove(name);
             if current.is_string(name) {

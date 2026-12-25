@@ -24,8 +24,10 @@ pub(crate) struct Options {
     pub weighted: bool,
     pub positive: Option<bool>,
     pub coefficients: Option<[f32; 8]>,
+    pub four_trace_coefficients: Option<[f32; 16]>,
     pub whole_echo_coefficients: Option<[f32; 4]>,
     pub archive_coefficients: bool,
+    pub four_trace_wrapper_sign: Option<bool>,
     pub direct_dc: Option<bool>,
     pub indirect_dc: bool,
     pub skip_parameter_copy: bool,
@@ -209,6 +211,32 @@ pub(crate) fn transform_with_display(
         integer(params, "ni2").unwrap_or(1) <= 1,
         "3D processing is pending"
     );
+    let four_trace_coefficients = if options.archive_coefficients
+        && options.coefficients.is_none()
+        && options.four_trace_coefficients.is_none()
+        && options.whole_echo_coefficients.is_none()
+        && let Some(saved) = params.text("f1coef")
+        && saved.split_whitespace().count() == 16
+    {
+        Some(
+            parse_coefficient_string(saved)?
+                .try_into()
+                .expect("16 coefficient tokens"),
+        )
+    } else {
+        options.four_trace_coefficients
+    };
+    let four_traces = four_trace_coefficients.is_some();
+    if four_traces {
+        ensure!(
+            params.number("arraydim") == Some((4 * increments) as f64),
+            "Sixteen coefficients require four saved FIDs per indirect increment"
+        );
+        ensure!(
+            params.text("pmode") == Some("full"),
+            "Sixteen coefficients require VNMR full phase-sensitive processing"
+        );
+    }
     let phase = params.values("phase");
     let array = params.text("array").unwrap_or_default().trim();
     let paired = array == "phase" && phase.is_some_and(|values| values == ["1", "2"]);
@@ -235,11 +263,17 @@ pub(crate) fn transform_with_display(
     ) && matches!(array, "" | "d2")
         && phase.is_none_or(|values| values == ["1"]);
     ensure!(
-        paired || magnitude || whole_echo,
+        four_traces || paired || magnitude || whole_echo,
         "2D processing needs paired quadrature, whole-echo, or supported absolute-value traces"
     );
-    let phases = if paired { 2 } else { 1 };
-    let hypercomplex = paired || whole_echo;
+    let phases = if four_traces {
+        4
+    } else if paired {
+        2
+    } else {
+        1
+    };
+    let hypercomplex = four_traces || paired || whole_echo;
     ensure!(
         dataset.header.traces_per_block == 1
             && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(phases),
@@ -251,7 +285,7 @@ pub(crate) fn transform_with_display(
     );
     for name in ["ssfilter", "ssfilter1"] {
         ensure!(
-            params.text(name) != Some("y"),
+            params.text(name) != Some("y") && (!four_traces || !params.is_active(name)),
             "2D processing with {name} enabled is pending"
         );
     }
@@ -310,27 +344,43 @@ pub(crate) fn transform_with_display(
     } else {
         0.0
     };
-    let (coefficients, positive) = if paired {
-        coefficients(params, options)?
-    } else if whole_echo {
+    let (coefficients, positive) = if let Some(coefs) = four_trace_coefficients {
         ensure!(
-            options.coefficients.is_none(),
-            "Eight coefficients require paired phase=1,2 quadrature"
+            coefs.iter().all(|value| value.is_finite()),
+            "Invalid 2D quadrature coefficients"
         );
-        let [rr, ri, ir, ii] = whole_echo_coefficients;
         (
-            [rr, ri, 0.0, 0.0, ir, ii, 0.0, 0.0],
-            options.positive.unwrap_or(false),
+            combine_coefficients(&coefs),
+            if options.archive_coefficients {
+                options.four_trace_wrapper_sign.unwrap_or(false)
+            } else {
+                options.positive.unwrap_or(false)
+            },
         )
     } else {
-        ensure!(
-            options.coefficients.is_none(),
-            "Absolute-value acquisition has one trace per increment"
-        );
-        (
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            options.positive.unwrap_or(false),
-        )
+        let (coefs, positive) = if paired {
+            coefficients(params, options)?
+        } else if whole_echo {
+            ensure!(
+                options.coefficients.is_none(),
+                "Eight coefficients require paired phase=1,2 quadrature"
+            );
+            let [rr, ri, ir, ii] = whole_echo_coefficients;
+            (
+                [rr, ri, 0.0, 0.0, ir, ii, 0.0, 0.0],
+                options.positive.unwrap_or(false),
+            )
+        } else {
+            ensure!(
+                options.coefficients.is_none(),
+                "Absolute-value acquisition has one trace per increment"
+            );
+            (
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                options.positive.unwrap_or(false),
+            )
+        };
+        (combine_coefficients(&coefs), positive)
     };
 
     let t1 = TimeDomain::new(
@@ -354,7 +404,7 @@ pub(crate) fn transform_with_display(
     let mut scratch2 = vec![Complex32::default(); fft2.get_inplace_scratch_len()];
     let mut rows = vec![[Complex32::default(); 2]; increments * n2];
     for (t1, row) in rows.chunks_exact_mut(n2).enumerate() {
-        for phase in 0..phases {
+        for (phase, &[c2, c1]) in coefficients[..phases].iter().enumerate() {
             let mut trace = dataset.trace((t1 * phases + phase) as u64)?;
             ensure!(
                 trace.points.len() == acquired_f2,
@@ -371,8 +421,6 @@ pub(crate) fn transform_with_display(
             }
             fft2.process_with_scratch(&mut trace.points, &mut scratch2);
             trace.points.rotate_left(n2 / 2);
-            let c2 = Complex32::new(coefficients[2 * phase], -coefficients[2 * phase + 1]);
-            let c1 = Complex32::new(coefficients[4 + 2 * phase], -coefficients[5 + 2 * phase]);
             for (point, channels) in trace.points.iter().zip(row.iter_mut()) {
                 channels[0] += point * c2;
                 channels[1] += point * c1;
@@ -396,7 +444,8 @@ pub(crate) fn transform_with_display(
             if shear != 0.0 {
                 // VNMR rotates the F1 interferogram about the middle F2 bin
                 // before transforming F1 (ft2d.c, rotate4_center/rotate2_center).
-                let increment = if whole_echo { t1 / 2 } else { t1 };
+                let increment = if whole_echo { t1 / 2 } else { t1 * phases / 2 };
+                let increment = if !hypercomplex { t1 } else { increment };
                 let lp = -shear * increment as f64 * n2 as f64 / (n2 - 1) as f64;
                 let angle = -lp * (0.5 - x as f64 / (n2 - 1) as f64);
                 let phase = Complex32::from_polar(1.0, angle.to_radians() as f32);
@@ -478,6 +527,28 @@ fn point_count(params: &Parameters, name: &str, acquired: usize) -> Result<usize
         count / 2
     };
     Ok(count)
+}
+
+fn combine_coefficients(values: &[f32]) -> [[Complex32; 2]; 4] {
+    let mut coefficients = [[Complex32::default(); 2]; 4];
+    let midpoint = values.len() / 2;
+    for (column, values) in values.chunks_exact(midpoint).enumerate() {
+        for (phase, pair) in values.as_chunks::<2>().0.iter().enumerate() {
+            coefficients[phase][column] = Complex32::new(pair[0], -pair[1]);
+        }
+    }
+    coefficients
+}
+
+pub(crate) fn parse_coefficient_string(value: &str) -> Result<Vec<f32>> {
+    value
+        .split_whitespace()
+        .map(|token| {
+            let coefficient: f32 = token.parse().context("Invalid f1coef value")?;
+            ensure!(coefficient.is_finite(), "Invalid f1coef value");
+            Ok(coefficient)
+        })
+        .collect()
 }
 
 fn coefficients(params: &Parameters, options: &Options) -> Result<([f32; 8], bool)> {

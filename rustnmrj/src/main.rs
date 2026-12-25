@@ -357,6 +357,7 @@ struct Processed2d {
 struct CurrentAfter2d {
     source: std::sync::Arc<fid::Dataset>,
     parameters: RecalledParameters,
+    processed: fid::Parameters,
     restore_acquisition: bool,
 }
 
@@ -369,6 +370,7 @@ struct App {
     last_error: Option<String>,
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
+    processed_parameters: Option<fid::Parameters>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
     save_task: Option<Receiver<Result<PathBuf, String>>>,
     two_d_task: Option<Receiver<Result<Processed2d, String>>>,
@@ -440,6 +442,7 @@ impl App {
             last_error: None,
             notice: None,
             loaded: None,
+            processed_parameters: None,
             data_task: None,
             save_task: None,
             two_d_task: None,
@@ -548,6 +551,12 @@ impl App {
         self.fourier_points = None;
         self.last_error = None;
         Ok(message)
+    }
+
+    fn processed_parameters(&self) -> Option<&fid::Parameters> {
+        self.processed_parameters
+            .as_ref()
+            .or_else(|| self.loaded.as_ref().map(|view| &view.dataset.params))
     }
 
     fn current_parameters(&self) -> Option<&fid::Parameters> {
@@ -971,6 +980,7 @@ impl App {
                                     params.number("lp").unwrap_or_default() as f32;
                                 self.recipe.clear();
                                 self.recipe_active.clear();
+                                self.processed_parameters = None;
                                 self.two_d_spectrum = None;
                                 self.contours = None;
                                 self.contour_visible = false;
@@ -1051,6 +1061,7 @@ impl App {
                         self.fourier_points = None;
                         self.line_broadening = None;
                         self.inova_template = Some(current.parameters);
+                        self.processed_parameters = Some(current.processed);
                     }
                     self.two_d_spectrum = Some(processed.spectrum);
                     self.contours = Some(processed.contours);
@@ -1276,8 +1287,50 @@ impl App {
             .context("Open a VNMR experiment first")?;
         let original = recalled.map_or_else(|| acquired.clone(), |current| current.bytes.clone());
         let notes = recalled.map_or_else(|| view.notes.clone(), |current| current.notes.clone());
+        let prior_processed = self
+            .processed_parameters()
+            .unwrap_or(&view.dataset.params)
+            .clone();
         let mut parameters = self.processing_parameters(&view.dataset.params);
-        let mut edits = BTreeMap::new();
+        if let Some(current) = self.current_parameters() {
+            for name in ["ssfilter", "ssfilter1"] {
+                let active = self
+                    .recipe_active
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| current.is_active(name));
+                parameters.set_active(name, active);
+            }
+        }
+        if options.archive_coefficients {
+            // The ft1da macro reads CURRENT before ft2d restores acquisition.
+            let recipe = self.read_parameter("f1coef", 1);
+            let value = match recipe {
+                Ok(Value::Text(value)) => value,
+                _ => String::new(),
+            };
+            let active = parameters.is_active("f1coef");
+            parameters.set("f1coef", value);
+            parameters.set_active("f1coef", active);
+        }
+        let is_processing = |name: &str| {
+            self.current_parameters()
+                .and_then(|current| current.group(name))
+                .or_else(|| view.dataset.params.group(name))
+                .is_none_or(|group| group == 3)
+        };
+        let mut edits = self
+            .recipe
+            .iter()
+            .filter(|(name, _)| is_processing(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let processing_activation = self
+            .recipe_active
+            .iter()
+            .filter(|(name, _)| is_processing(name))
+            .map(|(name, active)| (name.clone(), *active))
+            .collect::<BTreeMap<_, _>>();
         if let Some(lb) = self.line_broadening {
             parameters.set("lb", lb.to_string());
             edits.insert("lb".into(), Value::Real(lb));
@@ -1316,10 +1369,12 @@ impl App {
                 );
                 let spectrum =
                     two_d::transform_with_display(&dataset, &parameters, &display, &options)?;
-                let mut activation = edits
-                    .keys()
-                    .map(|name: &String| (name.clone(), parameters.is_active(name)))
-                    .collect::<BTreeMap<_, _>>();
+                let mut activation = processing_activation;
+                for name in edits.keys() {
+                    activation
+                        .entry(name.clone())
+                        .or_insert_with(|| parameters.is_active(name));
+                }
                 for (name, value) in [
                     ("fn", spectrum.f2.count * 2),
                     ("fn1", spectrum.f1.count * 2),
@@ -1330,9 +1385,16 @@ impl App {
                     activation.insert(name.into(), parameters.is_active(name));
                 }
                 let bytes = fid::edit_archive_parameters(bytes, &edits, &activation, false)?;
+                let current_parameters = RecalledParameters::from_bytes(path, bytes, notes)?;
+                let processed = two_d_processed_parameters(
+                    prior_processed,
+                    &current_parameters.parameters,
+                    &options,
+                );
                 let current = CurrentAfter2d {
                     source: dataset,
-                    parameters: RecalledParameters::from_bytes(path, bytes, notes)?,
+                    parameters: current_parameters,
+                    processed,
                     restore_acquisition,
                 };
                 Ok::<_, anyhow::Error>(Processed2d {
@@ -2053,6 +2115,40 @@ fn zero_order_phase(angle: f64) -> f32 {
     ((angle.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0) as f32
 }
 
+fn two_d_processed_parameters(
+    mut processed: fid::Parameters,
+    current: &fid::Parameters,
+    options: &two_d::Options,
+) -> fid::Parameters {
+    if !options.skip_parameter_copy {
+        processed.overlay_groups(current, |group| group == 3);
+        if processed.is_string("ptspec3d") {
+            let active = processed.is_active("ptspec3d");
+            processed.set("ptspec3d", "nnn".into());
+            processed.set_active("ptspec3d", active);
+        }
+    }
+    if !options.weighted {
+        for name in [
+            "lb", "sb", "gf", "sa", "awc", "sbs", "gfs", "sas", "lb1", "sb1", "gf1", "awc1",
+            "sbs1", "gfs1",
+        ] {
+            processed.set_active(name, false);
+        }
+    }
+    for dimension in ["fn", "fn1"] {
+        if !current.is_active(dimension)
+            && processed.values(dimension).is_some()
+            && let Some(value) = current.number(dimension)
+        {
+            let active = processed.is_active(dimension);
+            processed.set(dimension, value.to_string());
+            processed.set_active(dimension, active);
+        }
+    }
+    processed
+}
+
 fn two_d_display_parameters(
     mut current: fid::Parameters,
     edits: &BTreeMap<String, Value>,
@@ -2384,6 +2480,286 @@ mod retrieval_tests {
         assert_eq!(app.read_parameter("fn1", 1).unwrap(), Value::Real(2.0));
         assert_eq!(app.contour_id, displayed);
         assert_eq!(app.loaded.as_ref().unwrap().fid.points, raw);
+    }
+
+    #[test]
+    fn two_d_processed_parameters_preserve_display_records_and_nopars_semantics() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/quadrupolar/mqmas-shear.fid");
+        let path = archive.join("procpar");
+        let original = std::fs::read(&path).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let template = root.path().join("current.par");
+        std::fs::create_dir(&template).unwrap();
+        std::fs::write(
+            template.join("procpar"),
+            b"rp1 1 1 360 -360 0 4 1 0 1 64\n1 15\n0\nlb 1 1 100 0 0 3 1 0 1 64\n1 3\n0\nfn 7 1 524288 64 -2 3 1 1 1 64\n1 128\n0\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        let run = |command: &str, app: &mut App| {
+            app.run_command(command, false);
+            settle(app, &ctx);
+            assert!(
+                app.last_error.is_none(),
+                "{:?} from {command}",
+                app.last_error
+            );
+        };
+        run(&format!("rt('{}')", archive.display()), &mut app);
+        let saved_rp1 = app.processed_parameters().unwrap().number("rp1").unwrap();
+        let saved_fn = app.processed_parameters().unwrap().number("fn").unwrap();
+        run(&format!("RTP('{}','nomenu')", template.display()), &mut app);
+        run("ft2d('ptype','not2dc',1,0,0,0,0,0,1,0)", &mut app);
+        assert_eq!(app.read_parameter("rp1", 1).unwrap(), Value::Real(15.0));
+        let processed = app.processed_parameters().unwrap();
+        assert_eq!(processed.number("rp1"), Some(saved_rp1));
+        assert_eq!(processed.number("lb"), Some(3.0));
+        assert!(!processed.is_active("lb"));
+        run(
+            "on('lb','current'):$ac\non('lb','processed'):$ap\necho('active',$ac,$ap)",
+            &mut app,
+        );
+        assert!(app.transcript.lines().any(|line| line == "active 1 0"));
+
+        run(
+            "fn=64\non('fn')\nwft2d('ptype','not2dc','nopars',1,0,0,0,0,0,1,0)",
+            &mut app,
+        );
+        let processed = app.processed_parameters().unwrap();
+        assert_eq!(processed.number("fn"), Some(saved_fn));
+        assert!(!processed.is_active("lb"));
+        assert_eq!(app.two_d_spectrum.as_ref().unwrap().f2.count, 32);
+        run(
+            "off('fn')\nwft2d('ptype','not2dc','nopars',1,0,0,0,0,0,1,0)",
+            &mut app,
+        );
+        let resolved = app.two_d_spectrum.as_ref().unwrap().f2.count as f64 * 2.0;
+        assert_eq!(
+            app.processed_parameters().unwrap().number("fn"),
+            Some(resolved)
+        );
+        run("wft2d('ptype','not2dc',1,0,0,0,0,0,1,0)", &mut app);
+        assert!(app.processed_parameters().unwrap().is_active("lb"));
+        assert_eq!(
+            app.processed_parameters().unwrap().number("rp1"),
+            Some(saved_rp1)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        run(&format!("rt('{}')", archive.display()), &mut app);
+        assert!(app.processed_parameters.is_none());
+    }
+
+    #[test]
+    fn four_trace_raw_and_stock_macro_transforms_match_original_vnmr() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("system");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src/common/maclib/gHMBCmeAD_process");
+        let stock_macro = include_bytes!("../tests/fixtures/four-trace/gHMBCmeAD_process");
+        if legacy.is_file() {
+            assert_eq!(std::fs::read(legacy).unwrap(), stock_macro);
+        }
+        std::fs::write(runtime.join("maclib/gHMBCmeAD_process"), stock_macro).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        const ASYMMETRIC: &str =
+            "1.25 -0.5 -0.25 -0.75 0.5 0.25 -0.125 0.75 0.25 -0.5 0.5 -1 0.125 0.625 1.25 0.375";
+        const STOCK: &str = "1 0 1 0 0 0 0 0 0 -1 0 1 0 0 0 0";
+        let raw = ASYMMETRIC.replace(' ', ",");
+        for (label, command, reference) in [
+            ("raw-stock", format!("wft2d({raw})"), "raw-asymmetric"),
+            ("raw-stock", format!("wft2d('ptype',{raw})"), "raw-ptype"),
+            (
+                "raw-stock",
+                format!("f1coef='{ASYMMETRIC}'\noff('f1coef')\nwft2da"),
+                "raw-asymmetric",
+            ),
+            (
+                "raw-stock",
+                format!("wft2da('ntype','{ASYMMETRIC}')"),
+                "raw-ptype",
+            ),
+            (
+                "raw-stock",
+                format!("f1coef='{ASYMMETRIC}'\ngHMBCmeAD_process\nwft2da"),
+                "raw-stock",
+            ),
+            ("receiver-x", "wft2da".into(), "receiver-x"),
+            ("receiver-y", "wft2da".into(), "receiver-y"),
+        ] {
+            let path = fixtures.join(format!("{label}.fid"));
+            app.run_command(&format!("rt('{}')", path.display()), false);
+            settle(&mut app, &ctx);
+            let before = app.loaded.as_ref().unwrap().fid.points.clone();
+            app.run_command(&command, false);
+            settle(&mut app, &ctx);
+            assert!(app.last_error.is_none(), "{command}: {:?}", app.last_error);
+            two_d::verify_reference_grid(
+                app.two_d_spectrum.as_ref().unwrap(),
+                &std::fs::read(fixtures.join(format!("{reference}.dat"))).unwrap(),
+                &command,
+                1e-5,
+            );
+            assert_eq!(app.loaded.as_ref().unwrap().fid.points, before);
+            assert_eq!(
+                app.current_parameters().unwrap().number("arraydim"),
+                Some(32.0)
+            );
+            assert_eq!(app.processed_parameters().unwrap().number("ni"), Some(8.0));
+            if command.contains("off('f1coef')") {
+                assert!(!app.processed_parameters().unwrap().is_active("f1coef"));
+                assert_eq!(
+                    app.processed_parameters().unwrap().text("f1coef"),
+                    Some(ASYMMETRIC)
+                );
+            } else if command.contains("gHMBCmeAD_process") || command.starts_with("wft2d('ptype'")
+            {
+                assert_eq!(
+                    app.processed_parameters().unwrap().text("f1coef"),
+                    Some(STOCK)
+                );
+            }
+        }
+
+        let stock_fid = fixtures.join("raw-stock.fid");
+        let original = std::fs::read(stock_fid.join("procpar")).unwrap();
+        let recall = root.path().join("changed.par");
+        std::fs::create_dir_all(&recall).unwrap();
+        let save_template = |matrix: &str, filter: bool| {
+            let recipe = BTreeMap::from([("f1coef".into(), Value::Text(matrix.to_owned()))]);
+            let activated = BTreeMap::from([("f1coef".into(), false), ("ssfilter".into(), filter)]);
+            let bytes =
+                fid::edit_archive_parameters(original.clone(), &recipe, &activated, false).unwrap();
+            std::fs::write(recall.join("procpar"), bytes).unwrap();
+        };
+        let malformed = format!("bad {}", "0 ".repeat(15));
+        save_template(&malformed, false);
+        app.run_command(&format!("rt('{}')", stock_fid.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command(&format!("rtp('{}')", recall.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command(&format!("wft2da('{ASYMMETRIC}')"), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(
+            app.processed_parameters().unwrap().text("f1coef"),
+            Some(malformed.as_str())
+        );
+
+        app.run_command(&format!("f1coef='{ASYMMETRIC}'\nwft2da"), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(!app.processed_parameters().unwrap().is_active("f1coef"));
+        let previous = app.contour_id;
+        save_template(STOCK, true);
+        app.run_command(&format!("rtp('{}')", recall.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command("wft2da", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("ssfilter enabled")
+        );
+        assert_eq!(app.contour_id, previous);
+        assert_eq!(
+            app.processed_parameters().unwrap().text("f1coef"),
+            Some(ASYMMETRIC)
+        );
+    }
+
+    #[test]
+    fn queries_vnmr_parameter_trees_and_runs_the_stock_presat_and_wet_macros() {
+        let originals = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        for name in ["iscppresat", "iscpwet"] {
+            std::fs::copy(
+                originals.join("common/maclib").join(name),
+                runtime.join("maclib").join(name),
+            )
+            .unwrap();
+        }
+        let globals = root.path().join("global");
+        std::fs::write(&globals, b"globaltest 1 1 90 0 0 2 1 0 1 64\n2 7 8\n0\n").unwrap();
+        let recall = root.path().join("working.par");
+        std::fs::create_dir(&recall).unwrap();
+        std::fs::write(
+            recall.join("procpar"),
+            b"apptype 2 2 32 0 0 2 1 0 1 64\n1 \"lstd1D\"\n0\npslabel 2 2 32 0 0 2 1 0 1 64\n1 \"WET\"\n0\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                inova_globals: globals,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        let acquired = originals.join("craft/fidlib/FermBroth/D0/D0_PRESAT_01.fid");
+        let recall_command = format!(
+            "rt('{}')\nRTP('{}','nomenu')",
+            acquired.display(),
+            recall.display()
+        );
+        app.run_command(&recall_command, false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        app.run_command(
+            "iscppresat('processed'):$presat\niscpwet('processed'):$oldwet\niscpwet('current'):$newwet\necho('macros',$presat,$oldwet,$newwet)\n\
+             getvalue('pslabel'):$saved,$present\ngetvalue('pslabel','current'):$current\necho('trees',$saved,$present,$current)\n\
+             getvalue('globaltest',2.9,'global'):$indexed,$present\necho('global index',$indexed,$present)\n\
+             $first='keep'\ngetvalue('missing'):$first,$present\necho('missing',$first,$present)\n\
+             getvalue('globaltest',0,'global'):$first,$present\necho('out of range',$first,$present)\n\
+             $untouched=17\ngetvalue('globaltest','size','global'):$size,$untouched\necho('size',$size,$untouched)\n\
+             getvalue('missing','size','processed'):$size\necho('missing size',$size)\n\
+             strstr('ababa','aba','last'):$offset,$prefix,$suffix\necho('last',$offset,$prefix)\nif ($suffix='') then echo('empty suffix') endif\n\
+             strstr('',''):$empty\necho('empty',$empty)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for expected in [
+            "macros 1 0 1",
+            "trees PRESAT 1 WET",
+            "global index 8 1",
+            "missing keep 0",
+            "out of range keep 0",
+            "size 2 17",
+            "missing size 0",
+            "last 3 ab",
+            "empty suffix",
+            "empty 1",
+        ] {
+            assert!(
+                app.transcript.lines().any(|line| line == expected),
+                "{expected}: {}",
+                app.transcript
+            );
+        }
+        app.run_command("getvalue('missing'):$value", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("doesn't exist"))
+        );
     }
 
     #[test]

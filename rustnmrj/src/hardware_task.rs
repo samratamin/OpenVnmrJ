@@ -158,11 +158,13 @@ impl App {
             let values = match result {
                 Ok(response) => {
                     self.append_transcript(&response.message);
-                    Ok(Some(response.values.into_iter().take(wanted).collect()))
+                    Ok(Some(
+                        response.values.into_iter().take(wanted).map(Some).collect(),
+                    ))
                 }
                 Err(error) if wanted == 1 && sethw => {
                     self.data_error(format!("{error:#}"));
-                    Ok(Some(vec![Value::Real(0.0)]))
+                    Ok(Some(vec![Some(Value::Real(0.0))]))
                 }
                 Err(error) => Err(error),
             };
