@@ -657,7 +657,7 @@ impl Sequence {
             }
             Some(
                 "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d" | "sammymstlk2d"
-                | "jmascacosh2d",
+                | "jmascacosh2d" | "tancpxhdec",
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None)),
             Some("hetcortancp2d" | "hetcorlgcp2d") => Ok(Self::SolidIndirect(
                 Indirect::saved(params, true)?,

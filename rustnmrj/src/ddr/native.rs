@@ -158,6 +158,7 @@ impl Program {
                 if node == "rf2" {
                     records.extend(solid.pattern());
                 }
+                solid.order_patterns(&mut records[2..]);
             }
             let mut active = 2;
             let mut gradient_used = false;

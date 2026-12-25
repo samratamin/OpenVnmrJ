@@ -365,6 +365,10 @@ in the new acquisition's parameter copy.
   refocusing waveforms with the original CPMG timing and receiver windows.
   `seac71d` preserves the scan-alternated Gaussian inversion, the SEAC7
   recoupling train, and the saved cross-polarization and decoupling settings.
+  `tancpxhdec` supports States-TPPI correlation with the saved carbon
+  decoupling or inversion modes, proton homonuclear decoupling, and
+  constant-time balancing after acquisition. The proton TPPM and SPINAL
+  reference captures use the corrected width-array index from the Hahn-echo oracle.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

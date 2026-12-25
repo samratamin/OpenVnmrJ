@@ -130,6 +130,8 @@ mod rfdr;
 mod saturation;
 #[path = "solids/seac7.rs"]
 mod seac7;
+#[path = "solids/tancpxhdec.rs"]
+mod tancpxhdec;
 #[path = "solids/toss.rs"]
 mod toss;
 #[path = "solids/toss5.rs"]
@@ -448,6 +450,7 @@ pub(super) struct Onepul {
     shaped_refocused: Option<pboxpulse::Refocused>,
     shaped_jmas: Option<pboxpulse::Jmas>,
     seac7: Option<seac7::Seac7>,
+    tancpxhdec: Option<tancpxhdec::HeteronuclearDecoupling>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -588,6 +591,7 @@ pub(super) struct IndirectAssets {
     super2d: Option<Arc<super2d::Settings>>,
     pisema: Option<Arc<pisema::Settings>>,
     shaped_jmas: Option<Arc<pboxpulse::JmasSettings>>,
+    tancpxhdec: Option<Arc<tancpxhdec::Settings>>,
 }
 
 impl IndirectAssets {
@@ -610,6 +614,9 @@ impl IndirectAssets {
                     )
                 })
                 .map(|name| pisema::Settings::read(params, name).map(Arc::new))
+                .transpose()?,
+            tancpxhdec: (params.text("seqfil") == Some("tancpxhdec"))
+                .then(|| tancpxhdec::Settings::read(params, maximum).map(Arc::new))
                 .transpose()?,
             shaped_jmas: (params.text("seqfil") == Some("jmascacosh2d"))
                 .then(|| pboxpulse::JmasSettings::read(params).map(Arc::new))
@@ -673,6 +680,7 @@ impl Onepul {
             super2d: super_settings,
             pisema: pisema_settings,
             shaped_jmas: jmas_settings,
+            tancpxhdec: hdec_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -782,6 +790,7 @@ impl Onepul {
             || super_settings.is_some()
             || pisema_settings.is_some()
             || jmas_settings.is_some()
+            || hdec_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
             || interrupted
@@ -813,6 +822,7 @@ impl Onepul {
             || super_settings.is_some()
             || pisema_settings.is_some()
             || jmas_settings.is_some()
+            || hdec_settings.is_some()
             || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
             || matches!(
@@ -1100,10 +1110,17 @@ impl Onepul {
         let mut super2d = None;
         let mut pisema = None;
         let mut shaped_jmas = None;
+        let mut tancpxhdec = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(settings) = jmas_settings {
+            if let Some(settings) = hdec_settings {
+                let experiment = tancpxhdec::HeteronuclearDecoupling::new(
+                    settings, evolution, maximum, increment, quadrature,
+                );
+                tx += experiment.duty_time();
+                tancpxhdec = Some(experiment);
+            } else if let Some(settings) = jmas_settings {
                 let experiment = pboxpulse::Jmas::new(settings, evolution, quadrature)?;
                 tx += experiment.duty_time(&decoupling);
                 shaped_jmas = Some(experiment);
@@ -1447,6 +1464,7 @@ impl Onepul {
             shaped_refocused,
             shaped_jmas,
             seac7,
+            tancpxhdec,
             rotational_resonance,
             moist,
             rfdr,
@@ -1513,6 +1531,10 @@ impl Onepul {
             + self.observe_width
             + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
+            + self
+                .tancpxhdec
+                .as_ref()
+                .map_or(0, tancpxhdec::HeteronuclearDecoupling::ticks)
             + self.shaped_jmas.as_ref().map_or(0, pboxpulse::Jmas::ticks)
             + self
                 .rotational_resonance
@@ -1662,7 +1684,16 @@ impl Onepul {
         }
     }
 
+    pub(super) fn order_patterns(&self, records: &mut [Record]) {
+        if self.tancpxhdec.is_some() {
+            records.sort_unstable_by_key(|record| record.number);
+        }
+    }
+
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if let Some(experiment) = &self.tancpxhdec {
+            records.extend(experiment.pattern(self, node));
+        }
         if node == "rf1" {
             if let Some(repeat) = &self.repeated_sweep {
                 records.push(repeat.pattern(self));
@@ -1800,6 +1831,9 @@ impl Onepul {
     }
 
     fn contact_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.tancpxhdec {
+            return experiment.contact_id();
+        }
         if let Some(pisema) = &self.pisema {
             return pisema.contact_pattern_id();
         }
@@ -1809,6 +1843,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.tancpxhdec {
+            return experiment.acquisition_id(self);
+        }
         if let Some(pisema) = &self.pisema {
             return pisema.acquisition_pattern_id(self);
         }
@@ -1892,6 +1929,7 @@ impl Onepul {
                 && self.shaped_refocused.is_none()
                 && self.shaped_jmas.is_none()
                 && self.seac7.is_none()
+                && self.tancpxhdec.is_none()
                 && self.rotational_resonance.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
@@ -2090,6 +2128,8 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(experiment) = &self.moist {
                 experiment.standalone(self, contact, &mut fifo, node, startup, receive)?;
+            } else if let Some(experiment) = &self.tancpxhdec {
+                experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.seac7 {
                 experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(experiment) = &self.rotational_resonance {
