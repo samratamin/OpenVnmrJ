@@ -2142,6 +2142,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_pmlg_2d_rf_overdrive_and_excessive_duty() {
+        for (name, value, diagnostic) in [
+            ("aXpmlg", 4096.0, "aXpmlg=4096"),
+            ("qXpmlg", 0.0, "nonzero integer"),
+            ("d1", 0.0, "10% RF duty limit"),
+            ("tXmix", -0.0001, "mixing delay is out of range"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture("400mr-wpmlg2d.par/procpar"),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe windowed PMLG 2D must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
     fn rejects_400mr_interrupted_decoupling_outside_rotor_timing_and_power() {
         for (name, value, diagnostic) in [
             ("t1Xidref", 100e-6, "fit one rotor period"),

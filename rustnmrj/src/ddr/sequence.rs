@@ -40,13 +40,20 @@ use wet::Wet4;
 pub(super) enum Sequence {
     Windowed(super::solid_windows::Windowed),
     WindowedPhaseTrain(super::solid_windows::phase_train::WindowedPhaseTrain),
+    WindowedPmlg2d(
+        Indirect,
+        super::solid_windows::phase_train::WindowedPhaseTrain,
+    ),
     S2pul,
     Cosy(Cosy),
     Gdqc(Gdqc),
     JResolved(JResolved),
     Onepul,
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
-    SolidRecovery { delays: Vec<f64>, uses_d2: bool },
+    SolidRecovery {
+        delays: Vec<f64>,
+        uses_d2: bool,
+    },
     Custom(Custom),
     Noesy(Noesy),
     Roesy(Roesy),
@@ -614,6 +621,10 @@ impl Sequence {
             {
                 Ok(Self::Onepul)
             }
+            Some("wpmlg2d") => Ok(Self::WindowedPmlg2d(
+                Indirect::saved(params, false)?,
+                super::solid_windows::phase_train::WindowedPhaseTrain::read(params, "wpmlg2d")?,
+            )),
             Some(name) if super::solid_windows::phase_train::supports(name) => {
                 Ok(Self::WindowedPhaseTrain(
                     super::solid_windows::phase_train::WindowedPhaseTrain::read(params, name)?,
@@ -759,7 +770,7 @@ impl Sequence {
             Self::Roesy(roesy) => roesy.plan.increments,
             Self::Tocsy(tocsy) => tocsy.plan.increments,
             Self::Heteronuclear(correlation) => correlation.plan.increments,
-            Self::SolidIndirect(plan, _) => plan.increments,
+            Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
             _ => 1,
         };
@@ -778,7 +789,7 @@ impl Sequence {
             Self::Roesy(roesy) => roesy.plan.phases,
             Self::Tocsy(tocsy) => tocsy.plan.phases,
             Self::Heteronuclear(correlation) => correlation.plan.phases,
-            Self::SolidIndirect(plan, _) => plan.phases,
+            Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _) => plan.phases,
             _ => 1,
         }
     }
@@ -788,7 +799,7 @@ impl Sequence {
     }
 
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
-        let Self::SolidIndirect(plan, _) = self else {
+        let (Self::SolidIndirect(plan, _) | Self::WindowedPmlg2d(plan, _)) = self else {
             return None;
         };
         let saved = |seconds| (delay_ticks(seconds) as f64 * 1e6 / CLOCK).round_ties_even() / 1e6;
@@ -815,7 +826,7 @@ impl Sequence {
     pub fn allows_parameter(&self, name: &str) -> bool {
         name == "seqfil"
             || matches!(self, Self::Windowed(_)) && super::solid_windows::PARAMETERS.contains(&name)
-            || matches!(self, Self::WindowedPhaseTrain(_))
+            || matches!(self, Self::WindowedPhaseTrain(_) | Self::WindowedPmlg2d(..))
                 && super::solid_windows::phase_train::PARAMETERS.contains(&name)
             || self.is_solid() && solids::PARAMETERS.contains(&name)
             || matches!(self, Self::SolidIndirect(..))
@@ -918,6 +929,20 @@ impl Sequence {
             }
             Self::Windowed(window) => elements.push(window.element()),
             Self::WindowedPhaseTrain(window) => elements.push(window.element()),
+            Self::WindowedPmlg2d(plan, window) => {
+                let mix = window.pmlg_mix(params, plan.delay(plan.increments - 1))?;
+                let (power, waveform) = solids::pmlg_evolution(params, patterns)?;
+                let pulse = super::solid_windows::phase_train::PmlgEvolution {
+                    power,
+                    waveform,
+                    mix,
+                };
+                for index in 0..plan.increments {
+                    for phase in 0..plan.phases {
+                        elements.push(window.pmlg_element(pulse, plan.delay(index), phase == 1));
+                    }
+                }
+            }
             Self::Onepul => {
                 let solid = Onepul::read(params)?;
                 elements.push(Element {

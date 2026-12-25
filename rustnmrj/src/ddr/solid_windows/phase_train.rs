@@ -8,7 +8,7 @@ use super::{
 use crate::{fid::Parameters, psg::custom::TablePhase};
 use anyhow::{Context, Result, ensure};
 
-use super::super::{CLOCK, delay_ticks, solids::DUMBO_PHASES};
+use super::super::{CLOCK, delay_ticks, pattern::Decoupling, solids::DUMBO_PHASES};
 
 const STEP_COUNT: u32 = 59;
 const STEP_COUNTER: u32 = 58;
@@ -64,6 +64,17 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
     "tauXwpmlg",
     "npaXwpmlg",
     "qXwpmlg",
+    "tXmix",
+    "qXpmlg",
+    "pwXpmlg",
+    "ofXpmlg",
+    "aXpmlg",
+    "nXpmlg",
+    "ni",
+    "sw1",
+    "phase",
+    "array",
+    "srate",
     "qXdcf",
     "scXdcf",
     "ca1Xdcf",
@@ -90,7 +101,15 @@ pub(in super::super) fn supports(name: &str) -> bool {
             | "wpmlg1d"
             | "wpmlgxmx1d"
             | "wsam1d"
+            | "wpmlg2d"
     )
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) struct PmlgEvolution {
+    pub power: u32,
+    pub waveform: Decoupling,
+    pub mix: u64,
 }
 
 pub(in super::super) struct WindowedPhaseTrain {
@@ -137,7 +156,8 @@ impl WindowedPhaseTrain {
             |key: &str| number(key, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
         let tilted = name == "wdumbot1d";
         let sam = name == "wsam1d";
-        let pmlg = matches!(name, "wpmlg1d" | "wpmlgxmx1d");
+        let two_dimensional = name == "wpmlg2d";
+        let pmlg = matches!(name, "wpmlg1d" | "wpmlgxmx1d" | "wpmlg2d");
         let generated = name == "wdumbogen1d";
         let xmx = matches!(name, "wdumboxmx1d" | "wpmlgxmx1d");
         let two_prep = !tilted && !xmx && !sam;
@@ -172,7 +192,11 @@ impl WindowedPhaseTrain {
             [delay_ticks(time("pwXprep", 0.05e-6, 100e-6)?), 0]
         };
         let prep_power = level(if two_prep { "aXprep1" } else { "aXprep" })?;
-        let prep_phase = number(if two_prep { "phXprep1" } else { "phXprep" }, -360.0, 360.0)?;
+        let prep_phase = if two_dimensional {
+            0.0
+        } else {
+            number(if two_prep { "phXprep1" } else { "phXprep" }, -360.0, 360.0)?
+        };
         let (divisor, supercycle, phase_angles) = if sam {
             let q = number("qXwsam", 1.0, 512.0)?;
             ensure!(q.fract() == 0.0, "400-MR WSAM qXwsam must be an integer");
@@ -241,7 +265,9 @@ impl WindowedPhaseTrain {
                     .map(|angle| phase_word(angle + 180.0)),
             );
         }
-        let receiver_phases = if tilted {
+        let receiver_phases = if two_dimensional {
+            [0, 2, 1, 3]
+        } else if tilted {
             [2, 0, 2, 0]
         } else if pmlg || sam {
             [2, 0, 3, 1]
@@ -321,10 +347,63 @@ impl WindowedPhaseTrain {
         })
     }
 
+    pub(in super::super) fn pmlg_mix(&self, params: &Parameters, maximum: f64) -> Result<u64> {
+        let mix = params.number("tXmix").context("Missing 400-MR tXmix")?;
+        let rate = params.number("srate").context("Missing 400-MR srate")?;
+        ensure!(
+            (0.0..=80_000.0).contains(&rate),
+            "400-MR PMLG spin rate is out of range"
+        );
+        let mix = if params.is_pulse("tXmix") {
+            mix * 1e-6
+        } else {
+            mix
+        };
+        ensure!(
+            (0.0..=60.0).contains(&mix),
+            "400-MR PMLG mixing delay is out of range"
+        );
+        let mix = if rate > 500.0 {
+            (mix * rate + 0.5 + 1e-14).floor() / rate
+        } else {
+            mix
+        };
+        let max = delay_ticks(maximum);
+        let train = u64::from(self.count) * u64::from(self.steps_per_cycle) * self.step;
+        let active = 3 * self.prep.iter().sum::<u64>() + train + max;
+        let total = active - train
+            + self.recycle
+            + 320
+            + delay_ticks(mix)
+            + self.before
+            + self.after
+            + delay_ticks(params.number("at").context("Missing 400-MR at")?);
+        ensure!(
+            active <= total / 10,
+            "400-MR PMLG 2D exceeds the original 10% RF duty limit"
+        );
+        Ok(delay_ticks(mix))
+    }
+
     pub(in super::super) fn element(&self) -> Element {
+        self.build_element(None)
+    }
+
+    pub(in super::super) fn pmlg_element(
+        &self,
+        pulse: PmlgEvolution,
+        delay: f64,
+        second: bool,
+    ) -> Element {
+        self.build_element(Some((pulse, delay_ticks(delay), second)))
+    }
+
+    fn build_element(&self, evolution: Option<(PmlgEvolution, u64, bool)>) -> Element {
         let tilted = self.tilt.is_some();
         let two_prep = self.prep[1] > 0;
-        let [phase_register, zero_register, receiver, window, steps] = if tilted {
+        let [phase_register, zero_register, receiver, window, steps] = if evolution.is_some() {
+            [0, 0, 8, 7, 10]
+        } else if tilted {
             [49, 48, 2, 1, 20]
         } else if two_prep {
             [51, 50, 3, 2, 10]
@@ -397,32 +476,26 @@ impl WindowedPhaseTrain {
             setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
             initial_phase.push((QUARTER_TURN as usize, self.base_phase_scale));
         }
-        initial_phase.push((phase_register as usize, self.prep_phase));
         setup.extend(table(receiver, &self.receiver_phases));
-        setup.extend([
-            0xacd0_007f,
-            receiver,
-            CTSS,
-            13,
-            0xacd0_0065,
-            20,
-            26,
-            phase_register,
-            0xacd0_0067,
-            self.prep_phase,
-            phase_register,
-            0xacd0_0065,
-            20,
-            26,
-            zero_register,
-            0xacd0_0067,
-            0,
-            zero_register,
-        ]);
-        let mut events = vec![
-            Event::PhaseCode(setup),
-            fine_phase(phase_register),
-            Event::PhaseCode(table(0, &self.receiver_phases)),
+        setup.extend([0xacd0_007f, receiver, CTSS, 13]);
+        if evolution.is_none() {
+            initial_phase.push((phase_register as usize, self.prep_phase));
+            allocate(&mut setup, phase_register);
+            setup.extend([0xacd0_0067, self.prep_phase, phase_register]);
+            allocate(&mut setup, zero_register);
+            setup.extend([0xacd0_0067, 0, zero_register]);
+        }
+        let mut events = vec![Event::PhaseCode(setup)];
+        if evolution.is_none() {
+            events.push(fine_phase(phase_register));
+        }
+        let excitation = if evolution.is_some() {
+            [0; 4]
+        } else {
+            self.receiver_phases
+        };
+        events.extend([
+            Event::PhaseCode(table(0, &excitation)),
             phase(PHASE_TABLE, Some([0, CTSS])),
             Event::FinePower(self.prep_power),
             blank(0, false),
@@ -440,19 +513,51 @@ impl WindowedPhaseTrain {
                 on: false,
             },
             Event::Delay(160),
+        ]);
+        if let Some((evolution, delay, second)) = evolution {
+            events.extend([
+                prep_pulse(0, self.prep[0], Vec::new()),
+                prep_pulse(1, self.prep[1], table(1, &[1; 4])),
+                blank(0, false),
+                Event::PhaseCode(table(2, &[0; 4])),
+                phase(PHASE_TABLE, Some([2, CTSS])),
+                tx(true),
+                Event::FinePower(evolution.power),
+                Event::ProgramStart {
+                    channel: 0,
+                    waveform: evolution.waveform,
+                },
+                Event::Delay(delay),
+                Event::ProgramStop(0),
+                tx(false),
+                blank(0, false),
+                Event::FinePower(self.prep_power),
+                prep_pulse(4, self.prep[1], table(4, &[3; 4])),
+                prep_pulse(3, self.prep[0], table(3, &[if second { 3 } else { 0 }; 4])),
+                Event::Delay(evolution.mix),
+            ]);
+        }
+        events.extend([
             Event::StartAcquisition(400),
             Event::ReceiverGate {
                 on: false,
                 ticks: 0,
             },
             Event::Delay(self.before),
-            prep_pulse(0, self.prep[0], Vec::new()),
-        ];
-        if two_prep {
-            events.push(prep_pulse(1, self.prep[1], table(1, &[1; 4])));
+        ]);
+        if evolution.is_some() {
+            events.extend([
+                prep_pulse(5, self.prep[0], table(5, &self.receiver_phases)),
+                prep_pulse(6, self.prep[1], table(6, &[1; 4])),
+            ]);
+        } else {
+            events.push(prep_pulse(0, self.prep[0], Vec::new()));
+            if two_prep {
+                events.push(prep_pulse(1, self.prep[1], table(1, &[1; 4])));
+            }
+            events.push(fine_phase(zero_register));
         }
         events.extend([
-            fine_phase(zero_register),
             Event::Delay(self.after),
             blank(1, true),
             Event::PhaseCode(table(window, &[0; 4])),

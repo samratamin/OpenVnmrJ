@@ -49,6 +49,14 @@ mod inversion;
 #[path = "solids/multipulse.rs"]
 mod multipulse;
 pub(super) const DUMBO_PHASES: [f64; 64] = multipulse::DUMBO;
+
+pub(super) fn pmlg_evolution(
+    params: &Parameters,
+    patterns: &mut super::pattern::Patterns,
+) -> Result<(u32, super::pattern::Decoupling)> {
+    multipulse::Acquisition::read_on(params, multipulse::Method::Pmlg, "X")?.evolution(patterns)
+}
+
 #[path = "solids/qmas.rs"]
 mod qmas;
 use qmas::Sweeps as QuadrupolarSweeps;

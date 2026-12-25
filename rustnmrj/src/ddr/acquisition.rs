@@ -145,6 +145,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-wdumbogen1d.par", 1),
     ("400mr-wdumbogen1d-super.par", 1),
     ("400mr-wpmlg1d.par", 1),
+    ("400mr-wpmlg2d.par", 6),
+    ("400mr-wpmlg2d-offset.par", 6),
     ("400mr-wpmlgxmx1d.par", 1),
     ("400mr-wsam1d.par", 1),
     ("400mr-wsam1d-second.par", 1),
@@ -2246,6 +2248,18 @@ mod tests {
             }
             if matches!(fixture_name, "400mr-wiselgcp2d.par" | "400mr-lgcp2d.par") {
                 assert_eq!(dataset.params.number("d2acqret"), Some(0.000185));
+                assert_eq!(dataset.params.number("d2dwret"), Some(0.000083));
+            }
+            if matches!(
+                fixture_name,
+                "400mr-wpmlg2d.par" | "400mr-wpmlg2d-offset.par"
+            ) {
+                let duration = if fixture_name == "400mr-wpmlg2d.par" {
+                    0.000202
+                } else {
+                    0.000167
+                };
+                assert_eq!(dataset.params.number("d2acqret"), Some(duration));
                 assert_eq!(dataset.params.number("d2dwret"), Some(0.000083));
             }
             if fixture_name == "400mr-exsy-spinal.par" {

@@ -35,18 +35,22 @@ pub(super) struct Acquisition {
 
 impl Acquisition {
     pub(super) fn read(params: &Parameters, method: Method) -> Result<Self> {
+        Self::read_on(params, method, "H")
+    }
+
+    pub(super) fn read_on(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
         let suffix = match method {
             Method::Blew => "blew",
             Method::Dumbo => "dumbo",
             Method::Pmlg => "pmlg",
             Method::Pips => "pips",
         };
-        let get = |prefix, min, max| number(params, &format!("{prefix}H{suffix}"), min, max);
+        let get = |prefix, min, max| number(params, &format!("{prefix}{axis}{suffix}"), min, max);
         let level = get("a", 0.0, 4095.0)?;
         let gated = method == Method::Pips;
         let power = (level * (65535.0 / 4095.0)) as u32;
         let offset = get("of", -200_000.0, 200_000.0)?;
-        let width = if params.is_pulse(&format!("pwH{suffix}")) {
+        let width = if params.is_pulse(&format!("pw{axis}{suffix}")) {
             get("pw", 0.2, 10_000.0)? * 1e-6
         } else {
             get("pw", 0.2e-6, 0.01)?
@@ -150,6 +154,23 @@ impl Acquisition {
             power,
             gated,
         })
+    }
+
+    pub(super) fn evolution(
+        self,
+        patterns: &mut super::super::pattern::Patterns,
+    ) -> Result<(u32, super::super::pattern::Decoupling)> {
+        let waveform = self
+            .waveform
+            .context("Missing 400-MR PMLG evolution waveform")?;
+        let registered = patterns.generated_decoupling(
+            0,
+            "\0solid/pmlgX".into(),
+            ramp::STEP_TICKS,
+            waveform.states,
+            waveform.words,
+        )?;
+        Ok((self.power, registered))
     }
 
     pub(super) fn enabled(&self) -> bool {

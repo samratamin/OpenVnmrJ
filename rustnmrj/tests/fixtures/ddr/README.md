@@ -309,3 +309,6 @@ capacity reply and requires the host to retry the query before download.
 - The three interrupted refocusing cases compare the saved RF2 pause,
   restart, and final stop with programmed, continuous-wave, and zero
   power decoupling.
+- The two windowed PMLG 2D cases compare all six States records and
+  their F1 waveforms with the original, including negative winding,
+  a saved transmitter offset, and zero initial evolution.

@@ -318,6 +318,8 @@ in the new acquisition's parameter copy.
   `wdumboxmx1d`, `wdumbogen1d`, `wpmlg1d`, and `wpmlgxmx1d` preserve
   the saved Fourier coefficients, phase-ramp direction, and optional
   phase supercycles used in windowed detection.
+  `wpmlg2d` also preserves the F1 PMLG waveform, States phase pairing,
+  and rotor-rounded mixing delay, then uses F2 windowed PMLG readout.
   `wsam1d` uses the saved SAM rotor-cycle count and RF level to
   generate the phase and amplitude tables inside the receiver loop.
   `tancpxidref` applies interrupted decoupling around the saved
