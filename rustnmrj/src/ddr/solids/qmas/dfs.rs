@@ -14,14 +14,14 @@ const STATE_SECONDS: f64 = STATE_TICKS as f64 * TICK;
 const PHASE_GRID: f64 = 360.0 / 65_536.0;
 const AMPLITUDE_CHANGE: f64 = 0.87 * 1023.0 / 1024.0;
 
-pub(super) struct Sweep {
+pub(in super::super) struct Sweep {
     pub width: u32,
     pub power: u32,
     pub words: Vec<u32>,
 }
 
 impl Sweep {
-    pub(super) fn read(params: &Parameters, suffix: &str) -> Result<Self> {
+    pub(in super::super) fn read(params: &Parameters, suffix: &str) -> Result<Self> {
         let width = duration(params, &format!("pwX{suffix}"), STATE_SECONDS, 0.05)?;
         let states = round(width, STATE_SECONDS) as u32;
         ensure!(
@@ -109,6 +109,10 @@ impl Sweep {
             power,
             words,
         })
+    }
+
+    pub(in super::super) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
+        (STATE_TICKS, self.width / STATE_TICKS, self.words)
     }
 
     pub(super) fn record(&self, id: u32) -> super::super::Record {

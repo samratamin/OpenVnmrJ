@@ -221,6 +221,9 @@ in the new acquisition's parameter copy.
   of retunes during a programmed decoupling interval.
   Custom `getfslg` with `fslgH` or `fslgX` and default generation
   arguments uses native FSLG waveforms through `_mpseqon` and `_mpseqoff`.
+  Custom `getdfspulse` and `getsfspulse` generate `dfsX`, `dfspX`, and
+  `sfsX` sweeps for `_shape` on either RF channel. The supported form
+  uses default generation arguments and default gating presets.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

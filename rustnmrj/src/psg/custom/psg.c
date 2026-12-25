@@ -8,6 +8,7 @@
 #include "solidelements.h"
 #include "solidcontact.h"
 #include "solidmpseqs.h"
+#include "solidpulses.h"
 #include "string.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
@@ -36,6 +37,7 @@ HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90
                                     double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
 HOST("fslg_start") void psg_fslg_start(int channel, int axis);
+HOST("sweep_start") void psg_sweep_start(int channel, const char *name);
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
@@ -779,6 +781,96 @@ void _mpseqon(MPSEQ seq, codeint phase)
 void _mpseqoff(MPSEQ seq)
 {
     int channel = mpseq_channel(&seq);
+    psg_program_stop(channel);
+    if (channel == 0) {
+        xmtroff();
+        obsunblank();
+    } else {
+        decoff();
+        decunblank();
+    }
+}
+
+static SHAPE read_sweep(const char *name, double phase, double remainder,
+                        int record, int calculate, const char *suffix)
+{
+    if (phase != 0.0 || remainder != 0.0 || record || calculate != 1)
+        psg_abort("400-MR frequency sweeps need default generation arguments");
+
+    char channel[9] = "chX";
+    char width[9] = "pwX";
+    char amplitude[9] = "aX";
+    char offset[9] = "ofX";
+    char start[9] = "of1X";
+    char end[9] = "of2X";
+    strcpy(channel + 3, suffix);
+    strcpy(width + 3, suffix);
+    strcpy(amplitude + 2, suffix);
+    strcpy(offset + 3, suffix);
+    strcpy(start + 4, suffix);
+    strcpy(end + 4, suffix);
+
+    SHAPE sweep = {0};
+    strcpy(sweep.pars.seqName, name);
+    char selected[MAXSTR];
+    getstr(channel, selected);
+    if (strcmp(selected, "obs") && strcmp(selected, "dec"))
+        psg_abort("400-MR frequency sweeps need a saved obs or dec channel");
+    strcpy(sweep.pars.ch, selected);
+    sweep.pars.n90 = 16;
+    sweep.pars.nelem = 1;
+    double duration = getval(width);
+    if (!(duration >= 0.2e-6 && duration <= 0.05))
+        psg_abort("400-MR frequency sweep width is outside 0.2 microseconds–50 milliseconds");
+    sweep.pars.t = roundoff(duration, 16.0 * 12.5e-9);
+    sweep.pars.a = getval(amplitude);
+    sweep.pars.of = getval(offset);
+    sweep.pars.dp[0] = getval(start);
+    sweep.pars.dp[1] = (getval(end) - sweep.pars.dp[0]) / sweep.pars.t;
+    return sweep;
+}
+
+SHAPE getdfspulse(const char *name, double phase, double remainder, int record, int calculate)
+{
+    if (!strcmp(name, "dfsX"))
+        return read_sweep(name, phase, remainder, record, calculate, "dfs");
+    if (!strcmp(name, "dfspX"))
+        return read_sweep(name, phase, remainder, record, calculate, "dfsp");
+    psg_abort("400-MR getdfspulse needs dfsX or dfspX");
+    return (SHAPE){0};
+}
+
+SHAPE getsfspulse(const char *name, double phase, double remainder, int record, int calculate)
+{
+    if (strcmp(name, "sfsX"))
+        psg_abort("400-MR getsfspulse needs sfsX");
+    return read_sweep(name, phase, remainder, record, calculate, "sfs");
+}
+
+void _shape(SHAPE sweep, codeint phase)
+{
+    if (sweep.pars.preset1 || sweep.pars.preset2)
+        psg_abort("400-MR frequency sweep playback needs default gating presets");
+
+    int channel;
+    if (!strcmp(sweep.pars.ch, "obs")) {
+        channel = 0;
+        obsunblank();
+        txphase(phase);
+        xmtron();
+        obspwrf(sweep.pars.a);
+    } else if (!strcmp(sweep.pars.ch, "dec")) {
+        channel = 1;
+        decunblank();
+        decphase(phase);
+        decon();
+        decpwrf(sweep.pars.a);
+    } else {
+        psg_abort("400-MR frequency sweeps need obs or dec");
+        return;
+    }
+    psg_sweep_start(channel, sweep.pars.seqName);
+    delay(sweep.pars.t);
     psg_program_stop(channel);
     if (channel == 0) {
         xmtroff();

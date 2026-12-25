@@ -1276,6 +1276,7 @@ impl Custom {
                         custom::Event::Status { .. }
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::FslgStart { .. }
+                            | custom::Event::SweepStart { .. }
                             | custom::Event::ProgramStop(_)
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
@@ -1720,6 +1721,22 @@ impl Custom {
                     let waveform = patterns.generated_decoupling(
                         channel,
                         format!("\0solid/fslg{axis}"),
+                        state_ticks,
+                        states,
+                        words,
+                    )?;
+                    programmed[channel] = true;
+                    events.push(Event::ProgramStart { channel, waveform });
+                }
+                custom::Event::SweepStart { channel, suffix } => {
+                    ensure!(
+                        !programmed[channel] && (channel != 0 || !receiver_on),
+                        "400-MR frequency sweep requires an available RF channel and rcvroff on RF1"
+                    );
+                    let (state_ticks, states, words) = solids::sweep_waveform(params, suffix)?;
+                    let waveform = patterns.generated_decoupling(
+                        channel,
+                        format!("\0solid/{suffix}"),
                         state_ticks,
                         states,
                         words,

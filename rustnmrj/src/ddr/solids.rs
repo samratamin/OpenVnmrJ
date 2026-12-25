@@ -27,6 +27,10 @@ pub(super) fn is_gradient_experiment(name: &str) -> bool {
 #[path = "solids/spin.rs"]
 mod spin;
 pub(super) use decoupling::Decoupler;
+
+pub(super) fn sweep_waveform(params: &Parameters, suffix: &str) -> Result<(u32, u32, Vec<u32>)> {
+    Ok(qmas::Sweep::read(params, suffix)?.into_waveform())
+}
 pub(super) use spin::rotary_duration;
 #[path = "solids/depth.rs"]
 mod depth;

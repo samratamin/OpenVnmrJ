@@ -25,6 +25,7 @@ const STRING_HEADER: &str = include_str!("string.h");
 const CONTACT_HEADER: &str = include_str!("solidcontact.h");
 const DSEQ_HEADER: &str = include_str!("soliddseq.h");
 const MPSEQ_HEADER: &str = include_str!("solidmpseqs.h");
+const SOLID_PULSES_HEADER: &str = include_str!("solidpulses.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
 const ELEMENTS_HEADER: &str = include_str!("solidelements.h");
 const RUNTIME: &str = include_str!("psg.c");
@@ -102,6 +103,7 @@ impl Compiler {
         fs::write(work.join("solidstandard.h"), SOLID_HEADER)?;
         fs::write(work.join("soliddseq.h"), DSEQ_HEADER)?;
         fs::write(work.join("solidmpseqs.h"), MPSEQ_HEADER)?;
+        fs::write(work.join("solidpulses.h"), SOLID_PULSES_HEADER)?;
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("solidelements.h"), ELEMENTS_HEADER)?;
         fs::write(work.join("solidcontact.h"), CONTACT_HEADER)?;
@@ -270,6 +272,7 @@ impl Program {
         linker.func_wrap("psg", "vdelay", variable_delay)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "fslg_start", fslg_start)?;
+        linker.func_wrap("psg", "sweep_start", sweep_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
         linker.func_wrap("psg", "contact", contact)?;
         linker.func_wrap("psg", "solid_dseq_on", solid_dseq_on)?;
@@ -978,6 +981,20 @@ fn fslg_start(mut caller: Caller<'_, State<'_>>, channel: i32, axis: i32) -> Res
         _ => return Err(Error::new("400-MR C PSG supports fslgH and fslgX")),
     };
     caller.data_mut().emit(Event::FslgStart { channel, axis })
+}
+
+fn sweep_start(mut caller: Caller<'_, State<'_>>, channel: i32, name: i32) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    let name = read_string(&caller, name)?;
+    let suffix = match name.as_str() {
+        "dfsX" => "dfs",
+        "dfspX" => "dfsp",
+        "sfsX" => "sfs",
+        _ => return Err(Error::new("400-MR C PSG sweep needs dfsX, dfspX or sfsX")),
+    };
+    caller
+        .data_mut()
+        .emit(Event::SweepStart { channel, suffix })
 }
 
 fn program_start(
