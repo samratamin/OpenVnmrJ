@@ -1801,13 +1801,31 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostineptdec.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostineptdec-refocused.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthmqc.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostineptdec.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostineptdec-refocused.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosttoss.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hosttoss.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg-off.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept-refocused.par"),
@@ -1913,8 +1931,12 @@ mod tests {
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
                             | "400mr-hostcpmg.par"
+                            | "400mr-hosttoss.par"
+                            | "400mr-hosttoss-five.par"
                             | "400mr-hostcpmg-off.par"
                             | "400mr-hostinept.par"
+                            | "400mr-hostineptdec.par"
+                            | "400mr-hostineptdec-refocused.par"
                             | "400mr-hosthmqc.par"
                             | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
@@ -1978,8 +2000,12 @@ mod tests {
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
                     | "400mr-hostcpmg.par"
+                    | "400mr-hosttoss.par"
+                    | "400mr-hosttoss-five.par"
                     | "400mr-hostcpmg-off.par"
                     | "400mr-hostinept.par"
+                    | "400mr-hostineptdec.par"
+                    | "400mr-hostineptdec-refocused.par"
                     | "400mr-hosthmqc.par"
                     | "400mr-hosthmqc-states.par"
                     | "400mr-hostinept-refocused.par"

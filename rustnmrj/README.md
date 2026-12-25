@@ -230,11 +230,14 @@ in the new acquisition's parameter copy.
   Custom `getmpdec` supports `hdec1H`, `hdec2H`, and `hdec3H` with
   saved FSLG, PMLG, SAM, TPPM, or SPINAL settings.
   `getinept` and the INEPT playback functions preserve the centered
-  two-channel transfers, optional refocusing, and homonuclear decoupling.
+  two-channel transfers, optional refocusing, and homonuclear decoupling
+  with or without the short magic-angle pulses.
   `gethmqc` and `_hmqc` preserve the two-channel HMQC transfer for
   1D and paired States 2D experiments.
   `getcpmg` and `_cpmg` use the DDR ADC clock for windowed observe-channel
   CPMG acquisition, with saved echo timing and decoupling settings.
+  `gettoss4` and `gettoss5` preserve rotor-timed sideband suppression,
+  including the TOSS5 fine-phase tables.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

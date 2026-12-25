@@ -1277,6 +1277,20 @@ void _ineptref(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
     inept_transfer(gp, phases, 1, 0, 0);
 }
 
+void _ineptdec(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+               MPDEC first, codeint dec_phase)
+{
+    _ineptdec2(gp, ph1, ph2, ph3, ph4, first, dec_phase, 0.0);
+}
+
+void _ineptrefdec(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
+                  codeint ph5, codeint ph6, MPDEC first, codeint first_phase,
+                  MPDEC second, codeint second_phase)
+{
+    _ineptrefdec2(gp, ph1, ph2, ph3, ph4, ph5, ph6, first, first_phase,
+                  second, second_phase, 0.0, 0.0);
+}
+
 void _ineptdec2(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
                 MPDEC first, codeint dec_phase, double short_width)
 {
@@ -1406,3 +1420,81 @@ void _cpmg(WMPA train, codeint phase)
         endloop(train.vcount);
     }
 }
+
+static WMPA toss_train(const char *name, int five)
+{
+    if (strcmp(name, "tossX"))
+        psg_abort("400-MR TOSS requires tossX");
+    WMPA train = {0};
+    strcpy(train.seqName, name);
+    char channel[MAXSTR];
+    getstr("chXtoss", channel);
+    if (strcmp(channel, "obs") && strcmp(channel, "dec"))
+        psg_abort("400-MR TOSS channel must be obs or dec");
+    strcpy(train.ch, channel);
+    train.a = getval("aXtoss");
+    train.pw = getval("pwXtoss");
+    double rate = getval("srate");
+    if (!(rate >= 500.0) || !(train.pw >= 0.05e-6 && train.pw <= 100e-6))
+        psg_abort("400-MR TOSS needs at least 500 Hz spinning and a bounded refocusing pulse");
+    train.rtau = 1.0 / rate;
+    train.apdelay = 0.5e-6;
+    train.vphase = setvvarname();
+    train.vstep = setvvarname();
+    train.istep = setvvarname();
+    initval(0.0, train.istep);
+    if (five) {
+        int quadrants[] = {0, 0, 0, 0, 0};
+        int phase_a[11], phase_b[11];
+        const double fine_steps = 65536.0;
+        train.tstep = settablename(5, quadrants);
+        for (int i = 0; i < 11; ++i) {
+            phase_a[i] = (int)roundcycle(-5.0 * i * fine_steps / 11.0, 1.0, fine_steps);
+            phase_b[i] = (int)roundcycle(-6.0 * i * fine_steps / 11.0, 1.0, fine_steps);
+        }
+        train.ta = settablename(11, phase_a);
+        train.tb = settablename(11, phase_b);
+    } else {
+        int quadrants[] = {0, 1, 0, 1};
+        train.tstep = settablename(4, quadrants);
+    }
+    return train;
+}
+
+WMPA gettoss4(const char *name) { return toss_train(name, 0); }
+WMPA gettoss5(const char *name) { return toss_train(name, 1); }
+
+static void toss_play(WMPA train, codeint phase, int five)
+{
+    const double four_delays[] = {0.1226, 0.0773, 0.2236, 1.0433};
+    const double five_delays[] = {0.2029, 0.1229, 0.1742, 0.1742, 0.1229};
+    const double *fractions = five ? five_delays : four_delays;
+    int channel = transfer_channel(train.ch);
+    getelem(phase, ct, train.vphase);
+    transfer_power(channel, train.a);
+    transfer_unblank(channel);
+    for (int i = 0; i < (five ? 5 : 4); ++i) {
+        getelem(train.tstep, train.istep, train.vstep);
+        incr(train.istep);
+        add(train.vphase, train.vstep, train.vstep);
+        if (five) {
+            codeint fine = i % 2 == 0 ? train.ta : train.tb;
+            if (channel == 0)
+                xmtrphase(fine);
+            else
+                dcplrphase(fine);
+        }
+        transfer_phase(channel, train.vstep);
+        double gap = fractions[i] * train.rtau - train.pw;
+        if (i == 0)
+            gap = fractions[i] * train.rtau - train.pw / 2.0 - (five ? 0.0 : train.apdelay);
+        delay(gap);
+        psg_transmit_gate(channel, 1);
+        delay(train.pw);
+        psg_transmit_gate(channel, 0);
+    }
+    delay((five ? 0.2029 : 0.774) * train.rtau - train.pw / 2.0);
+}
+
+void _toss4(WMPA train, codeint phase) { toss_play(train, phase, 0); }
+void _toss5(WMPA train, codeint phase) { toss_play(train, phase, 1); }
