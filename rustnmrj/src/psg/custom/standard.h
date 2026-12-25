@@ -42,6 +42,7 @@ int var_active(const char *name, int tree);
 int S_getarray(const char *name, double *values, int bytes);
 #define getarray(name, values) S_getarray((name), (values), sizeof(values))
 void getstr(const char *name, char result[MAXSTR]);
+int isarry(char *parameter);
 int getflag(const char *name);
 void settable(codeint table, int count, const int *values);
 int loadtable(const char *name);

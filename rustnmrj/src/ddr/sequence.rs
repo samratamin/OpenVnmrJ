@@ -836,7 +836,7 @@ impl Sequence {
                 | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "qcpmgsh1d"
                 | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest"
                 | "masapt1d" | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
-                | "tancpxref" | "seac71d",
+                | "tancpxref" | "seac71d" | "dcptan",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)
@@ -966,7 +966,7 @@ impl Sequence {
                 )
             }
             Some(
-                name @ ("dcp2tan3drad" | "dcptan" | "dcptan3drad" | "dcptan3dspc5" | "fsredor"
+                name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5" | "fsredor"
                 | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp" | "ineptxytancp"
                 | "jmasnca2d" | "jmasnco2d" | "redor1onepul" | "redor1tancp"
                 | "redor2onepul" | "redor2tancp"),

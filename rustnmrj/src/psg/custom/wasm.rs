@@ -259,6 +259,7 @@ impl Program {
             },
         )?;
         linker.func_wrap("psg", "text", string)?;
+        linker.func_wrap("psg", "arrayed", arrayed)?;
         linker.func_wrap("psg", "parameter_active", parameter_active)?;
         linker.func_wrap("psg", "parameter_array", parameter_array)?;
         linker.func_wrap("psg", "pbox_header", pbox_header)?;
@@ -815,6 +816,53 @@ fn string(mut caller: Caller<'_, State<'_>>, name: i32, destination: i32) -> Res
     memory
         .write(&mut caller, destination as u32 as usize, &result)
         .map_err(|error| Error::new(error.to_string()))
+}
+
+fn arrayed(caller: Caller<'_, State<'_>>, parameter: i32) -> Result<i32, Error> {
+    let parameter = read_string(&caller, parameter)?;
+    let array = caller.data().params.text("array").unwrap_or_default();
+    Ok(i32::from(pbox_array_contains(
+        array.as_bytes(),
+        parameter.as_bytes(),
+    )))
+}
+
+fn pbox_array_contains(array: &[u8], parameter: &[u8]) -> bool {
+    // Pbox_psg.c isarry reads CURRENT through the legacy 256-byte buffer.
+    let array = &array[..array.len().min(255)];
+    let mut remaining = match array {
+        [b'(', middle @ .., _] => middle,
+        [b'('] => return false,
+        other => other,
+    };
+    while !remaining.is_empty() {
+        let matched = remaining
+            .iter()
+            .zip(parameter)
+            .take_while(|(value, search)| value == search)
+            .count();
+        remaining = &remaining[matched..];
+        if matched == parameter.len() && remaining.first().is_none_or(|byte| *byte == b',') {
+            return true;
+        }
+        let Some(comma) = remaining.iter().position(|byte| *byte == b',') else {
+            break;
+        };
+        remaining = &remaining[comma + 1..];
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn pbox_array_membership_uses_the_legacy_text_limit() {
+    let mut array = vec![b'a'; 252];
+    array.extend(b",pw,tail");
+    assert!(pbox_array_contains(&array, b"pw"));
+    assert!(!pbox_array_contains(&array, b"tail"));
+    assert!(!pbox_array_contains(b"d1,(pw,p1)", b"pw"));
+    assert!(pbox_array_contains(b"(pw,p1)", b"p1"));
+    assert!(pbox_array_contains(b"d1,pw", b"d1,pw"));
 }
 
 fn parameter_active(caller: Caller<'_, State<'_>>, name: i32, tree: i32) -> Result<i32, Error> {

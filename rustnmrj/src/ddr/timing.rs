@@ -2639,33 +2639,28 @@ mod tests {
         assert!(text.contains(&path.display().to_string()), "{text}");
         assert!(text.contains("numrfch=3 and numrcvrs=2"), "{text}");
 
-        let procpar = std::fs::read(&procpar).unwrap();
-        for (name, two_receivers) in [("dcptan", false), ("onepulxyr", true)] {
-            let bytes = super::apply_scalar_overrides(
-                procpar.clone(),
-                &BTreeMap::new(),
-                Some(("seqfil", name)),
-            )
-            .unwrap();
-            let candidate = site.path().join("procpar");
-            std::fs::write(&candidate, bytes).unwrap();
+        for (experiment, diagnostic) in [
+            ("400mr-rf3-dcptan-tppm.par", "three-transmitter"),
+            (
+                "400mr-dual-onepulxyr.par",
+                "simultaneous acquisition with two receivers",
+            ),
+        ] {
+            let source = fixture(experiment).join("procpar");
             let error = Program::from_mr_site(
-                &candidate,
+                &source,
                 &fixture(""),
                 &fixture("global"),
                 &BTreeMap::new(),
                 None,
             )
             .err()
-            .expect("a stock RF3 experiment cannot acquire with two transmitters");
+            .expect("an RF3 experiment cannot acquire with two transmitters");
             let text = format!("{error:#}");
+            let sequence = Parameters::open(&source).unwrap();
             assert!(
-                text.contains(name) && text.contains("third RF transmitter"),
+                text.contains(sequence.text("seqfil").unwrap()) && text.contains(diagnostic),
                 "{text}"
-            );
-            assert_eq!(
-                text.contains("simultaneous acquisition with two receivers"),
-                two_receivers
             );
         }
     }

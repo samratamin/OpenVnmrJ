@@ -62,10 +62,13 @@ impl Startup {
             .with_context(|| format!("Read the 400-MR conpar at {}", conpar.display()))?;
 
         let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
-        let trapdor = params.text("seqfil") == Some("trapdorycpx");
+        let requires_third_channel = matches!(
+            params.text("seqfil"),
+            Some("trapdorycpx" | "decorcptan2d" | "dcptan")
+        );
         let third_channel_solids = matches!(
             params.text("seqfil"),
-            Some("trapdorycpx" | "onepuldec2" | "tancpxdec2" | "decorcptan2d")
+            Some("trapdorycpx" | "onepuldec2" | "tancpxdec2" | "decorcptan2d" | "dcptan")
         );
         let mapping = (params.text("tn"), params.text("dn"));
         let third = rf == Some(3.0)
@@ -88,7 +91,7 @@ impl Startup {
             display_setting(receivers)
         );
         ensure!(
-            !(trapdor || params.text("seqfil") == Some("decorcptan2d")) || third,
+            !requires_third_channel || third,
             "{} requires the three-transmitter RF1 C13 / RF2 H1 / RF3 N15 400-MR profile",
             params.text("seqfil").unwrap_or_default()
         );

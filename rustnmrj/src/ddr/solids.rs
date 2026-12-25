@@ -20,6 +20,8 @@ mod coherent_train;
 pub(super) use coherent_train::Train as CoherentTrain;
 #[path = "solids/codex.rs"]
 mod codex;
+#[path = "solids/dcptan.rs"]
+mod dcptan;
 #[path = "solids/decorcptan2d.rs"]
 mod decorcptan2d;
 #[path = "solids/decoupling.rs"]
@@ -441,6 +443,7 @@ pub(super) struct Onepul {
     decoupling: AcquisitionDecoupling,
     third_decoupling: Option<AcquisitionDecoupling>,
     decor: Option<decorcptan2d::Decor>,
+    double_contact: Option<dcptan::DoubleContact>,
     spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
@@ -837,6 +840,9 @@ impl Onepul {
             trapdor.is_none() || matches!(params.text("Hseq"), Some("tppm" | "spinal")),
             "400-MR trapdorycpx supports RF2 TPPM or SPINAL decoupling"
         );
+        let double_contact = (sequence == Some("dcptan"))
+            .then(|| dcptan::DoubleContact::read(params))
+            .transpose()?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
         let tuning = sequence
             .filter(|name| TUNING_NAMES.contains(name))
@@ -948,6 +954,7 @@ impl Onepul {
             || rotational_resonance.is_some()
             || masapt.is_some()
             || trapdor.is_some()
+            || double_contact.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -1014,6 +1021,8 @@ impl Onepul {
             || shaped_two.is_some()
         {
             (0, 0.0)
+        } else if let Some(contact) = &double_contact {
+            (contact.x_yx, 0.0)
         } else if decor.is_some() {
             (power("aXyx")?, 0.0)
         } else if cross_polarization {
@@ -1053,6 +1062,9 @@ impl Onepul {
         if let Some(trapdor) = &trapdor {
             tx += trapdor.duty_ticks() as f64 / super::CLOCK;
             off += trapdor.recovery as f64 / super::CLOCK;
+        }
+        if let Some(contact) = &double_contact {
+            tx += contact.duty_seconds;
         }
         if let Some(tuning) = &tuning {
             tx += tuning.seconds();
@@ -1658,6 +1670,7 @@ impl Onepul {
             decoupling,
             third_decoupling,
             decor,
+            double_contact,
             spin,
             receiver_delay: delay_ticks(receiver_delay),
             acquisition_delay: delay_ticks(acquisition_delay),
@@ -1736,6 +1749,7 @@ impl Onepul {
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self.double_contact.is_some()
             || self.detected_hetcor.is_some()
             || self
                 .shaped_refocused
@@ -1753,6 +1767,7 @@ impl Onepul {
 
     pub(super) fn uses_third_transmitter(&self) -> bool {
         self.trapdor.is_some()
+            || self.double_contact.is_some()
             || self.decor.is_some()
             || self
                 .third_decoupling
@@ -1775,6 +1790,23 @@ impl Onepul {
                     trapdor.proton_ticks() + contact.ticks + h_acq.1,
                 ),
                 (trapdor.third_fine, trapdor.evolution),
+            ]);
+        }
+        if let Some(contact) = &self.double_contact {
+            return Some([
+                (self.observe_power, contact.yx_ticks),
+                (
+                    contact
+                        .h_excitation
+                        .max(contact.h_hy)
+                        .max(contact.h_yx)
+                        .max(h_acq.0),
+                    contact.h_width + contact.hy_ticks + contact.yx_ticks + h_acq.1,
+                ),
+                (
+                    contact.y_excitation.max(contact.y_hy).max(contact.y_yx),
+                    contact.y_width + contact.hy_ticks + contact.yx_ticks,
+                ),
             ]);
         }
         let y_acq = self
@@ -1913,6 +1945,10 @@ impl Onepul {
                 .trapdor
                 .as_ref()
                 .map_or(0, |trapdor| trapdor.duty_ticks() + trapdor.recovery)
+            + self
+                .double_contact
+                .as_ref()
+                .map_or(0, dcptan::DoubleContact::preparation_ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
             + self.hetcor.as_ref().map_or(0, hetcor::Hetcor::extra_ticks)
             + self.inad.as_ref().map_or(0, inad::Inad::ticks)
@@ -2417,6 +2453,11 @@ impl Onepul {
         }
         if let (Some(trapdor), Some(contact)) = (&self.trapdor, &self.contact) {
             trapdor.emit(self, contact, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(contact) = &self.double_contact {
+            contact.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

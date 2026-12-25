@@ -184,6 +184,11 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-tancpxdec2-y-cw.par", 1),
     ("400mr-rf3-decorcptan2d-dual.par", 4),
     ("400mr-rf3-decorcptan2d-y-off.par", 4),
+    ("400mr-rf3-dcptan-tppm.par", 1),
+    ("400mr-rf3-dcptan-cw.par", 1),
+    ("400mr-rf3-dcptan-off.par", 1),
+    ("400mr-rf3-dcptan-zero.par", 1),
+    ("400mr-rf3-dcptan-spinal.par", 1),
     ("400mr-tancp2drad.par", 6),
     ("400mr-tancp2drad-ramp.par", 6),
     ("400mr-jmascaco2d.par", 6),
@@ -2258,6 +2263,18 @@ mod tests {
     }
 
     #[test]
+    fn pbox_isarry_matches_original_array_token_boundaries() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for array in ["empty", "single", "leading-group", "inner-group"] {
+            eprintln!("Original Pbox array spelling: {array}");
+            compare_native_dds_records(&fixtures, &format!("400mr-isarry-{array}.par"), &fixtures);
+        }
+    }
+
+    #[test]
     fn forced_real_time_registers_and_legacy_pulse_names_match_nvpsg() {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;
@@ -2384,6 +2401,37 @@ mod tests {
     #[test]
     fn compares_the_passive_rf3_startup_with_original_nvpsg() {
         compare_rf3_records("400mr-rf3-passive.par");
+    }
+
+    #[test]
+    fn compares_dcptan_with_original_nvpsg() {
+        for case in ["tppm", "cw", "off", "zero", "spinal"] {
+            eprintln!("Two-contact reference {case}");
+            compare_rf3_records(&format!("400mr-rf3-dcptan-{case}.par"));
+        }
+    }
+
+    #[test]
+    fn dcptan_rejects_overpower_and_unsafe_contact_duty_before_download() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let reference = fixtures.join("400mr-rf3-dcptan-tppm.par/procpar");
+        for (parameter, value, diagnostic) in [
+            ("aYyx", 4096.0, "fine power aYyx"),
+            ("d1", 0.002, "duty"),
+            ("ofHY", 100.0, "constant on-carrier HY and YX contacts"),
+        ] {
+            let error = Program::from_mr_site(
+                &reference,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::from([(parameter.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("Unsafe double contact must fail preflight");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
     }
 
     #[test]

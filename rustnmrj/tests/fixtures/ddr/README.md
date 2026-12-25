@@ -483,3 +483,9 @@ adiabatic HMBC, gradient HMQC, and six solid-state sequences. Original records
 exercise paired phases, hard and shaped RF, TOSS, spin-echo timing, and
 saved mixing delays. The RTPS scenarios compare every controller record,
 return the expected number of FIDs, and confirm the firmware abort.
+
+
+The five `400mr-rf3-dcptan-*.par` captures compare the stock constant HY
+and YX contacts, including RF2 CW during YX transfer, TPPM or SPINAL
+acquisition, disabled acquisition decoupling and zero RF1 fine power.
+Each case runs through the simulator for completion and acknowledged abort.

@@ -405,6 +405,10 @@ in the new acquisition's parameter copy.
   receiver windows and refocusing pulses. The compiler checks the total
   saved sample count and the receiver gate at each loop boundary. The saved
   `np` and `sw` still determine the required samples and dwell.
+  The three-transmitter 400-MR site also compiles `dcptan` with constant
+  on-carrier HY and YX contacts, preserving the saved RF2 CW irradiation
+  during YX transfer and the selected acquisition decoupling.
+
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences
@@ -602,7 +606,7 @@ console ID when generating and validating controller records.
 Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
 or `--inspect-ddr-site` to compile offline. The commands default to console
 IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
-The 400-MR VARDDS compiler has original NVPSG reference fixtures for 144
+The 400-MR VARDDS compiler has original NVPSG reference fixtures for 145
 of the 162 stock Solidspack sequence names across two tested RF topologies.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
@@ -627,7 +631,7 @@ RF3-to-RF1 contact, and independently timed H and Y decoupling. The original
 NVPSG captures cover simultaneous programmed decouplers and one inactive
 channel. The preflight checks RF3 even when RF2 decoupling is off.
 
-Eighteen stock RF3 sequences still need a compiler path, including
+Seventeen stock RF3 sequences still need a compiler path, including
 `hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr` with two receivers.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.

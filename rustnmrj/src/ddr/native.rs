@@ -103,15 +103,21 @@ impl Program {
             bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
         }
-        if params.text("seqfil") == Some("trapdorycpx") {
+        if matches!(params.text("seqfil"), Some("trapdorycpx" | "dcptan")) {
             // The stock sequence sets these before copying acquisition parameters
             // to PROCESSED. The archive must identify the channels actually used.
-            for (name, channel) in [
-                ("frHX", "dec"),
-                ("toHX", "obs"),
-                ("chHtppm", "dec"),
-                ("chHspinal", "dec"),
-            ] {
+            let mut channels = vec![("chHtppm", "dec"), ("chHspinal", "dec")];
+            if params.text("seqfil") == Some("dcptan") {
+                channels.extend([
+                    ("frHY", "dec"),
+                    ("toHY", "dec2"),
+                    ("frYX", "dec2"),
+                    ("toYX", "obs"),
+                ]);
+            } else {
+                channels.extend([("frHX", "dec"), ("toHX", "obs")]);
+            }
+            for (name, channel) in channels {
                 if params.text(name) != Some(channel) {
                     bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
                 }

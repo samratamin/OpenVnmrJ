@@ -21,6 +21,7 @@ HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double
 HOST("number") double psg_number(const char *name, int required);
 HOST("element") int psg_element(int part);
 HOST("text") void psg_text(const char *name, char *result);
+HOST("arrayed") int psg_arrayed(const char *parameter);
 HOST("parameter_active") int psg_parameter_active(const char *name, int tree);
 HOST("parameter_array") int psg_parameter_array(const char *name, double *values, int bytes);
 HOST("table") void psg_table(codeint table, int count, const int *values);
@@ -280,6 +281,8 @@ size_t strlen(const char *text)
         ++length;
     return length;
 }
+
+int isarry(char *parameter) { return psg_arrayed(parameter); }
 
 int strcmp(const char *first, const char *second)
 {
