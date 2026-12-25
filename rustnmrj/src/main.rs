@@ -1,3 +1,4 @@
+mod appdirs;
 mod archive;
 mod console;
 mod contour;
@@ -343,6 +344,7 @@ struct Processed2d {
 struct App {
     workspace: WorkspaceUi,
     profile: Profile,
+    user_directory: Option<PathBuf>,
     draft: Profile,
     report: Report,
     last_error: Option<String>,
@@ -415,6 +417,7 @@ impl App {
             },
             draft: profile.clone(),
             profile,
+            user_directory: appdirs::user_directory(),
             last_error: None,
             notice: None,
             loaded: None,
@@ -1326,24 +1329,23 @@ impl App {
             match native::parse(line) {
                 Ok(command) => self.execute_command(command),
                 Err(_) => {
-                    let mut directories = Vec::new();
-                    if let Some(home) = directories::UserDirs::new() {
-                        directories.push(home.home_dir().join("vnmrsys/maclib"));
-                    }
-                    if let Some(data) = &self.loaded
-                        && let Some(parent) = data.dataset.directory.parent()
-                    {
-                        directories.insert(0, parent.join("maclib"));
-                    }
-                    directories.push(self.profile.runtime.join("maclib"));
-                    directories
-                        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/maclib"));
-                    self.macro_task = Some(macro_task::ScriptTask::start(
-                        line,
-                        directories,
-                        self.ui_context.clone(),
-                    ));
-                    Ok(String::new())
+                    let archive = self
+                        .loaded
+                        .as_ref()
+                        .and_then(|data| data.dataset.directory.parent());
+                    appdirs::AppDirs::for_workspace(
+                        &self.profile.runtime,
+                        self.user_directory.as_deref(),
+                        archive,
+                    )
+                    .map(|libraries| {
+                        self.macro_task = Some(macro_task::ScriptTask::start(
+                            line,
+                            libraries,
+                            self.ui_context.clone(),
+                        ));
+                        String::new()
+                    })
                 }
             }
         };
@@ -2049,6 +2051,81 @@ mod retrieval_tests {
             app.poll(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn runs_the_shipped_rtppar_macro_and_preserves_open_data() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common");
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        std::fs::create_dir_all(runtime.join("parlib/Settancpx.par")).unwrap();
+        for file in ["maclib/rtppar", "parlib/Settancpx.par/procpar"] {
+            std::fs::copy(source.join(file), runtime.join(file)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        let user = root.path().join("user");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(
+            user.join("maclib"),
+            b"This early search location is not a directory\n",
+        )
+        .unwrap();
+        app.user_directory = Some(user);
+        app.run_command("exists('seqfil','parameter'):$empty\nexists('systemdir','parameter','global'):$system\necho('before',$empty,$system)\nrtppar('Settancpx','nomenu'):$ok\necho('first recall',$ok)", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.lines().any(|line| line == "first recall 1"));
+        assert!(app.transcript.lines().any(|line| line == "before 0 1"));
+        assert!(app.loaded.is_none());
+        assert_eq!(
+            app.read_parameter("seqfil", 1).unwrap(),
+            Value::Text("tancpx".into())
+        );
+        let acquired = source.join("fidlib/fid1d.fid");
+        app.run_command(&format!("rt('{}')", acquired.display()), false);
+        settle(&mut app, &ctx);
+        let raw = app.loaded.as_ref().unwrap().fid.points.clone();
+        let sequence = app.read_parameter("seqfil", 1).unwrap();
+        app.run_command(
+            "rtppar('Settancpx','nomenu'):$ok\necho('loaded',$ok)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("loaded 1"));
+        assert_ne!(app.read_parameter("seqfil", 1).unwrap(), sequence);
+        assert_eq!(
+            app.read_parameter("seqfil", 1).unwrap(),
+            Value::Text("tancpx".into())
+        );
+        assert_eq!(app.read_parameter("sw", 1).unwrap(), Value::Real(50000.0));
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, raw);
+        assert_eq!(
+            app.loaded.as_ref().unwrap().dataset.params.number("nt"),
+            Some(8.0)
+        );
+
+        let missing = "RustNmrjNoSuchParameterSet";
+        app.run_command(&format!("$path='keep'\nexists('{missing}','parlib'):$found,$path\necho('no path',$found,$path)\nexists('{missing}','maclib','fallback'):$fallback,$path\necho('fallback',$fallback,$path)\nrtppar('{missing}'):$ok\necho('return',$ok)\nrtppar('{missing}')"), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.lines().any(|line| line == "no path 0 keep"));
+        assert!(
+            app.transcript
+                .lines()
+                .any(|line| line == "fallback fallback keep")
+        );
+        assert!(app.transcript.lines().any(|line| line == "return 0"));
+        let message = format!("rtppar: could not find '{missing}'");
+        assert!(app.transcript.lines().any(|line| line == message));
     }
 
     #[test]

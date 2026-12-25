@@ -90,12 +90,15 @@ Use the usual spelling for the native commands currently available:
 ### MAGICAL macros
 
 The Rust command line runs single commands or a sequence of MAGICAL statements.
-It resolves macro files from the current archive's neighboring `maclib`, the
-OS user's `~/vnmrsys/maclib`, the configured VNMR installation's `maclib`, and
-the checked-out common macro library. Macro frames have local `$1` arguments,
-`$#`, return variables, arithmetic, conditionals, and loops. A macro can wait
+Macro execution and `exists(...,'maclib')` share an ordered library search.
+RustNMRJ reads the workstation user's enabled `persistence/appdir_<login>` or
+`persistence/appdir` entries, including `USERDIR` paths, and adds the configured
+VNMR installation. With no list it checks `vnmruser` or `~/vnmrsys` first.
+The neighboring `maclib` of an open archive and the checkout's common library
+are fallbacks. Macro frames have local `$1` arguments, `$#` for argument count,
+`$##` for requested returns, arithmetic, conditionals, and loops. A macro can wait
 for an archive or transform to finish before issuing its next command.
-The shipped `getppm` macro is covered by a regression test. Unported
+The shipped `rtppar` and `getppm` macros are covered by regression tests. Unported
 commands, parameter writes, and syntax report a macro name and line. Existing
 macros can mix supported and pending features.
 

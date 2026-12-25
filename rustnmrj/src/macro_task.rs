@@ -1,5 +1,6 @@
 use crate::{
     App,
+    appdirs::AppDirs,
     magic::{self, Value},
     native::{self, Command},
 };
@@ -26,11 +27,13 @@ enum Event {
 pub(crate) struct ScriptTask {
     incoming: Receiver<Event>,
     after_processing: Option<(Reply, Vec<Value>)>,
+    libraries: AppDirs,
 }
 
 impl ScriptTask {
-    pub fn start(line: &str, directories: Vec<PathBuf>, gui: eframe::egui::Context) -> Self {
+    pub fn start(line: &str, libraries: AppDirs, gui: eframe::egui::Context) -> Self {
         let source = line.to_owned();
+        let directories = libraries.macro_directories();
         let (send, incoming) = mpsc::channel();
         thread::spawn(move || {
             let result = magic::run(
@@ -44,6 +47,7 @@ impl ScriptTask {
         Self {
             incoming,
             after_processing: None,
+            libraries,
         }
     }
 }
@@ -82,6 +86,27 @@ impl magic::Host for Client {
     ) -> Result<Option<Vec<Value>>> {
         self.send(Request::Call(name.to_owned(), arguments.to_vec(), returns))
     }
+}
+
+fn format_message(pattern: &str, arguments: &[Value]) -> Result<String> {
+    let mut message = String::new();
+    let mut characters = pattern.chars();
+    let mut values = arguments.iter();
+    while let Some(character) = characters.next() {
+        if character != '%' {
+            message.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('%') => message.push('%'),
+            Some('s') => {
+                message.push_str(&values.next().context("Missing value for %s")?.display())
+            }
+            _ => bail!("Only %s and %% are implemented for write('error')"),
+        }
+    }
+    ensure!(values.next().is_none(), "Too many values for write format");
+    Ok(message)
 }
 
 impl App {
@@ -127,7 +152,9 @@ impl App {
                             Err(error) => Err(error),
                         }
                     }
-                    Request::Call(name, args, wanted) => self.invoke(&name, &args, wanted),
+                    Request::Call(name, args, wanted) => {
+                        self.invoke(&name, &args, wanted, &task.libraries)
+                    }
                 };
                 if self.processing()
                     && let Ok(Some(values)) = result
@@ -148,6 +175,16 @@ impl App {
     }
 
     pub(crate) fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
+        if index == 1 {
+            let directory = match name {
+                "systemdir" => Some(self.profile.runtime.clone()),
+                "userdir" => self.user_directory.clone(),
+                _ => None,
+            };
+            if let Some(directory) = directory {
+                return Ok(Value::Text(directory.to_string_lossy().into_owned()));
+            }
+        }
         let params = self
             .current_parameters()
             .context("Open an experiment first")?;
@@ -327,7 +364,82 @@ impl App {
         Ok(())
     }
 
-    fn invoke(&mut self, name: &str, args: &[Value], wanted: usize) -> Result<Option<Vec<Value>>> {
+    fn exists(&mut self, args: &[Value], wanted: usize, libraries: &AppDirs) -> Result<Vec<Value>> {
+        let [entry, kind, options @ ..] = args else {
+            bail!("exists requires a name and type");
+        };
+        let entry = entry.text()?;
+        let kind = kind.text()?;
+        ensure!(options.len() <= 1, "exists accepts one optional argument");
+        let option = options.first().map(Value::text).transpose()?;
+        let mut found = if kind == "parameter" {
+            let exists = match option.unwrap_or("current") {
+                "current" => {
+                    self.recipe.contains_key(entry)
+                        || self
+                            .current_parameters()
+                            .is_some_and(|params| params.values(entry).is_some())
+                }
+                "processed" => self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|view| view.dataset.params.values(entry).is_some()),
+                "global" if entry == "systemdir" => true,
+                "global" if entry == "userdir" => self.user_directory.is_some(),
+                "global" => self
+                    .profile
+                    .vnmr_globals_file()
+                    .ok()
+                    .filter(|path| path.is_file())
+                    .map(|path| crate::fid::Parameters::open(&path))
+                    .transpose()?
+                    .is_some_and(|params| params.values(entry).is_some()),
+                tree => bail!("exists parameter tree {tree} is pending"),
+            };
+            vec![Value::Real(f64::from(exists))]
+        } else {
+            ensure!(
+                matches!(kind, "file" | "directory" | "parlib" | "maclib" | "psglib"),
+                "exists type {kind} is pending"
+            );
+            libraries.exists(entry, kind, option)
+        };
+        let matches = found[0].real()? > 0.0;
+        if wanted == 0 {
+            let message = match (kind, matches) {
+                ("directory", true) => format!("{entry} is a directory"),
+                ("directory", false) => format!("{entry} is not a directory"),
+                ("file", false) if option.is_some_and(|mode| mode.contains(['r', 'w', 'x'])) => {
+                    format!(
+                        "file {entry} does not exist or does not have permission {}",
+                        option.unwrap()
+                    )
+                }
+                ("parlib", true) => format!("parlib {} does exist", found[1].text()?),
+                ("maclib", true) => format!("maclib file {entry} does exist"),
+                ("maclib", false) => format!("maclib file {entry} does not exist"),
+                ("psglib", true) => format!("pulse sequence {entry} does exist"),
+                ("psglib", false) => format!("pulse sequence {entry} does not exist"),
+                (_, true) => format!("{kind} {entry} does exist"),
+                (_, false) => format!("{kind} {entry} does not exist"),
+            };
+            self.append_transcript(&message);
+        } else if !matches
+            && kind == "maclib"
+            && let Some(fallback) = option
+        {
+            found[0] = Value::Text(fallback.into());
+        }
+        Ok(found)
+    }
+
+    fn invoke(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        wanted: usize,
+        libraries: &AppDirs,
+    ) -> Result<Option<Vec<Value>>> {
         let one = || {
             ensure!(args.len() == 1, "{name} expects one argument");
             Ok::<_, anyhow::Error>(&args[0])
@@ -407,19 +519,22 @@ impl App {
                 self.notice = Some(text);
                 return Ok(Some(Vec::new()));
             }
-            "size" | "exists" | "on" | "off" => {
-                let key = args
-                    .first()
-                    .context("Expected a VNMR parameter name")?
-                    .text()?;
-                if name == "exists" {
-                    ensure!(
-                        args.len() == 2 && args[1].text()? == "parameter",
-                        "Only exists(name,'parameter') is implemented"
-                    );
-                } else {
-                    one()?;
-                }
+            "write" => {
+                let [target, pattern, arguments @ ..] = args else {
+                    bail!("write requires a display target and format");
+                };
+                ensure!(
+                    wanted == 0 && target.text()? == "error",
+                    "Only write('error', ...) is implemented"
+                );
+                let message = format_message(pattern.text()?, arguments)?;
+                self.append_transcript(&message);
+                self.notice = Some(message);
+                return Ok(Some(Vec::new()));
+            }
+            "exists" => return self.exists(args, wanted, libraries).map(Some),
+            "size" | "on" | "off" => {
+                let key = one()?.text()?;
                 let params = self
                     .current_parameters()
                     .context("Open an experiment first")?;
@@ -455,7 +570,7 @@ impl App {
                             .unwrap_or(params.is_active(key) || self.recipe.contains_key(key));
                         f64::from(active == (name == "on"))
                     }
-                    _ => f64::from(exists),
+                    _ => unreachable!(),
                 };
                 return Ok(Some(vec![Value::Real(result)]));
             }

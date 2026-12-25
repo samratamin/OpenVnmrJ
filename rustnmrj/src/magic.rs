@@ -134,6 +134,9 @@ fn tokenize(source: &str) -> Result<Vec<Lexeme>> {
                 let mut name = String::from(c);
                 if c == '$' && chars.next_if_eq(&'#').is_some() {
                     name.push('#');
+                    if chars.next_if_eq(&'#').is_some() {
+                        name.push('#');
+                    }
                 }
                 while let Some(next) =
                     chars.next_if(|next| next.is_ascii_alphanumeric() || *next == '_')
@@ -548,15 +551,10 @@ impl<H: Host> Machine<'_, H> {
                 let values = self.evaluate_list(arguments, locals)?;
                 let output = match self.host.call(name, &values, returns.len())? {
                     Some(output) => output,
-                    None => self.macro_call(name, &values)?,
+                    None => self.macro_call(name, &values, returns.len())?,
                 };
-                ensure!(
-                    returns.len() <= output.len()
-                        || (name == "rtv" && output.is_empty() && returns.len() == 1),
-                    "{name} produced {} values for {} destinations",
-                    output.len(),
-                    returns.len()
-                );
+                // VNMR leaves each destination untouched if the call returns
+                // no value in that position.
                 for (destination, value) in returns.iter().zip(output) {
                     self.assign(destination, value, locals)?;
                 }
@@ -604,7 +602,7 @@ impl<H: Host> Machine<'_, H> {
             .collect()
     }
 
-    fn macro_call(&mut self, name: &str, values: &[Value]) -> Result<Vec<Value>> {
+    fn macro_call(&mut self, name: &str, values: &[Value], returns: usize) -> Result<Vec<Value>> {
         ensure!(
             self.frames < FRAME_LIMIT,
             "MAGICAL macro recursion limit reached"
@@ -614,6 +612,7 @@ impl<H: Host> Machine<'_, H> {
         let mut locals = BTreeMap::new();
         locals.insert("$0".to_owned(), Value::Text(name.to_owned()));
         locals.insert("$#".to_owned(), Value::Real(values.len() as f64));
+        locals.insert("$##".to_owned(), Value::Real(returns as f64));
         for (index, value) in values.iter().enumerate() {
             locals.insert(format!("${}", index + 1), value.clone());
         }
@@ -632,6 +631,14 @@ impl<H: Host> Machine<'_, H> {
     fn find_macro(&self, name: &str) -> Result<(PathBuf, String)> {
         for directory in self.directories {
             let path = directory.join(name);
+            if !crate::appdirs::readable(&path) {
+                continue;
+            }
+            ensure!(
+                path.is_file(),
+                "{} is not a regular macro file",
+                path.display()
+            );
             let file = match File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
