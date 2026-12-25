@@ -1767,8 +1767,8 @@ void _idref(WMPA pulse, DSEQ decoupling, codeint phase)
 }
 
 
-static WMPA window_train(const char *name, const char *expected, int periods,
-                          int count, int *quadrants)
+static WMPA window_timing(const char *name, const char *expected, int periods,
+                           int extra_pulses, int long_window)
 {
     if (strcmp(name, expected))
         psg_abort("400-MR windowed pulse train name must match its observe-channel generator");
@@ -1789,17 +1789,20 @@ static WMPA window_train(const char *name, const char *expected, int periods,
     train.npa = shape_number(name, "npa");
     train.dtau = train.tau - train.pw - train.r1 - train.r2;
     train.dtaua = train.dtau - train.r3 - train.npa * 1.0e-7;
-    if (count > 2)
+    if (long_window)
         train.dtaua += train.tau;
-    double cycle_time = (double)periods * train.tau;
-    if (count == 4)
-        cycle_time += 2.0 * train.pw;
+    double cycle_time = (double)periods * train.tau + (double)extra_pulses * train.pw;
     double cycles = np / (cycle_time * 2.0 * sw);
     if (!(train.pw >= 0.05e-6 && train.pw <= 100e-6 &&
           train.dtau >= 0.0 && train.dtaua > 0.0 &&
           cycles >= 1.0 && cycles < 32769.0))
         psg_abort("400-MR windowed pulse trains need 1–32768 cycles with room for RF and receiver recovery");
     train.cycles = (int)cycles;
+    return train;
+}
+
+static WMPA window_registers(WMPA train, int count, int *quadrants)
+{
     train.vcycles = setvvarname();
     train.vcount = setvvarname();
     initval(train.cycles, train.vcycles);
@@ -1814,7 +1817,8 @@ static WMPA window_train(const char *name, const char *expected, int periods,
 WMPA getmrev8(const char *name)
 {
     int quadrants[] = {0, 3, 1, 2, 2, 3, 1, 0};
-    return window_train(name, "mrev8X", 12, 8, quadrants);
+    WMPA train = window_timing(name, "mrev8X", 12, 0, 1);
+    return window_registers(train, 8, quadrants);
 }
 
 WMPA getbr24(const char *name)
@@ -1823,19 +1827,22 @@ WMPA getbr24(const char *name)
         0, 1, 3, 2, 2, 1, 3, 0, 1, 0, 2, 3,
         3, 0, 1, 0, 2, 3, 3, 0, 2, 1, 2, 1
     };
-    return window_train(name, "br24X", 36, 24, quadrants);
+    WMPA train = window_timing(name, "br24X", 36, 0, 1);
+    return window_registers(train, 24, quadrants);
 }
 
 WMPA getxx(const char *name)
 {
     int quadrants[] = {0, 0};
-    return window_train(name, "xxX", 2, 2, quadrants);
+    WMPA train = window_timing(name, "xxX", 2, 0, 0);
+    return window_registers(train, 2, quadrants);
 }
 
 WMPA getxmx(const char *name)
 {
     int quadrants[] = {0, 2};
-    return window_train(name, "xmxX", 2, 2, quadrants);
+    WMPA train = window_timing(name, "xmxX", 2, 0, 0);
+    return window_registers(train, 2, quadrants);
 }
 
 static void window_adc(WMPA train)
@@ -1919,7 +1926,8 @@ void _xmx(WMPA train, codeint phase) { paired_windows(train, phase); }
 WMPA getswwhh4(const char *name)
 {
     int quadrants[] = {0, 1, 3, 2};
-    return window_train(name, "swwhh4X", 4, 4, quadrants);
+    WMPA train = window_timing(name, "swwhh4X", 4, 2, 1);
+    return window_registers(train, 4, quadrants);
 }
 
 void _swwhh4(WMPA train, codeint phase)
@@ -1947,5 +1955,46 @@ void _swwhh4(WMPA train, codeint phase)
         xmtroff();
         delay(train.r2);
     }
+    endloop(train.vcount);
+}
+
+WMPA gethssmall(const char *name)
+{
+    WMPA train = window_timing(name, "hssmallX", 8, 0, 0);
+    double first = shape_number(name, "ph1");
+    double delta = shape_number(name, "ph2");
+    if (!(first >= -360.0 && first <= 360.0 && delta >= -360.0 && delta <= 360.0))
+        psg_abort("400-MR HSSMALL fine phases must be within one turn");
+    train.va = setvvarname();
+    double phase = first * 65536.0 / 360.0;
+    initval(phase, train.va);
+    train.vb = setvvarname();
+    initval(phase + delta * 65536.0 / 360.0, train.vb);
+    int quadrants[] = {0, 1, 1, 0, 0, 1, 1, 0};
+    return window_registers(train, 8, quadrants);
+}
+
+void _hssmall(WMPA train, codeint phase)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR HSSMALL needs the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    xmtrphase(train.va);
+    obspwrf(train.a);
+    loop(train.vcycles, train.vcount);
+    sub(train.istep, train.istep, train.istep);
+    for (int i = 0; i < 8; ++i) {
+        window_phase(train);
+        obsunblank();
+        window_pulse(train, train.r2);
+        if (i % 4 == 0)
+            xmtrphase(train.vb);
+        else if (i % 4 == 2)
+            xmtrphase(train.va);
+        if (i != 7)
+            delay(train.dtau);
+    }
+    obsblank();
+    window_adc(train);
     endloop(train.vcount);
 }

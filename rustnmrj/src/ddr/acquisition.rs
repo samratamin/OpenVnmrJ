@@ -1857,6 +1857,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostsmallangle.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostsmallangle-second.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostwindowbr24.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostwindowswwhh4.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostwindowxx.par"),
@@ -1869,6 +1876,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hosttoss-five.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostsmallangle.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostsmallangle-second.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostwindowbr24.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostwindowswwhh4.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostwindowxx.par"),
@@ -1985,6 +1999,8 @@ mod tests {
                             | "400mr-hostfslg.par"
                             | "400mr-hostcpmg.par"
                             | "400mr-hostmrevmodule.par"
+                            | "400mr-hostsmallangle.par"
+                            | "400mr-hostsmallangle-second.par"
                             | "400mr-hostwindowbr24.par"
                             | "400mr-hostwindowswwhh4.par"
                             | "400mr-hostwindowxx.par"
@@ -2069,6 +2085,8 @@ mod tests {
                     | "400mr-hostfslg.par"
                     | "400mr-hostcpmg.par"
                     | "400mr-hostmrevmodule.par"
+                    | "400mr-hostsmallangle.par"
+                    | "400mr-hostsmallangle-second.par"
                     | "400mr-hostwindowbr24.par"
                     | "400mr-hostwindowswwhh4.par"
                     | "400mr-hostwindowxx.par"

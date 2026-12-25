@@ -245,7 +245,7 @@ in the new acquisition's parameter copy.
   CPMG acquisition, with saved echo timing and decoupling settings.
   `getidref`, `_idref`, and `adj_dseq` preserve the rotor-synchronized
   refocusing gap and the original decoupler stop and restart gate order.
-  Custom MREV8, BR24, XX, XMX, and SWWHH4 retain their original phase cycles
+  Custom MREV8, BR24, XX, XMX, SWWHH4, and HSSMALL retain their original phase cycles
   and windowed DDR sampling inside the hardware loop.
   `gettoss4` and `gettoss5` preserve rotor-timed sideband suppression,
   including the TOSS5 fine-phase tables.
