@@ -44,7 +44,11 @@ impl Fslg {
         Self::read_on(params, "H", "HETCOR")
     }
 
-    pub(super) fn read_on(params: &Parameters, axis: &str, sequence: &str) -> Result<Self> {
+    pub(in crate::ddr::acquisition::timing) fn read_on(
+        params: &Parameters,
+        axis: &str,
+        sequence: &str,
+    ) -> Result<Self> {
         let bounded = |name: &str, low, high| -> Result<f64> {
             let value = params
                 .number(name)
@@ -119,6 +123,10 @@ impl Fslg {
             words_per_state: words.len() as u32 / states,
             words,
         })
+    }
+
+    pub(in crate::ddr::acquisition::timing) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
+        (ramp::STEP_TICKS, self.cycle / ramp::STEP_TICKS, self.words)
     }
 
     pub(super) fn record(&self, pattern: u32) -> Record {

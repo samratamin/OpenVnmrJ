@@ -186,6 +186,7 @@ impl PsgParameters {
                             | custom::Event::EndAcquisition
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
+                            | custom::Event::FslgStart { .. }
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
                             | custom::Event::SolidDseqStop(_)

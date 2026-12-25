@@ -7,6 +7,7 @@
 #include "soliddseq.h"
 #include "solidelements.h"
 #include "solidcontact.h"
+#include "solidmpseqs.h"
 #include "string.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
@@ -34,6 +35,7 @@ HOST("program_start") void psg_program_start(int channel, const char *name,
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
                                     double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
+HOST("fslg_start") void psg_fslg_start(int channel, int axis);
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
@@ -710,4 +712,79 @@ void pbox_spinlock(shape *waveform, double duration, codeint phase)
 void pbox_decspinlock(shape *waveform, double duration, codeint phase)
 {
     pbox_spin(waveform, 1, duration, phase);
+}
+
+static int mpseq_channel(const MPSEQ *seq)
+{
+    if (!strcmp(seq->ch, "obs"))
+        return 0;
+    if (!strcmp(seq->ch, "dec"))
+        return 1;
+    psg_abort("400-MR FSLG needs obs or dec");
+    return 0;
+}
+
+MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
+             double remainder, int record, int calculate)
+{
+    if ((strcmp(name, "fslgH") && strcmp(name, "fslgX")) ||
+        supercycle || accumulated_phase != 0.0 || remainder != 0.0 ||
+        record || calculate != 1)
+        psg_abort("400-MR getfslg needs fslgH or fslgX with default generation arguments");
+
+    char axis = name[4];
+    char width[] = "pwHfslg", repeats[] = "nHfslg", amplitude[] = "aHfslg";
+    char channel[] = "chHfslg";
+    width[2] = repeats[1] = amplitude[1] = channel[2] = axis;
+
+    MPSEQ seq = {0};
+    strcpy(seq.seqName, name);
+    double count = getval(repeats);
+    if (!(count >= 1.0 && count <= 128.0) || count != (int)count)
+        psg_abort("400-MR FSLG needs 1–128 whole repeats");
+    seq.nelem = (int)count;
+    seq.n90 = 16;
+    double pulse = getval(width);
+    if (!(pulse >= 0.2e-6 && pulse <= 100e-6))
+        psg_abort("400-MR FSLG pulse width is outside 0.2–100 microseconds");
+    seq.telem = 2.0 * roundoff(pulse, 16 * 12.5e-9);
+    seq.t = seq.telem * count;
+    seq.a = getval(amplitude);
+
+    char selected[MAXSTR];
+    getstr(channel, selected);
+    if (strcmp(selected, "obs") && strcmp(selected, "dec"))
+        psg_abort("400-MR FSLG needs a saved obs or dec channel");
+    strcpy(seq.ch, selected);
+    return seq;
+}
+
+void _mpseqon(MPSEQ seq, codeint phase)
+{
+    int channel = mpseq_channel(&seq);
+    if (channel == 0) {
+        obsunblank();
+        txphase(phase);
+        xmtron();
+        obspwrf(seq.a);
+    } else {
+        decunblank();
+        decphase(phase);
+        decon();
+        decpwrf(seq.a);
+    }
+    psg_fslg_start(channel, seq.seqName[4]);
+}
+
+void _mpseqoff(MPSEQ seq)
+{
+    int channel = mpseq_channel(&seq);
+    psg_program_stop(channel);
+    if (channel == 0) {
+        xmtroff();
+        obsunblank();
+    } else {
+        decoff();
+        decunblank();
+    }
 }

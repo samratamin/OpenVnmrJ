@@ -1592,6 +1592,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostretune.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostoffsetdelay.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffsetdelay.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostfslg.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostfslg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsimshape.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostretune.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostsimshape.par"),
@@ -1677,6 +1679,7 @@ mod tests {
                             | "400mr-hoststep.par"
                             | "400mr-hostretune.par"
                             | "400mr-hostoffsetdelay.par"
+                            | "400mr-hostfslg.par"
                             | "400mr-hostsimshape.par"
                             | "400mr-onepulhrr.par"
                             | "400mr-hostptable.par"
@@ -1727,6 +1730,7 @@ mod tests {
                     | "400mr-hoststep.par"
                     | "400mr-hostretune.par"
                     | "400mr-hostoffsetdelay.par"
+                    | "400mr-hostfslg.par"
                     | "400mr-hostsimshape.par"
                     | "400mr-hostptable.par"
                     | "400mr-hostrotor.par"

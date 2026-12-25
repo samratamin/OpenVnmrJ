@@ -219,6 +219,8 @@ in the new acquisition's parameter copy.
   Solidspack `_obsdoffset` and `_decdoffset` also support bounded CW
   carrier hops and match the original settling delay and suppression
   of retunes during a programmed decoupling interval.
+  Custom `getfslg` with `fslgH` or `fslgX` and default generation
+  arguments uses native FSLG waveforms through `_mpseqon` and `_mpseqoff`.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

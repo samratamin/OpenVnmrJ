@@ -162,6 +162,10 @@ pub(crate) enum Event {
         resolution: f64,
     },
     ProgramStop(usize),
+    FslgStart {
+        channel: usize,
+        axis: char,
+    },
     Contact {
         programmed: bool,
         channel: usize,
@@ -964,6 +968,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::EndAcquisition
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
+            | Event::FslgStart { .. }
             | Event::Contact { .. }
             | Event::SolidDseqStart { .. }
             | Event::SolidDseqStop(_)

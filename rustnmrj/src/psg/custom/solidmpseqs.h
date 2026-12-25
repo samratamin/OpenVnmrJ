@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
+#ifndef RUSTNMRJ_SOLIDMPSEQS_H
+#define RUSTNMRJ_SOLIDMPSEQS_H
+
+#include "standard.h"
+
+typedef struct {
+    char ch[8];
+    char seqName[16];
+    double a;
+    double t;
+    double telem;
+    int nelem;
+    int n90;
+} MPSEQ;
+
+MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
+             double remainder, int record, int calculate);
+void _mpseqon(MPSEQ seq, codeint phase);
+void _mpseqoff(MPSEQ seq);
+
+#endif
