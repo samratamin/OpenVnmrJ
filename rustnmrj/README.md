@@ -258,7 +258,8 @@ in the new acquisition's parameter copy.
   Saved 1D custom pulse arrays support independent and jointly arrayed
   parameters and use one calibrated RF and receiver configuration per run.
   Supported real-time instructions include table and receiver phase
-  assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
+  assignment, bounded writes to 32-bit tables with `putelem`, zero-run counting
+  with `getTabSkip`, and table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
   `initval`. `loadtable` reads the site or user `tablib`, expands both VNMR
   repetition forms, and retains DIVN metadata. Auto-increment tables
@@ -506,8 +507,12 @@ reference fixtures for 142 of the 162 stock Solidspack sequence names.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
 needs an RF3 profile.
-The remaining 20 sequences require RF3. Three also support acquisition
-on two receivers (`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`).
+The stock 400-MR has two RF transmitters and a separate lock channel. See the
+[Agilent 400-MR specifications](https://www.agilent.com/library/applications/0199933800b.pdf#page=30)
+and [Agilent 400-MR DD2 data sheet](https://www.manuallib.com/download/pdf11/AGILENT-400-MR-DD2-MAGNETIC-RESONANCE-SYSTEM-DATA-SHEET.PDF#page=2).
+The other 20 stock routines require RF3. `go` reports that requirement before
+opening a console connection. `hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`
+also support simultaneous acquisition on two receivers.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.
 

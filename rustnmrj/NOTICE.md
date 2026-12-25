@@ -14,7 +14,7 @@ notices in the original files continue to apply where relevant.
 
 | RustNMRJ area | OpenVnmrJ sources |
 | --- | --- |
-| 400-MR and DDR host acquisition | `src/nvpsg/ACode32.h`, `Bridge.cpp`, `Console.cpp`, `DDRController.cpp`, `MasterController.cpp`, `RFController.cpp`, `lc.h`, the controller message definitions in `src/nvacq`, and the transfer workers in `src/nvsendproc` and `src/nvrecvproc` |
+| 400-MR and DDR host acquisition | `src/nvpsg/ACode32.h`, `Bridge.cpp`, `Console.cpp`, `DDRController.cpp`, `MasterController.cpp`, `RFController.cpp`, `aptable.c`, `lc.h`, the controller message definitions in `src/nvacq`, and the transfer workers in `src/nvsendproc` and `src/nvrecvproc` |
 | INOVA and Mercury host acquisition | `src/psg`, `src/psglib`, `src/kpsg`, `src/kpsglib`, `src/vwacq`, and the workstation transfer and communications sources |
 | Liquid-state pulse programming | `src/psglib`, `src/nvpsg/chempack.h`, `src/psg/wetfuncs.c`, and the NVPSG controller sources above |
 | Solid-state pulse programming | `src/solidspack/psglib` and `src/nvpsg/solidelements.h`, `soliddutycycle.h`, `solidobjects.h`, `solidpulses.h`, `solidstates.h`, `solidmpseqs.h`, `solidhhdec.h`, `solidchoppers.h`, and `pboxpulse.h`. See the matching stock sequence for its author credits and publication citations, including D. Rice and the credited sequence contributors. |

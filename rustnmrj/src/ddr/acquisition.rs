@@ -1942,6 +1942,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostloadtable.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosttableops.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hosttableops.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostpairtab.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgates.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostgates.par"),
@@ -2265,6 +2267,7 @@ mod tests {
                             | "400mr-tancpxfslg-to.par"
                             | "400mr-tancpxflip.par"
                             | "400mr-hostloadtable.par"
+                            | "400mr-hosttableops.par"
                             | "400mr-hostpairtab.par"
                             | "400mr-onepulcpm-0.par"
                             | "400mr-onepulcpm-1.par"
@@ -2301,6 +2304,7 @@ mod tests {
                 "400mr-hostadvance.par"
                     | "400mr-hosttable.par"
                     | "400mr-hostloadtable.par"
+                    | "400mr-hosttableops.par"
                     | "400mr-hostpairtab.par"
                     | "400mr-hosttabmath.par"
                     | "400mr-hostbranch.par"

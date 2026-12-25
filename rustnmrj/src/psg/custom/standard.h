@@ -54,6 +54,8 @@ void ttsub(codeint table, codeint value, int modulus);
 void ttmult(codeint table, codeint value, int modulus);
 void ttdiv(codeint table, codeint value, int modulus);
 void getelem(codeint table, codeint index, codeint destination);
+void putelem(codeint table, codeint index, codeint value);
+void getTabSkip(codeint table, codeint index, codeint destination);
 void setreceiver(codeint table);
 void assign(codeint source, codeint destination);
 void add(codeint left, codeint right, codeint destination);

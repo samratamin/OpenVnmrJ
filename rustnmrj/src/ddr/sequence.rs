@@ -926,6 +926,21 @@ impl Sequence {
             Some("zTOCSY" | "ztocsy") => Ok(Self::Tocsy(Tocsy::read(params, true)?)),
             Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
+            Some(name @ ("hetcorlgcp2dxyr" | "onepulxyr" | "tancpxyr")) => {
+                anyhow::bail!(
+                    "Stock {name} requires a third RF transmitter and supports simultaneous acquisition with two receivers. The 400-MR profile provides two transmitters and one receiver."
+                )
+            }
+            Some(
+                name @ ("dcp2tan3drad" | "dcptan" | "dcptan3drad" | "dcptan3dspc5" | "decorcptan2d"
+                | "fsredor" | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp"
+                | "ineptxytancp" | "jmasnca2d" | "jmasnco2d" | "redor1onepul"
+                | "redor1tancp" | "redor2onepul" | "redor2tancp" | "trapdorycpx"),
+            ) => {
+                anyhow::bail!(
+                    "Stock {name} requires a third RF transmitter. The 400-MR profile provides two transmitters and one receiver."
+                )
+            }
             Some(name) => {
                 let plan = if params.number("ni").unwrap_or_default() > 1.0 {
                     CustomPlan::Indirect(Indirect::saved(params, true)?)

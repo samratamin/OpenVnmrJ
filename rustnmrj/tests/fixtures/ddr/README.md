@@ -12,6 +12,13 @@ in absolute-value acquisition mode at three indirect increments. The
 simulator compares each controller buffer with the original compiled bytes
 and returns three FIDs for Rust's native 2D processing.
 
+`400mr-cosy-streaming.par` captures stock `COSY.c` across 70 indirect
+increments, using the original NVPSG with its standard inline CHEMPACK
+definitions. The simulator initially grants 66 named buffers per board
+and replenishes three at a time after acquisition begins. It checks all
+six controller streams and confirms that an abort during the unfinished
+download retains the first complete FID.
+
 `400mr-s2pul-mixed.par` and `400mr-s2pul-long.par` were compiled by the same
 offline NVPSG. The mixed experiment uses `d1=0.43`, `d2=0.016`, `nt=24`,
 `p1=10`, `pw=14`, `rof1=8`, and `rof2=12`. The long-delay experiment uses
@@ -174,6 +181,10 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-hostloadtable.par` verifies file-backed phase cycling using
   `tablib/MRReadback`, with block repeats, per-element repeats, DIVN,
   arithmetic, and receiver phase assignment.
+- `400mr-hosttableops.par` uses the original NVPSG and the custom source
+  in `psglib`. It checks the controller opcodes for bounded writes to a
+  32-bit phase table, zero-run counting in packed and unpacked tables,
+  and pulse and receiver phase lookup.
 - `400mr-tancpxflip.par` verifies the carbon flipback phase cycle and
   the decoupling window across the flipback and acquisition.
 - `400mr-hostpairtab.par` verifies firmware table lookups for centered

@@ -26,7 +26,7 @@ HOST("parameter_array") int psg_parameter_array(const char *name, double *values
 HOST("table") void psg_table(codeint table, int count, const int *values);
 HOST("load_table") int psg_load_table(const char *name);
 HOST("table_math") void psg_table_math(int op, codeint table, int value, int modulus, int from_table);
-HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
+HOST("table_element") void psg_table_element(int operation, codeint table, codeint index, codeint reg);
 HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
 HOST("loop_end") void psg_loop_end(codeint counter);
 HOST("branch") void psg_branch(int operation, codeint register_index);
@@ -207,7 +207,18 @@ void ttadd(codeint table, codeint value, int modulus) { psg_table_math(30, table
 void ttsub(codeint table, codeint value, int modulus) { psg_table_math(31, table, value, modulus, 1); }
 void ttmult(codeint table, codeint value, int modulus) { psg_table_math(32, table, value, modulus, 1); }
 void ttdiv(codeint table, codeint value, int modulus) { psg_table_math(33, table, value, modulus, 1); }
-void getelem(codeint table, codeint index, codeint destination) { psg_table_element(table, index, destination); }
+void getelem(codeint table, codeint index, codeint destination)
+{
+    psg_table_element(0, table, index, destination);
+}
+void putelem(codeint table, codeint index, codeint value)
+{
+    psg_table_element(1, table, index, value);
+}
+void getTabSkip(codeint table, codeint index, codeint destination)
+{
+    psg_table_element(2, table, index, destination);
+}
 void setreceiver(codeint table) { getelem(table, ctss, oph); }
 void assign(codeint source, codeint destination) { psg_rt(20, source, 0, destination); }
 void add(codeint left, codeint right, codeint destination) { psg_rt(30, left, right, destination); }

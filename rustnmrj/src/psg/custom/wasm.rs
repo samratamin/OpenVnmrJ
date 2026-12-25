@@ -551,38 +551,75 @@ impl PhaseTable {
 
 fn table_element(
     mut caller: Caller<'_, State<'_>>,
+    operation: i32,
     name: i32,
     index: i32,
-    destination: i32,
+    register: i32,
 ) -> Result<(), Error> {
+    const TASSIGN: u32 = 0xacd0_007f;
+    const TPUT: u32 = 0xacd0_0080;
+    const TCOUNT: u32 = 0xacd0_008b;
+    let instruction = match operation {
+        0 => TASSIGN,
+        1 => TPUT,
+        2 => TCOUNT,
+        _ => return Err(Error::new("Invalid VNMR table operation")),
+    };
     let name = table_index(name)?;
     let state = caller.data_mut();
     if !(matches!(index, 2 | 9) || state.active_phases.contains(&index))
-        || !(destination == 13 || PHASE_VARS.contains(&destination))
+        || !(register == 13 || PHASE_VARS.contains(&register))
     {
         return Err(Error::new(
-            "Unsupported C PSG phase table index or destination",
+            "Unsupported C PSG phase table index or real-time register",
         ));
     }
-    state.check_loop_write(destination)?;
+    if instruction != TPUT {
+        state.check_loop_write(register)?;
+    }
+    let index_bounds = state.bounds(index);
+    let value_bounds = state.bounds(register);
     let scope = state.hardware_loops.iter().position(|frame| frame.may_skip);
-    state.registers.remove(&destination);
     let table = state
         .tables
         .get_mut(&name)
         .ok_or_else(|| Error::new("C PSG phase table must be defined by settable() first"))?;
-    const TASSIGN: u32 = 0xacd0_007f;
-    table.index = index as u32;
-    let mut words = table.write(name, scope);
-    words.extend([TASSIGN, name, index as u32, destination as u32]);
     let lo = table.phases.iter().copied().min().unwrap_or_default();
     let hi = table.phases.iter().copied().max().unwrap_or_default();
-    state.registers.insert(destination, Bounds(lo, hi));
-    for frame in &mut state.hardware_loops {
-        frame.table_writes.insert(destination);
+    if instruction == TPUT {
+        // Firmware writes only 32-bit tables. Keep mutations within the
+        // original bounds so earlier or looped reads retain valid RF limits.
+        if table.phases.len() > 1 && lo >= 0 && hi <= 1 {
+            return Err(Error::new("VNMR putelem requires an unpacked 32-bit table"));
+        }
+        if !state.active_phases.contains(&register) || value_bounds.0 < lo || value_bounds.1 > hi {
+            return Err(Error::new(
+                "VNMR putelem value exceeds the table's proven range",
+            ));
+        }
     }
-    state.receiver_modified |= destination == 13;
-    state.active_phases.insert(destination);
+    let count = table.phases.len() as i32;
+    if instruction == TCOUNT && index_bounds.1 > count {
+        return Err(Error::new("VNMR getTabSkip index exceeds the table length"));
+    }
+    table.index = index as u32;
+    let mut words = table.write(name, scope);
+    words.extend([instruction, name, index as u32, register as u32]);
+    if instruction != TPUT {
+        state.registers.insert(
+            register,
+            if instruction == TCOUNT {
+                Bounds(0, count)
+            } else {
+                Bounds(lo, hi)
+            },
+        );
+        for frame in &mut state.hardware_loops {
+            frame.table_writes.insert(register);
+        }
+        state.receiver_modified |= register == 13;
+        state.active_phases.insert(register);
+    }
     state.emit(Event::PhaseCode(words))
 }
 
