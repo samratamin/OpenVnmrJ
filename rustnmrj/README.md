@@ -668,6 +668,8 @@ and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
 
+[Offline parity ledger and physical qualification](PARITY.md)
+
 ## Compatibility and replacement criteria
 
 Keep the VNMR command vocabulary, archived data, and normal operator workflow

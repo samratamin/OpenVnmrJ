@@ -1,0 +1,61 @@
+# RustNMRJ parity ledger
+
+This ledger tracks behavior that can be compared with OpenVnmrJ without a
+spectrometer. [COMPONENTS.md](COMPONENTS.md) maps the source areas. The
+reference checkpoint is `3f366131`, with the TCP upload correction tracked
+below. A matched fixture closes its stated acceptance case. Full parity
+requires closing the remaining software entries and accounting for each
+supported console, experiment pack, command and data format.
+
+## Offline software
+
+| Area | Verified or covered | Remaining behavior and acceptance test |
+| --- | --- | --- |
+| TCP acquisition and FID return | INOVA and Mercury-VX / Mercuryplus implement fresh single-receiver runs. STM uplink warning frames are covered by wire and loopback tests with cumulative blocks, completed FIDs, a true abort acknowledgement, and truncation. | Port channel-1 warning and error notifications plus WERR/WEXP/WSU processing and queue ordering from `recvproc` and `procproc`. Compare the ordering and archive result for an ordinary warning, a warning followed by a hard error, and a user abort. Port resume, interleaving, block-size clearing, and DSP decimation with saved and reconstructed FID comparisons. |
+| Stock two-RF 400-MR | The VARDDS profile has original records for 142 of 162 stock Solidspack sequence names. The RTPS simulator exercises COSY streaming, MQMAS, STMAS and hardware abort. | Port and compare bounded hard presaturation and WET in stock absolute-value COSY and gCOSY. Compare transmitter and gradient records for on- and off-carrier preparation, odd and even indirect phases, and no preparation. Cover remaining saved parameter branches, including shaped presaturation, shaped or alternating gradients, and measured RF amplifier corrections. |
+| DDR console topology and PSG | Firmware console IDs select the VNMRS, 400-MR, DD2 and 400-MR DD2 profiles. Verified iCAT stock and custom cases compare all controller records and firmware acknowledgement. | Implement a separately calibrated three-transmitter profile for the 20 RF3 Solidspack sequences. Verify channel mapping, RF3 waveform and timing, and extra or missing controller identifiers with original NVPSG fixtures. Add dual DDR discovery, grouping, and archive ordering for `hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr` against `nvrecvproc`. Expand the per-profile stock matrix across console configurations. |
+| Custom C PSG and experiment packs | The bounded runtime covers selected loops, conditional phases, timing, waveform and decoupling operations with differential fixtures. | Enumerate unsupported exported functions and compiler diagnostics from `psg`, `nvpsg`, and `kpsg`, then cover each against the original. Add representative fixtures from BioPack, BioSolidspack, Solidspack and imaging. Verify invalid RF, timing and receiver requests fail before download. |
+| INOVA and Mercury pulse compilation | Supported INOVA s2pul, COSY and selected custom PSG programs compare original opcodes and parameter tables. The Mercury analog profile covers both RF bands for s2pul and absolute-value COSY. | Port additional sequence branches, calibrations, channel layouts, and the older Mercury Acqproc protocol separately from the Mercury-VX broker. Compare original A-code, real-time tables, receiver output and failure or abort for each firmware family. |
+| Saved experiment commands | Native save and replay tests cover VNMR FID blocks, parameters, metadata and transactional archive writes. MAGICAL tests cover basic macro frames and typed `rtv` returns. | Match `rt`/`RT` and `rtp`/`RTP` pathname precedence and retrieval flags. Compare parameter-only recall without replacing an open FID, corrupt or absent inputs, `rtv` `noabort` and indexed or whole-array behavior, and `svp`/`svf` data provenance. Keep `.REC`/`.rec` regulated records and VFS restore rules in scope for a separately verified restore path. |
+| MAGICAL and native commands | Basic expressions, loops, macro arguments, and selected native commands have executable tests. | Inventory commands registered in `src/vnmr/table.c` and evaluate the common and experiment-pack macros. Compare parameter trees and arrays, local and global scope, `exists`, control flow, error and return behavior, and command output against Vnmrbg. Include archived-data sessions where macros chain recall, parameter edits, processing and saving. |
+| Scientific processing and data | Fourier, selected weighting and baseline correction, paired 2D processing, F1 linear prediction, quadrupolar transforms and J-resolved display have reference tests. | Compare remaining quadrature modes, higher dimensions, native processed-file writing, spline baseline, peak and integral operations, DSP and imaging paths. Check complete numerical grids, binary headers, phase, axes, scaling, and reopening written data in both applications. |
+| Instrument controls and automation | INOVA and DDS lock/spin/VT operations and DDS manual liquid sample changes have loopback coverage. The disconnected DDS diagnostic reports discovery failure and endpoint counts. | Implement accessory-specific operations and automated sample handling. Compare request and status ordering, interlock rejection, stale or mismatched readback and timeout in simulators. DDS XPARSER status is a readback of the requested state. The monitor counter also advances on `GETSTATBLOCK`. |
+| Hand-off and installation | The desktop runs without Java by default. Supported simulator workflows use site parameters and original firmware protocols. | Verify clean macOS and Ubuntu installs, shipped appdirs and experiment templates, permissions and reinstall behavior. Compare legacy workflows for acquisition setup, regulated users, database-backed experiment browsing, plotting, and the bundled experiment packs. |
+
+## Test gates
+
+For every major milestone, compare with the original source and capture the
+observable differences in targeted tests. Review legacy behavior and
+regressions independently. Use a WebAssembly-capable Zig or Clang compiler
+with `RUSTNMRJ_PSG_CC` for C PSG coverage. Leave `RUSTNMRJ_DDS_CASE` unset for
+the full loopback acquisition matrix. For full 2D grid comparisons, point
+`RUSTNMRJ_REFERENCE_2D` to the original grids expected by `src/two_d.rs`.
+
+```sh
+cargo test --locked --offline --all-targets --all-features
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --all-features
+```
+
+Record any scoped runs, tool or fixture prerequisites, and lints reported by
+the toolchain. A scoped simulator matrix or locally supplied reference grid
+has the scope of its recorded configuration.
+
+## Verification history
+
+- TCP uplink warnings and archive recovery. The locked macOS suite passed all
+  112 tests with the C PSG compiler enabled, including the 920-case DDS
+  simulator matrix. Ubuntu passed 21 TCP tests,
+  seven processing tests with original 2D reference grids, and three MAGICAL
+  tests. The macOS format check passed. The locked macOS Clippy check completed
+  with the same 36 warnings as the starting tree, including 27 duplicates.
+
+## Physical-console qualification
+
+Native writes are restricted to loopback simulators. Physical qualification
+requires an attached console, its firmware and calibrated site and probe.
+For each supported configuration, capture console identity and channel/receiver
+mapping, measured RF output, timing, thermal limits and interlocks, gradients,
+sample handling, data integrity, and RF shutdown after abort. Compare those
+observations with the site’s original OpenVnmrJ run. This qualification is
+pending independently of the offline software work above.

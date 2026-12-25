@@ -3365,7 +3365,7 @@ mod tests {
                 assert!(
                     fs::read_to_string(log)
                         .unwrap()
-                        .contains("Compiled 400-MR s2pul")
+                        .contains(&format!("Compiled {} s2pul", family.label()))
                 );
             }
             if matches!(fixture_name, "400mr-wiselgcp2d.par" | "400mr-lgcp2d.par") {

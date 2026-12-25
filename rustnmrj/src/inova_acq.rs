@@ -584,14 +584,19 @@ impl Program {
                 filled: 0,
             }),
         };
-        let upload = upload::receive(BufReader::new(&mut reader), &mut fid, &self.layout, true);
+        let upload = upload::receive(
+            BufReader::new(&mut reader),
+            &mut fid,
+            &self.layout,
+            true,
+            |warning| {
+                log(format!("{family} warning {warning}"));
+            },
+        );
         reader.drain_status();
         let block_size = self.layout.archive_block_size();
         let (completed, message, failed) = match upload {
             Ok(upload) => {
-                for warning in upload.warnings {
-                    log(format!("INOVA warning {warning}"));
-                }
                 let completed = upload.completed;
                 match upload.early_end {
                     Some((16, _)) if reader.abort_sent => (
@@ -1118,6 +1123,13 @@ mod tests {
         }
     }
 
+    fn send_end_status(stream: &mut TcpStream, header: [u32; 12]) {
+        stream.write_all(b"ENDDAT").unwrap();
+        for word in header {
+            stream.write_all(&word.to_be_bytes()).unwrap();
+        }
+    }
+
     fn encode_record(output: &mut Vec<u8>, bytes: &[u8], flags: u32, full_size: usize) {
         output.extend((bytes.len() as u32).to_le_bytes());
         output.extend((flags | ((full_size as u32) << 8)).to_le_bytes());
@@ -1242,14 +1254,13 @@ mod tests {
         assert_eq!(&terminal[..4], &ACODE_STATUS.to_be_bytes());
         assert_eq!(&terminal[4..8], &DOWNLOAD_COMPLETE.to_be_bytes());
         send_fid(&mut fid_out, 1, 12, [-3, 0, 1, 2]);
+        send_end_status(&mut fid_out, [1, 0, 8, 8, 4, 8, 0, 0, 0, 14, 103, 0]);
         send_fid(&mut fid_out, 1, 11, [-6, 7, 8, 9]);
         if scenario == Scenario::Abort {
             after_first.send(()).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
-            fid_out.write_all(b"ENDDAT").unwrap();
-            let mut stop = [0; 48];
-            stop[36..40].copy_from_slice(&16_u32.to_be_bytes());
-            fid_out.write_all(&stop).unwrap();
+            send_end_status(&mut fid_out, [2, 0, 8, 8, 4, 8, 0, 0, 0, 14, 104, 0]);
+            send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
         } else if scenario == Scenario::Interrupted {
             fid_out.write_all(b"UPLINK").unwrap();
             for word in [2, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
@@ -1273,9 +1284,15 @@ mod tests {
         let simulator = thread::spawn(move || simulate(broker, scenario, first_tx));
         let cancel = AtomicBool::new(false);
         let cancellation = &cancel;
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| {
+            if let Some(code) = line.strip_prefix("INOVA warning ") {
+                warnings.lock().unwrap().push(code.parse::<u32>().unwrap());
+            }
+        };
         let result = thread::scope(|scope| {
             let run = scope
-                .spawn(|| program.run(address, destination.path(), cancellation, &|_| {}, &|_| {}));
+                .spawn(|| program.run(address, destination.path(), cancellation, &log, &|_| {}));
             if scenario == Scenario::Abort {
                 first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
                 cancel.store(true, Ordering::Release);
@@ -1283,9 +1300,18 @@ mod tests {
             run.join().unwrap()
         });
         simulator.join().unwrap();
+        assert_eq!(
+            warnings.into_inner().unwrap(),
+            match scenario {
+                Scenario::Abort => &[103, 104][..],
+                Scenario::Complete | Scenario::Interrupted => &[103],
+                Scenario::Busy | Scenario::Reject => &[],
+            }
+        );
         match scenario {
             Scenario::Complete | Scenario::Abort => {
                 let result = result.unwrap();
+                assert!(!result.failed);
                 assert!(result.message.contains(if scenario == Scenario::Abort {
                     "confirmed abort"
                 } else {
@@ -1299,6 +1325,9 @@ mod tests {
                 let trace = dataset.trace(0).unwrap();
                 assert_eq!(trace.transients, 8);
                 assert_eq!(trace.points[0].re, -6.0);
+                if scenario == Scenario::Complete {
+                    assert_eq!(dataset.trace(1).unwrap().points[0].re, 9.0);
+                }
             }
             Scenario::Interrupted => {
                 let result = result.unwrap();
@@ -1772,6 +1801,12 @@ mod tests {
             let bytes = samples * 4;
             let mut data = vec![0; bytes as usize];
             let to_send = if abort { usize::from(count > 1) } else { count };
+            if expected.console == ConsoleFamily::Mercury && !abort {
+                send_end_status(
+                    &mut uplink,
+                    [1, 0, 8, 8, samples, bytes, 0, 0, 0, 14, 103, 0],
+                );
+            }
             for index in 0..to_send as u32 {
                 uplink.write_all(b"UPLINK").unwrap();
                 for value in [index + 1, 0, 8, 8, samples, bytes, 0, 0, 0, 11, 0, 0] {
@@ -1783,23 +1818,42 @@ mod tests {
             if abort {
                 in_console.store(true, Ordering::Release);
                 assert_eq!(text(&fixed::<512>(&mut control)), "4\n");
-                uplink.write_all(b"ENDDAT").unwrap();
-                let mut terminal = [0; 48];
-                terminal[36..40].copy_from_slice(&16_u32.to_be_bytes());
-                uplink.write_all(&terminal).unwrap();
+                if expected.console == ConsoleFamily::Mercury {
+                    send_end_status(
+                        &mut uplink,
+                        [1, 0, 8, 8, samples, bytes, 0, 0, 0, 14, 103, 0],
+                    );
+                }
+                send_end_status(&mut uplink, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
             }
         });
         let destination = tempfile::tempdir().unwrap();
         let received_status = std::sync::Mutex::new(false);
+        let reported_warning = std::sync::Mutex::new(false);
         let outcome = program
-            .run(address, destination.path(), &cancel, &|_| {}, &|snapshot| {
-                assert_eq!(snapshot.fid, 1);
-                assert_eq!(snapshot.transients, 4);
-                *received_status.lock().unwrap() = true;
-            })
+            .run(
+                address,
+                destination.path(),
+                &cancel,
+                &|line| {
+                    if line.ends_with("warning 103") {
+                        *reported_warning.lock().unwrap() = true;
+                    }
+                },
+                &|snapshot| {
+                    assert_eq!(snapshot.fid, 1);
+                    assert_eq!(snapshot.transients, 4);
+                    *received_status.lock().unwrap() = true;
+                },
+            )
             .unwrap();
         simulator.join().unwrap();
         assert!(*received_status.lock().unwrap());
+        assert_eq!(
+            *reported_warning.lock().unwrap(),
+            program.console == ConsoleFamily::Mercury
+        );
+        assert!(!outcome.failed);
         assert!(
             outcome
                 .message

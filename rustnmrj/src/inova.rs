@@ -308,7 +308,14 @@ mod upload {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let stream = File::open(input)
             .with_context(|| format!("Open captured upload stream {}", input.display()))?;
-        let upload = receive(BufReader::new(stream), staged.as_file_mut(), &layout, false)?;
+        let mut warnings = Vec::new();
+        let upload = receive(
+            BufReader::new(stream),
+            staged.as_file_mut(),
+            &layout,
+            false,
+            |code| warnings.push(code),
+        )?;
         ensure!(upload.early_end.is_none(), "{}", upload.failure_message());
         staged.as_file().sync_all()?;
         fs::create_dir(output)
@@ -331,7 +338,7 @@ mod upload {
             layout.count,
             output.display()
         );
-        for code in upload.warnings {
+        for code in warnings {
             use std::fmt::Write as _;
             let _ = write!(&mut report, "\nConsole warning {code}");
         }
@@ -399,7 +406,6 @@ mod upload {
     #[derive(Debug)]
     pub(super) struct Upload {
         pub(super) completed: u32,
-        pub(super) warnings: Vec<i32>,
         pub(super) early_end: Option<(u32, u32)>,
     }
 
@@ -418,6 +424,7 @@ mod upload {
         mut output: impl Write,
         layout: &Layout,
         cumulative_blocks: bool,
+        mut warn: impl FnMut(i32),
     ) -> Result<Upload> {
         ensure!(
             layout.samples.is_multiple_of(2),
@@ -444,7 +451,7 @@ mod upload {
         output.write_all(&1_u32.to_be_bytes())?;
         let mut noise = [0.0_f32; 2];
         let mut next = 1;
-        let mut warnings = Vec::new();
+        let mut warning_count = 0;
         while next <= layout.count {
             let mut prefix = [0_u8; 6];
             input
@@ -461,18 +468,24 @@ mod upload {
             let field = |index: usize| super::i32_at(&header, index * 4) as u32;
             let (index, transients, samples, size, done, error) =
                 (field(0), field(2), field(4), field(5), field(9), field(10));
+            if done == WARNING {
+                // The firmware sends ENDDAT with the current FID's header for
+                // STM warnings. Its sample count and byte count are copied,
+                // but the ENDDAT frame ends at the header.
+                ensure!(
+                    &prefix == b"ENDDAT" || size == 0,
+                    "Unexpected payload in INOVA warning"
+                );
+                ensure!(warning_count < 1024, "Too many INOVA warnings");
+                warning_count += 1;
+                warn(error as i32);
+                continue;
+            }
             if &prefix == b"ENDDAT" {
                 return Ok(Upload {
                     completed: next - 1,
-                    warnings,
                     early_end: Some((done, error)),
                 });
-            }
-            if done == WARNING {
-                ensure!(size == 0, "Unexpected payload in INOVA warning");
-                ensure!(warnings.len() < 1024, "Too many INOVA warnings");
-                warnings.push(error as i32);
-                continue;
             }
             ensure!(
                 size == samples.saturating_mul(layout.width)
@@ -528,7 +541,6 @@ mod upload {
         }
         Ok(Upload {
             completed: next - 1,
-            warnings,
             early_end: None,
         })
     }
@@ -593,6 +605,7 @@ mod upload {
                 File::create(&path).unwrap(),
                 &layout,
                 false,
+                |_| {},
             )
             .unwrap();
             let dataset = Dataset::open(&path).unwrap();
@@ -604,11 +617,111 @@ mod upload {
             assert_eq!(f32::from_be_bytes(stored[52..56].try_into().unwrap()), -3.0);
             assert_eq!(f32::from_be_bytes(stored[56..60].try_into().unwrap()), 6.0);
             assert!(
-                receive(&packets[..packets.len() - 1], io::sink(), &layout, false)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Truncated INOVA FID")
+                receive(
+                    &packets[..packets.len() - 1],
+                    io::sink(),
+                    &layout,
+                    false,
+                    |_| {}
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("Truncated INOVA FID")
             );
+        }
+
+        #[test]
+        fn warnings_use_the_marker_to_determine_whether_fid_metadata_has_a_payload() {
+            let layout = Layout {
+                samples: 4,
+                count: 2,
+                width: 2,
+            };
+            let mut packets = Vec::new();
+            packet(&mut packets, 1, 8, FID_COMPLETE, &[14, -5, -3, 42]);
+            packets.extend(b"ENDDAT");
+            for word in [2, 1, 8, 8, 4, 8, 0, 0, 0, WARNING, 103, 0] {
+                packets.extend(word.to_be_bytes());
+            }
+            packets.extend(b"UPLINK");
+            for word in [0, 0, 0, 0, 0, 0, 0, 0, 0, WARNING, 104, 0] {
+                packets.extend(word.to_be_bytes());
+            }
+            let before_final = packets.len();
+            packet(&mut packets, 2, 8, FID_COMPLETE, &[17, -9, 13, 27]);
+            let mut warnings = Vec::new();
+            let mut fid = Vec::new();
+            let upload = receive(&packets[..], &mut fid, &layout, true, |code| {
+                warnings.push(code)
+            })
+            .unwrap();
+            assert_eq!(warnings, [103, 104]);
+            assert_eq!(upload.completed, 2);
+            assert_eq!(upload.early_end, None);
+            assert_eq!(fid.len(), 32 + 2 * (28 + 8));
+            assert_eq!(&fid[fid.len() - 8..], &[0, 17, 255, 247, 0, 13, 0, 27]);
+
+            let bad_warning = 6 + HEADER_BYTES + 8;
+            packets[bad_warning..bad_warning + 6].copy_from_slice(b"UPLINK");
+            let error =
+                receive(&packets[..], io::sink(), &layout, true, |_| unreachable!()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unexpected payload in INOVA warning")
+            );
+
+            packets[bad_warning..bad_warning + 6].copy_from_slice(b"ENDDAT");
+            packets.truncate(before_final);
+            packets.extend(b"ENDDAT");
+            for word in [0_u32, 0, 0, 0, 0, 0, 0, 0, 0, 15, 426, 0] {
+                packets.extend(word.to_be_bytes());
+            }
+            let mut reported = Vec::new();
+            let upload = receive(&packets[..], io::sink(), &layout, true, |code| {
+                reported.push(code)
+            })
+            .unwrap();
+            assert_eq!(reported, [103, 104]);
+            assert_eq!(upload.completed, 1);
+            assert_eq!(upload.early_end, Some((15, 426)));
+        }
+
+        #[test]
+        fn replay_preserves_warning_diagnostics_and_only_publishes_a_complete_archive() {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("upload");
+            let procpar = directory.path().join("procpar");
+            let parameters = b"np 1 1 65536 0 1 1 1 0 1 64\n1 4\n0\n\
+                               arraydim 1 1 65536 0 1 1 1 0 1 64\n1 2\n0\n\
+                               dp 2 2 16 0 0 1 1 0 1 64\n1 \"n\"\n0\n";
+            fs::write(&procpar, parameters).unwrap();
+            let mut packets = Vec::new();
+            packet(&mut packets, 1, 8, FID_COMPLETE, &[14, -5, -3, 42]);
+            packets.extend(b"ENDDAT");
+            for word in [2, 1, 8, 8, 4, 8, 0, 0, 0, WARNING, 103, 0] {
+                packets.extend(word.to_be_bytes());
+            }
+            packet(&mut packets, 2, 20, FID_COMPLETE, &[17, -9, 13, 27]);
+            fs::write(&source, &packets).unwrap();
+
+            let output = directory.path().join("complete.fid");
+            let report = replay(&source, &procpar, &output).unwrap();
+            assert!(report.contains("Replayed 2 complete FIDs"));
+            assert!(report.contains("Console warning 103"));
+            assert_eq!(fs::read(output.join("procpar")).unwrap(), parameters);
+            let dataset = Dataset::open(&output).unwrap();
+            for (index, transients, real, imaginary) in [(0, 8, 14.0, -5.0), (1, 20, 17.0, -9.0)] {
+                let trace = dataset.trace(index).unwrap();
+                assert_eq!(trace.transients, transients);
+                assert_eq!((trace.points[0].re, trace.points[0].im), (real, imaginary));
+            }
+
+            packets.truncate(packets.len() - 1);
+            fs::write(&source, &packets).unwrap();
+            let output = directory.path().join("truncated.fid");
+            assert!(replay(&source, &procpar, &output).is_err());
+            assert!(!output.exists());
         }
     }
 }
