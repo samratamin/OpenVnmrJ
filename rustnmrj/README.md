@@ -262,6 +262,8 @@ in the new acquisition's parameter copy.
   saved 2D acquisition.
   `getcp` and `_cp_` support saved constant, linear, and tangent
   cross-polarization settings on RF1 and RF2.
+  `vdelay` uses bounded real-time registers for idle-controller timing.
+  The C runtime also provides `strcmp`, `strcpy`, and `strlen`.
   Custom programs can observe H1 or use C13 and supported quadrupolar
   nuclei on RF1 with H1 on RF2. The solids mapping supports RF2 pulses and
   programmable proton decoupling. Include `soliddutycycle.h` to calculate

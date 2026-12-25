@@ -7,6 +7,7 @@
 #include "soliddseq.h"
 #include "solidelements.h"
 #include "solidcontact.h"
+#include "string.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
@@ -27,6 +28,7 @@ HOST("set_phase") void psg_set_phase(int channel, codeint phase, int fine);
 HOST("phase_step") void psg_phase_step(int channel, double step);
 HOST("rotor_sync") void psg_rotor_sync(codeint count);
 HOST("xgate") void psg_xgate(double count);
+HOST("vdelay") void psg_vdelay(int units, codeint variable);
 HOST("program_start") void psg_program_start(int channel, const char *name,
                                             double width90, double resolution);
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
@@ -218,6 +220,7 @@ void xmtrphase(codeint phase) { psg_set_phase(0, phase, 1); }
 void dcplrphase(codeint phase) { psg_set_phase(1, phase, 1); }
 void rotorsync(codeint count) { psg_rotor_sync(count); }
 void xgate(double count) { psg_xgate(count); }
+void vdelay(int units, codeint variable) { psg_vdelay(units, variable); }
 void obsprgon(const char *name, double width90, double resolution)
 {
     psg_program_start(0, name, width90, resolution);
@@ -230,13 +233,33 @@ void decspinlock(const char *name, double width90, double resolution, codeint ph
 {
     psg_spinlock(1, name, width90, resolution, phase, cycles);
 }
-static int text_equal(const char *first, const char *second)
+size_t strlen(const char *text)
+{
+    size_t length = 0;
+    while (text[length])
+        ++length;
+    return length;
+}
+
+int strcmp(const char *first, const char *second)
 {
     while (*first && *first == *second) {
         ++first;
         ++second;
     }
-    return *first == *second;
+    return (unsigned char)*first - (unsigned char)*second;
+}
+
+char *strcpy(char *destination, const char *source)
+{
+    char *result = destination;
+    while ((*destination++ = *source++) != 0) {}
+    return result;
+}
+
+static int text_equal(const char *first, const char *second)
+{
+    return strcmp(first, second) == 0;
 }
 
 /* Solidspack uses uppercase channel letters and lowercase descriptions. */

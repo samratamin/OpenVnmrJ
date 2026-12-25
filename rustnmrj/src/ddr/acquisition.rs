@@ -1560,6 +1560,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostcontact-observe.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcontact-proton.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcontact-proton.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostvdelay.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostvdelay.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostdecshape.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosthwloop.par"),
@@ -1639,6 +1641,7 @@ mod tests {
                             | "400mr-hostcontact-constant.par"
                             | "400mr-hostcontact-observe.par"
                             | "400mr-hostcontact-proton.par"
+                            | "400mr-hostvdelay.par"
                             | "400mr-hostrepeatacq-off.par"
                             | "400mr-hostdseq-spinal.par"
                             | "400mr-hostdseq-cw.par"
@@ -1683,6 +1686,7 @@ mod tests {
                     | "400mr-hostcontact-constant.par"
                     | "400mr-hostcontact-observe.par"
                     | "400mr-hostcontact-proton.par"
+                    | "400mr-hostvdelay.par"
                     | "400mr-hostrepeatacq.par"
                     | "400mr-hostrepeatacq-off.par"
                     | "400mr-hostdseq-spinal.par"

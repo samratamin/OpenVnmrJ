@@ -277,3 +277,5 @@ capacity reply and requires the host to retry the query before download.
   real-time variables, fine phase, and all six custom States elements.
 - The three `400mr-hostcontact` cases compare constant CP, an offset
   RF1 tangent ramp, and a descending RF2 linear ramp from custom C.
+- `400mr-hostvdelay.par` compares variable delays in 400-MR ticks and
+  microseconds, with a table-driven and a fixed real-time register.

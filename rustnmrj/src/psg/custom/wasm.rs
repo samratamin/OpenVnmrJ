@@ -21,6 +21,7 @@ use wasmi::{
 const HEADER: &str = include_str!("standard.h");
 const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const SOLID_HEADER: &str = include_str!("solidstandard.h");
+const STRING_HEADER: &str = include_str!("string.h");
 const CONTACT_HEADER: &str = include_str!("solidcontact.h");
 const DSEQ_HEADER: &str = include_str!("soliddseq.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
@@ -102,6 +103,7 @@ impl Compiler {
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("solidelements.h"), ELEMENTS_HEADER)?;
         fs::write(work.join("solidcontact.h"), CONTACT_HEADER)?;
+        fs::write(work.join("string.h"), STRING_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
         let log = work.join("compile.log");
@@ -263,6 +265,7 @@ impl Program {
         linker.func_wrap("psg", "phase_step", phase_step)?;
         linker.func_wrap("psg", "rotor_sync", rotor_sync)?;
         linker.func_wrap("psg", "xgate", xgate)?;
+        linker.func_wrap("psg", "vdelay", variable_delay)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
         linker.func_wrap("psg", "contact", contact)?;
@@ -889,6 +892,36 @@ fn xgate(mut caller: Caller<'_, State<'_>>, events: f64) -> Result<(), Error> {
         return Ok(());
     }
     caller.data_mut().emit(Event::ExternalGate(count as u32))
+}
+
+fn variable_delay(
+    mut caller: Caller<'_, State<'_>>,
+    units: i32,
+    register: i32,
+) -> Result<(), Error> {
+    let factor = match units {
+        1 => 1,
+        2 => 80,
+        3 => 80_000,
+        4 => 80_000_000,
+        _ => return Err(Error::new("400-MR vdelay needs NSEC, USEC, MSEC, or SEC")),
+    };
+    let state = caller.data_mut();
+    let Bounds(minimum, maximum) = state.bounds(register);
+    if minimum < 0 || !matches!(register, 2 | 9 | 13 | 23 | 26..=71) {
+        return Err(Error::new(
+            "400-MR vdelay requires a known nonnegative real-time register",
+        ));
+    }
+    let maximum = maximum as u64 * u64::from(factor);
+    if maximum > 86_400 * 80_000_000 {
+        return Err(Error::new("400-MR vdelay can exceed one day"));
+    }
+    state.emit(Event::VariableDelay {
+        register: register as u32,
+        factor,
+        maximum,
+    })
 }
 
 fn startacq(mut caller: Caller<'_, State<'_>>, delay: f64) -> Result<(), Error> {

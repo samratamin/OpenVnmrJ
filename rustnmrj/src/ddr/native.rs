@@ -488,6 +488,11 @@ impl Timeline<'_> {
                     }
                 }
                 Event::ExternalGate(count) => fifo.external_gate(self.node, count),
+                Event::VariableDelay {
+                    register, factor, ..
+                } if self.node != "lock1" => {
+                    emit_phase_code(fifo, &[0xacd0_0078, register, factor]);
+                }
                 Event::RotorSync { register, .. } => {
                     emit_phase_code(fifo, &[0xacd0_01f4, 1, register]);
                 }

@@ -950,6 +950,7 @@ mod tests {
             "psglib/hostduplex2d.c",
             "psglib/hostelements.c",
             "psglib/hostcontact.c",
+            "psglib/hostvdelay.c",
             "psglib/hostgradient2d.c",
             "psglib/hostdecshape.c",
             "psglib/hosthwloop.c",
@@ -1115,6 +1116,7 @@ mod tests {
                     "400mr-hostcontact-constant.par",
                     "400mr-hostcontact-observe.par",
                     "400mr-hostcontact-proton.par",
+                    "400mr-hostvdelay.par",
                     "400mr-hostgradient2d.par",
                     "400mr-hostdecshape.par",
                     "400mr-hosthwloop.par",
@@ -1159,6 +1161,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_vdelay_checks_register_limits() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "global",
+            "conpar",
+            "nuctables/lockfreqtab",
+            "psglib/hostvdelay.c",
+        ] {
+            let destination = site.path().join(file);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), destination).unwrap();
+        }
+        let source = site.path().join("psglib/hostvdelay.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (bad, expected) in [
+            (
+                "vdelay(NSEC, v8);",
+                "requires a known nonnegative real-time register",
+            ),
+            ("vdelay(0, v4);", "needs NSEC, USEC, MSEC, or SEC"),
+            ("initval(86401, v4); vdelay(SEC, v4);", "can exceed one day"),
+        ] {
+            std::fs::write(&source, original.replace("vdelay(NSEC, v4);", bad)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostvdelay.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid delay must fail before controller download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

@@ -75,6 +75,8 @@ void rlendloop(codeint counter);
 void starthardloop(codeint count);
 void rotorsync(codeint count);
 void xgate(double count);
+enum { NSEC = 1, USEC, MSEC, SEC };
+void vdelay(int units, codeint variable);
 void endhardloop(void);
 void ifzero(codeint register_index);
 void ifmod2zero(codeint register_index);

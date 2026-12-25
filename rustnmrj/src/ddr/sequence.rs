@@ -206,6 +206,11 @@ pub(super) enum Event {
     },
     Loop(HardwareLoop),
     ExternalGate(u32),
+    VariableDelay {
+        register: u32,
+        factor: u32,
+        maximum: u64,
+    },
     RotorSync {
         register: u32,
         estimated_ticks: u64,
@@ -475,6 +480,7 @@ impl Event {
     pub fn ticks(&self) -> u64 {
         match *self {
             Self::Delay(ticks) => ticks,
+            Self::VariableDelay { maximum, .. } => maximum,
             Self::Pulse {
                 width,
                 before,
@@ -541,6 +547,7 @@ impl Event {
                 | Self::CarrierOffset { .. }
                 | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
+                | Self::VariableDelay { .. }
                 | Self::ExternalGate(_)
                 | Self::ReceiverGate { .. }
                 | Self::SpareLine { .. }
@@ -1385,6 +1392,24 @@ impl Custom {
                         body_ticks,
                         body,
                     }));
+                }
+                custom::Event::VariableDelay {
+                    register,
+                    factor,
+                    maximum,
+                } => {
+                    ensure!(
+                        !programmed.iter().chain(&transmit).any(|&active| active)
+                            && gradient_level == 0
+                            && !acquisition.active
+                            && loops.is_empty(),
+                        "400-MR vdelay needs idle RF, gradients, and acquisition outside hardware loops"
+                    );
+                    events.push(Event::VariableDelay {
+                        register,
+                        factor,
+                        maximum,
+                    });
                 }
                 custom::Event::ExternalGate(count) => {
                     super::ensure_external_gate_profile(params)?;
