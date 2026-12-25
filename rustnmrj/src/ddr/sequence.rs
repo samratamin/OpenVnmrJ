@@ -660,6 +660,7 @@ impl Sequence {
                 | "jmascacosh2d" | "mashmqc2d" | "mashsqc2d" | "tancpxhdec" | "tancpxhdeccpmg"
                 | "hh2dhdec" | "idHetcor" | "idInept",
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None)),
+            Some(name) if solids::TUNING_NAMES.contains(&name) => Ok(Self::Onepul),
             Some(name) if solids::OFFSET_HETCOR.contains(&name) => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None))
             }
@@ -1000,7 +1001,8 @@ impl Sequence {
                 }
             }
             Self::Onepul => {
-                let solid = Onepul::read(params)?;
+                let mut solid = Onepul::read(params)?;
+                solid.prepare_tuning(runtime, patterns)?;
                 elements.push(Element {
                     events: Vec::new(),
                     phase_code: Vec::new(),

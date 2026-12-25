@@ -219,13 +219,16 @@ in the new acquisition's parameter copy.
   Solidspack `_obsdoffset` and `_decdoffset` also support bounded CW
   carrier hops and match the original settling delay and suppression
   of retunes during a programmed decoupling interval.
-  Custom `getfslg` with `fslgH` or `fslgX` and default generation
-  arguments uses native FSLG waveforms through `_mpseqon` and `_mpseqoff`.
+  `getfslg`, `getpmlgxmx`, `getdumboxmx`, and `getsamn` generate
+  phase-coherent multipulse trains for either calibrated RF channel.
+  `update_mpseq` preserves the requested repeat count, phase, and supercycle.
+  `getpulse` and `update_shape` generate constant-amplitude offset pulses
+  and carry phase between waveform segments.
   Custom `getdfspulse` and `getsfspulse` generate `dfsX`, `dfspX`, and
   `sfsX` sweeps for `_shape` on either RF channel. The supported form
   uses default generation arguments and default gating presets.
-  Custom `getmpdec("hdec1H", ...)` supports the saved FSLG, PMLG, SAM,
-  TPPM, and SPINAL modes through `_mpseqon` and `_mpseqoff`.
+  Custom `getmpdec` supports `hdec1H`, `hdec2H`, and `hdec3H` with
+  saved FSLG, PMLG, SAM, TPPM, or SPINAL settings.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
@@ -378,6 +381,15 @@ in the new acquisition's parameter copy.
   saved Z-filter and acquisition decoupling settings.
   `mashmqc2d` preserves the MAS HMQC phase cycles and FSLG evolution,
   including the carbon refocusing pulse and cross-polarization ramp.
+  `mashsqc2d` preserves the three carbon–proton pulse alignments and
+  optional carbon refocusing. The offset HETCOR variants retain the
+  original tilt phases and FSLG, PMLG, DUMBO, or SAM evolution.
+  `idHetcor` and `idInept` retain the proton-detected transfer,
+  rotary resonance, and optional refocusing and decoupling.
+  `codex1d` uses the existing external gates and firmware phase loops,
+  including arrayed exchange delays.
+  `tunerp` and `phtran` preserve both calibrated RF mappings in
+  simulation. `phtran` reads `phtran.RF` from the site shape library.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.
@@ -460,10 +472,12 @@ in the new acquisition's parameter copy.
   RF gate is on.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
-compiles the native input offline. This path covers the two-channel VARDDS
-and single DDR receiver 400-MR configuration. Measured amplifier
-corrections and additional controller or accessory configurations need
-further validation.
+compiles the native input offline for the two-channel VARDDS and single
+DDR receiver 400-MR configuration. This profile has original NVPSG
+reference fixtures for 141 of the 162 stock Solidspack sequence names.
+The other 21 use RF3, RF4, or a receiver configuration beyond this
+profile. Measured amplifier corrections and additional controller or
+accessory configurations need further validation.
 
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
@@ -548,9 +562,9 @@ site's known liquid and solid-state reference experiments, including abort and
 data recovery, before routine use.
 
 The migration still needs the full VNMR command and pulse-sequence libraries,
-general 400-MR C PSG support, the other 2D modes and solids sequences, native
-compilation for DDR and Mercury, automated sample handling, tuning,
-additional board configurations, and qualification on a physical instrument.
+the remaining C PSG API and pulse sequences, native compilation for DDR
+and Mercury, automated sample handling, additional board configurations,
+and qualification on a physical instrument.
 
 [Repository component map and migration checkpoints](COMPONENTS.md)
 

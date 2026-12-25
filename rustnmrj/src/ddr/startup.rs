@@ -397,6 +397,14 @@ impl Startup {
         Record::from_words(1, 0, words)
     }
 
+    pub(super) fn tuning_mixer_bit(&self, channel: usize) -> u32 {
+        if self.channels[channel].mixer_high {
+            0x40
+        } else {
+            0
+        }
+    }
+
     pub fn is_shared_rf(&self) -> bool {
         self.shared_rf
     }

@@ -1000,6 +1000,7 @@ mod tests {
             "psglib/hostnestedacq.c",
             "psglib/hostvartxpower.c",
             "shapelib/MRSaved.RF",
+            "shapelib/phtran.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
             "tablib/MRReadback",

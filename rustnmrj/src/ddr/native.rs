@@ -31,7 +31,10 @@ impl Program {
             .filter(|name| params.values(name).is_some() && params.number(name) != Some(0.0))
             .map(|name| (name.to_owned(), 0.0))
             .collect();
-        if edits.contains_key("np") || edits.contains_key("sw") {
+        if edits.contains_key("np")
+            || edits.contains_key("sw")
+            || params.text("seqfil") == Some("phtran")
+        {
             let points = params.number("np").context("Missing 400-MR np")?;
             let sweep = params.number("sw").context("Missing 400-MR sw")?;
             ensure!(
@@ -86,6 +89,12 @@ impl Program {
                 && startup.is_shared_rf())
                 || (super::solids::inverse_trapdor(&params) && !startup.is_shared_rf())
                 || (super::solids::proton_homodecoupling(&params) && !startup.is_shared_rf())
+                || (params
+                    .text("seqfil")
+                    .is_some_and(|name| super::solids::TUNING_NAMES.contains(&name))
+                    && nucleus == "H1"
+                    && params.text("dn") == Some("C13")
+                    && !startup.is_shared_rf())
                 || (!sequence.is_solid() && nucleus == "H1"),
             "400-MR observe and decoupler nuclei do not match the supported RF profile for this sequence"
         );
@@ -163,7 +172,14 @@ impl Program {
                 }
                 solid.order_patterns(&mut records[2..]);
             }
-            let mut active = 2;
+            let mut active = if params
+                .text("seqfil")
+                .is_some_and(|name| super::solids::TUNING_NAMES.contains(&name))
+            {
+                0
+            } else {
+                2
+            };
             let mut gradient_used = false;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
@@ -203,6 +219,13 @@ impl Program {
                 "400-MR controller code exceeds the download size limit"
             );
             controllers.insert(node.to_owned(), records);
+        }
+        if let Some(at) = elements[0]
+            .solid
+            .as_ref()
+            .and_then(Onepul::tuning_reported_at)
+        {
+            bytes = apply_numeric_overrides(bytes, &BTreeMap::from([("at".to_owned(), at)]))?;
         }
         let scan_time = elements
             .iter()

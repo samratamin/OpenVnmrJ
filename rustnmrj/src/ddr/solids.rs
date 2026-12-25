@@ -22,6 +22,9 @@ pub(super) use coherent_train::Train as CoherentTrain;
 mod codex;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
+#[path = "solids/tuning.rs"]
+mod tuning;
+pub(super) use tuning::NAMES as TUNING_NAMES;
 #[path = "solids/detected_hetcor.rs"]
 mod detected_hetcor;
 #[path = "solids/offset_hetcor.rs"]
@@ -479,6 +482,7 @@ pub(super) struct Onepul {
     offset_hetcor: Option<offset_hetcor::OffsetHetcor>,
     detected_hetcor: Option<detected_hetcor::DetectedHetcor>,
     codex: Option<codex::Codex>,
+    tuning: Option<tuning::Tuning>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -753,7 +757,10 @@ impl Onepul {
                         .is_some())
                 && params.text("dn") == Some("H1")
                 || inverse_trapdor(params)
-                || proton_homodecoupling(params))
+                || proton_homodecoupling(params)
+                || (sequence.is_some_and(|name| TUNING_NAMES.contains(&name))
+                    && params.text("tn") == Some("H1")
+                    && params.text("dn") == Some("C13")))
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
                 && (!params.is_active("rof3") || sequence == Some("qcpmgsh1d")),
@@ -782,6 +789,10 @@ impl Onepul {
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
+        let tuning = sequence
+            .filter(|name| TUNING_NAMES.contains(name))
+            .map(|_| tuning::Tuning::read(params))
+            .transpose()?;
         let codex = (sequence == Some("codex1d"))
             .then(|| codex::Codex::read(params, relaxation))
             .transpose()?;
@@ -838,7 +849,7 @@ impl Onepul {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if homoecho.is_some() || hh_settings.is_some() {
             qmas::decoupling_on(params, "X")?
-        } else if detected_hetcor_settings.is_some() {
+        } else if detected_hetcor_settings.is_some() || tuning.is_some() {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if quadrupolar_sequence
             || cpmg_sequence
@@ -928,6 +939,7 @@ impl Onepul {
             || homoecho.is_some()
             || hh_settings.is_some()
             || detected_hetcor_settings.is_some()
+            || tuning.is_some()
             || shaped_two.is_some()
         {
             (0, 0.0)
@@ -956,6 +968,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(tuning) = &tuning {
+            tx += tuning.seconds();
+        }
         if let Some(experiment) = &codex {
             let (active, inactive) = experiment.duty(&decoupling);
             tx += active as f64 / super::CLOCK;
@@ -1585,6 +1600,7 @@ impl Onepul {
             offset_hetcor,
             detected_hetcor,
             codex,
+            tuning,
             rotational_resonance,
             moist,
             rfdr,
@@ -1597,7 +1613,7 @@ impl Onepul {
     }
 
     pub(super) fn final_rf_gate(&self, node: &str, gate: u32) -> u32 {
-        if node == "rf1" && self.repeated_sweep.is_some() {
+        if node == "rf1" && (self.repeated_sweep.is_some() || self.tuning.is_some()) {
             gate
         } else {
             gate & !0x0002_0000
@@ -1628,6 +1644,9 @@ impl Onepul {
     }
 
     pub fn seconds(&self) -> f64 {
+        if let Some(tuning) = &self.tuning {
+            return self.d1 as f64 / super::CLOCK + tuning.seconds();
+        }
         if let Some(repeat) = &self.repeated_sweep {
             return (self.d1
                 + 2 * TICKS_2US
@@ -2099,6 +2118,21 @@ impl Onepul {
             )
     }
 
+    pub(super) fn prepare_tuning(
+        &mut self,
+        runtime: &std::path::Path,
+        patterns: &mut super::Patterns,
+    ) -> Result<()> {
+        if let Some(tuning) = &mut self.tuning {
+            tuning.prepare(runtime, patterns)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tuning_reported_at(&self) -> Option<f64> {
+        self.tuning.as_ref().and_then(tuning::Tuning::reported_at)
+    }
+
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
         ensure!(
             self.cpmg.is_none()
@@ -2123,6 +2157,7 @@ impl Onepul {
                 && self.offset_hetcor.is_none()
                 && self.detected_hetcor.is_none()
                 && self.codex.is_none()
+                && self.tuning.is_none()
                 && self.tancpxhdec.is_none()
                 && self.proton_correlation.is_none()
                 && self.rotational_resonance.is_none(),
@@ -2164,6 +2199,9 @@ impl Onepul {
                     .is_some_and(diagnostics::Diagnostic::requires_mas),
             "400-MR rotorsynctest requires spintype='mas' in the configured VNMR globals"
         );
+        if let Some(tuning) = &self.tuning {
+            return tuning.instructions(self, node, startup, index);
+        }
         let receiver = &startup.receiver;
         ensure!(
             self.acquisition == receiver.acquire,
