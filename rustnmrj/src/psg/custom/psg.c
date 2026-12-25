@@ -49,8 +49,8 @@ HOST("offset_pulse_start") void psg_offset_pulse_start(int channel, const char *
                                                         double remainder);
 HOST("offset_pulse_phase") double psg_offset_pulse_phase(double width, double offset, double phase,
                                                          double remainder);
-HOST("homonuclear_duration") double psg_homonuclear_duration(void);
-HOST("homonuclear_start") void psg_homonuclear_start(int channel);
+HOST("homonuclear_duration") double psg_homonuclear_duration(int index);
+HOST("homonuclear_start") void psg_homonuclear_start(int channel, int index, int record);
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
@@ -838,8 +838,8 @@ void _mpseqon(MPSEQ seq, codeint phase)
         decon();
         decpwrf(seq.a);
     }
-    if (!strcmp(seq.seqName, "hdec1H"))
-        psg_homonuclear_start(channel);
+    if (seq.homonuclear)
+        psg_homonuclear_start(channel, seq.homonuclear, seq.nRec);
     else if (!seq.calc)
         psg_abort("400-MR multipulse waveform must be calculated before playback");
     else if (seq.t > 0.0)
@@ -850,7 +850,7 @@ void _mpseqon(MPSEQ seq, codeint phase)
 void _mpseqoff(MPSEQ seq)
 {
     int channel = mpseq_channel(&seq);
-    if (seq.t > 0.0 || !strcmp(seq.seqName, "hdec1H"))
+    if (seq.t > 0.0 || seq.homonuclear)
         psg_program_stop(channel);
     if (channel == 0) {
         xmtroff();
@@ -1025,20 +1025,28 @@ void _shape(SHAPE sweep, codeint phase)
 MPDEC getmpdec(const char *name, int supercycle, double accumulated_phase,
              double remainder, int record, int calculate)
 {
-    if (strcmp(name, "hdec1H") || supercycle || accumulated_phase != 0.0 ||
-        remainder != 0.0 || record || calculate != 1)
-        psg_abort("400-MR getmpdec needs hdec1H and default generation arguments");
+    int index = !strcmp(name, "hdec1H") ? 1 : !strcmp(name, "hdec2H") ? 2 :
+                !strcmp(name, "hdec3H") ? 3 : 0;
+    if (!index || supercycle || accumulated_phase != 0.0 ||
+        remainder != 0.0 || record < 0 || record > 255 || calculate != 1)
+        psg_abort("400-MR getmpdec needs hdec1H, hdec2H or hdec3H with initial phase zero");
 
     MPDEC program = {0};
     strcpy(program.seqName, name);
     strcpy(program.mps.seqName, name);
+    program.mps.homonuclear = index;
+    program.mps.nRec = record;
+    char digit = (char)('0' + index);
+    char flag[] = "dmHhdec1", sequence[] = "seqHhdec1", channel[] = "chHhdec1";
+    char amplitude[] = "aHhdec1", repeats[] = "nHhdec1";
+    flag[7] = sequence[8] = channel[7] = amplitude[6] = repeats[6] = digit;
     char saved[MAXSTR];
-    getstr("dmHhdec1", saved);
+    getstr(flag, saved);
     if (strcmp(saved, "y") && strcmp(saved, "n"))
-        psg_abort("400-MR getmpdec needs dmHhdec1 set to y or n");
+        psg_abort("400-MR getmpdec needs its saved dm parameter set to y or n");
     strcpy(program.dm, saved);
 
-    getstr("seqHhdec1", saved);
+    getstr(sequence, saved);
     if (strcmp(saved, "fslg") && strcmp(saved, "pmlg") && strcmp(saved, "sam") &&
         strcmp(saved, "tppm") && strcmp(saved, "spinal"))
         psg_abort("400-MR getmpdec supports FSLG, PMLG, SAM, TPPM, and SPINAL");
@@ -1046,18 +1054,19 @@ MPDEC getmpdec(const char *name, int supercycle, double accumulated_phase,
     strcpy(program.mpsName, saved);
     strcpy(program.mpsName + strlen(saved), "H");
 
-    getstr("chHhdec1", saved);
+    getstr(channel, saved);
     if (strcmp(saved, "obs") && strcmp(saved, "dec"))
         psg_abort("400-MR getmpdec needs an obs or dec channel");
     strcpy(program.mps.ch, saved);
-    program.mps.a = getval("aHhdec1");
+    program.mps.a = getval(amplitude);
     program.mps.n90 = !strcmp(program.seq, "sam") ? 8 : 16;
-    double count = getval((!strcmp(program.seq, "spinal") || !strcmp(program.seq, "tppm"))
-                           ? "qHhdec1" : "nHhdec1");
+    if (!strcmp(program.seq, "spinal") || !strcmp(program.seq, "tppm"))
+        repeats[0] = 'q';
+    double count = getval(repeats);
     if (!(count >= 1.0 && count <= 8192.0) || count != (int)count)
         psg_abort("400-MR getmpdec requires a bounded whole repeat count");
     program.mps.nelem = (int)count;
-    program.mps.t = psg_homonuclear_duration();
+    program.mps.t = psg_homonuclear_duration(index);
     program.mps.telem = program.mps.t / count;
     return program;
 }

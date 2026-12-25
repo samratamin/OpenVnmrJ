@@ -171,7 +171,11 @@ pub(crate) enum Event {
         phase: f64,
         remainder: f64,
     },
-    HomonuclearStart(usize),
+    HomonuclearStart {
+        channel: usize,
+        index: u32,
+        record: u32,
+    },
     OffsetPulseStart {
         channel: usize,
         name: String,
@@ -987,7 +991,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::CoherentTrainStart { .. }
             | Event::SweepStart { .. }
             | Event::OffsetPulseStart { .. }
-            | Event::HomonuclearStart(_)
+            | Event::HomonuclearStart { .. }
             | Event::Contact { .. }
             | Event::SolidDseqStart { .. }
             | Event::SolidDseqStop(_)

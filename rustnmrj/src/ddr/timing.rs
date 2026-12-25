@@ -74,8 +74,8 @@ pub(crate) fn coherent_train_details(
     Ok(([seconds, phase, f64::from(train.supercycle())], states))
 }
 
-pub(crate) fn homonuclear_duration(params: &Parameters) -> Result<f64> {
-    Ok(solids::HomoProgram::waveform(params)?.ticks() as f64 / CLOCK)
+pub(crate) fn homonuclear_duration(params: &Parameters, index: u32) -> Result<f64> {
+    Ok(solids::HomoProgram::waveform_on(params, &format!("Hhdec{index}"))?.ticks() as f64 / CLOCK)
 }
 
 pub(crate) fn quadrupolar_sequence(name: &str) -> bool {
@@ -971,6 +971,7 @@ mod tests {
             "psglib/hostoffset.c",
             "psglib/hostmpseq.c",
             "psglib/homodec.c",
+            "psglib/homopair.c",
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
             "psglib/hostrotor.c",
@@ -1147,6 +1148,7 @@ mod tests {
                     "400mr-hostmpseq-static.par",
                     "400mr-hostoffset-static.par",
                     "400mr-homodec.par",
+                    "400mr-homopair.par",
                     "400mr-homodec-sam.par",
                     "400mr-hostsweep-offset.par",
                     "400mr-hostsimshape.par",

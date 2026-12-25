@@ -1797,6 +1797,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffset-static.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-homodec.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-homodec.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-homopair.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-homopair.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-homodec-sam.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-homodec-sam.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostsweep-offset.par"),
@@ -1894,6 +1896,7 @@ mod tests {
                             | "400mr-hostoffset.par"
                             | "400mr-hostoffset-static.par"
                             | "400mr-hostsweep.par"
+                            | "400mr-homopair.par"
                             | "400mr-homodec.par"
                             | "400mr-homodec-sam.par"
                             | "400mr-hostsweep-offset.par"
@@ -1953,6 +1956,7 @@ mod tests {
                     | "400mr-hostoffset.par"
                     | "400mr-hostoffset-static.par"
                     | "400mr-hostsweep.par"
+                    | "400mr-homopair.par"
                     | "400mr-homodec.par"
                     | "400mr-homodec-sam.par"
                     | "400mr-hostsweep-offset.par"

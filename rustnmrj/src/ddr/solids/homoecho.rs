@@ -46,10 +46,6 @@ impl HomoProgram {
         }
     }
 
-    pub(in super::super) fn waveform(params: &Parameters) -> Result<Self> {
-        Self::waveform_on(params, "Hhdec1")
-    }
-
     pub(in super::super) fn waveform_on(params: &Parameters, suffix: &str) -> Result<Self> {
         let number = |prefix: &str| {
             let name = format!("{prefix}{suffix}");

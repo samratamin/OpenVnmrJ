@@ -1065,14 +1065,36 @@ fn coherent_train_start(
     })
 }
 
-fn homonuclear_duration(caller: Caller<'_, State<'_>>) -> Result<f64, Error> {
-    crate::ddr::homonuclear_duration(caller.data().params)
+fn homonuclear_index(index: i32) -> Result<u32, Error> {
+    if !(1..=3).contains(&index) {
+        return Err(Error::new(
+            "400-MR getmpdec supports hdec1H, hdec2H and hdec3H",
+        ));
+    }
+    Ok(index as u32)
+}
+
+fn homonuclear_duration(caller: Caller<'_, State<'_>>, index: i32) -> Result<f64, Error> {
+    crate::ddr::homonuclear_duration(caller.data().params, homonuclear_index(index)?)
         .map_err(|error| Error::new(format!("{error:#}")))
 }
 
-fn homonuclear_start(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
+fn homonuclear_start(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    index: i32,
+    record: i32,
+) -> Result<(), Error> {
     let channel = checked_channel(channel)?;
-    caller.data_mut().emit(Event::HomonuclearStart(channel))
+    let index = homonuclear_index(index)?;
+    if !(0..=255).contains(&record) {
+        return Err(Error::new("400-MR getmpdec record index is outside 0–255"));
+    }
+    caller.data_mut().emit(Event::HomonuclearStart {
+        channel,
+        index,
+        record: record as u32,
+    })
 }
 
 fn offset_pulse_phase(

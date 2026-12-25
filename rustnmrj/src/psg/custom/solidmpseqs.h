@@ -15,7 +15,7 @@ typedef struct {
     double telem;
     int nelem;
     int n90;
-    int calc, nRec, iSuper, initial_supercycle;
+    int calc, nRec, iSuper, initial_supercycle, homonuclear;
     double phAccum, phInt, initial_phase, initial_remainder;
 } MPSEQ;
 

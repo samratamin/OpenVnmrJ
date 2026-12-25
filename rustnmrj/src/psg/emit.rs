@@ -189,7 +189,7 @@ impl PsgParameters {
                             | custom::Event::CoherentTrainStart { .. }
                             | custom::Event::SweepStart { .. }
                             | custom::Event::OffsetPulseStart { .. }
-                            | custom::Event::HomonuclearStart(_)
+                            | custom::Event::HomonuclearStart { .. }
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
                             | custom::Event::SolidDseqStop(_)
