@@ -255,3 +255,6 @@ capacity reply and requires the host to retry the query before download.
   gradient, and homospoil. The companion cases verify signed gradient
   amplitudes and CW or off decoupling. The fixtures use the original
   low-power PFG and a 512-point FID.
+- The four `400mr-hostdseq` cases use the saved TPPM, SPINAL, CW, and off
+  settings through the custom C PSG API and explicitly open and close the
+  receiver. Controller records, FID collection, and abort are compared.

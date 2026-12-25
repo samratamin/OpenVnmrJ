@@ -21,6 +21,7 @@ use wasmi::{
 const HEADER: &str = include_str!("standard.h");
 const PBOX_HEADER: &str = include_str!("Pbox_psg.h");
 const SOLID_HEADER: &str = include_str!("solidstandard.h");
+const DSEQ_HEADER: &str = include_str!("soliddseq.h");
 const DUTY_HEADER: &str = include_str!("soliddutycycle.h");
 const RUNTIME: &str = include_str!("psg.c");
 const TEXT_BYTES: usize = 256;
@@ -95,6 +96,7 @@ impl Compiler {
         fs::write(work.join("standard.h"), HEADER)?;
         fs::write(work.join("Pbox_psg.h"), PBOX_HEADER)?;
         fs::write(work.join("solidstandard.h"), SOLID_HEADER)?;
+        fs::write(work.join("soliddseq.h"), DSEQ_HEADER)?;
         fs::write(work.join("soliddutycycle.h"), DUTY_HEADER)?;
         fs::write(work.join("psg.c"), RUNTIME)?;
         fs::write(work.join("sequence.c"), contents)?;
@@ -245,6 +247,8 @@ impl Program {
         linker.func_wrap("psg", "xgate", xgate)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
+        linker.func_wrap("psg", "solid_dseq_on", solid_dseq_on)?;
+        linker.func_wrap("psg", "solid_dseq_off", solid_dseq_off)?;
         linker.func_wrap("psg", "spinlock", spinlock)?;
         linker.func_wrap("psg", "transmit_gate", transmit_gate)?;
         linker.func_wrap("psg", "table", table)?;
@@ -280,8 +284,11 @@ impl Program {
             "Custom C PSG left a real-time conditional open"
         );
         ensure!(
-            state.status.is_some(),
-            "Custom sequence requires a VNMR status block"
+            state.status.is_some()
+                || state.events.iter().any(|event| {
+                    matches!(event, Event::StartAcquisition(_) | Event::Acquire { .. })
+                }),
+            "Custom sequence requires a VNMR status block or explicit acquisition"
         );
         Ok(state.events)
     }
@@ -940,6 +947,68 @@ fn program_stop(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), E
     caller
         .data_mut()
         .emit(Event::ProgramStop(checked_channel(channel)?))
+}
+
+fn solid_dseq_on(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    suffix: i32,
+    mode: i32,
+    power: f64,
+    width: f64,
+    angle: f64,
+    increment: f64,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    let suffix = read_string(&caller, suffix)?;
+    let mode = read_string(&caller, mode)?;
+    if suffix.is_empty()
+        || !suffix.bytes().all(|value| value.is_ascii_alphanumeric())
+        || !matches!(
+            mode.as_str(),
+            "tppm" | "spinal" | "spinal2" | "waltz" | "paris"
+        )
+        || !(0.0..=4095.0).contains(&power)
+        || !(0.0..=100e-6).contains(&width)
+        || !(0.0..=360.0).contains(&angle)
+        || !(-360.0..=360.0).contains(&increment)
+    {
+        return Err(Error::new(
+            "Invalid parameter in 400-MR Solidspack decoupling",
+        ));
+    }
+    if power == 0.0 {
+        return Ok(());
+    }
+    let cw = match mode.as_str() {
+        "waltz" | "paris" => {
+            if width <= 0.5e-6 {
+                return Err(Error::new(
+                    "400-MR WALTZ/PARIS waveform needs a state longer than 0.5 µs",
+                ));
+            }
+            false
+        }
+        _ => width <= 0.5e-6 || angle == 0.0,
+    };
+    let waveform = (!cw).then_some(super::SolidDseq {
+        suffix,
+        mode,
+        width,
+        angle,
+        increment,
+    });
+    caller.data_mut().emit(Event::SolidDseqStart {
+        channel,
+        power,
+        waveform,
+    })
+}
+
+fn solid_dseq_off(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
+    caller
+        .data_mut()
+        .emit(Event::SolidDseqStop(checked_channel(channel)?))
 }
 
 fn transmit_gate(mut caller: Caller<'_, State<'_>>, channel: i32, on: i32) -> Result<(), Error> {

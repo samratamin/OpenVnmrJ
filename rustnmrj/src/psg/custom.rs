@@ -78,6 +78,14 @@ pub(crate) struct TablePhase {
     pub lookup: [u32; 2],
 }
 
+pub(crate) struct SolidDseq {
+    pub suffix: String,
+    pub mode: String,
+    pub width: f64,
+    pub angle: f64,
+    pub increment: f64,
+}
+
 pub(crate) enum Event {
     Status {
         acquire: bool,
@@ -140,6 +148,12 @@ pub(crate) enum Event {
         resolution: f64,
     },
     ProgramStop(usize),
+    SolidDseqStart {
+        channel: usize,
+        power: f64,
+        waveform: Option<SolidDseq>,
+    },
+    SolidDseqStop(usize),
     Spinlock {
         channel: usize,
         name: String,
@@ -923,6 +937,8 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::EndAcquisition
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
+            | Event::SolidDseqStart { .. }
+            | Event::SolidDseqStop(_)
             | Event::Spinlock { .. }
             | Event::TransmitGate { .. }
             | Event::GradientLevel(_)

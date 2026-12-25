@@ -962,6 +962,7 @@ mod tests {
             "psglib/hostquadduplex.c",
             "psglib/hostquadprog.c",
             "psglib/hostinterleave.c",
+            "psglib/hostdseq.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1090,6 +1091,10 @@ mod tests {
                     "400mr-hostquadduplex.par",
                     "400mr-hostquadprog.par",
                     "400mr-hostinterleave.par",
+                    "400mr-hostdseq.par",
+                    "400mr-hostdseq-spinal.par",
+                    "400mr-hostdseq-cw.par",
+                    "400mr-hostdseq-off.par",
                     "400mr-hosttabmath.par",
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
@@ -1145,6 +1150,47 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_solid_decoupling_rejects_unmatched_gates_and_overpower() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostdseq.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostdseq.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (statement, replacement, expected) in [
+            (
+                "_dseqon(dec);",
+                "dec.t.a = 4096; _dseqon(dec);",
+                "Invalid parameter",
+            ),
+            ("_dseqon(dec);", "", "No Solidspack decoupling is active"),
+            ("_dseqoff(dec);", "", "must turn off programmed decoupling"),
+        ] {
+            std::fs::write(&source, original.replace(statement, replacement)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostdseq.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid Solidspack decoupling must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

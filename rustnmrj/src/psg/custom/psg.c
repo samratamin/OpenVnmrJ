@@ -4,6 +4,7 @@
 
 #include "Pbox_psg.h"
 #include "soliddutycycle.h"
+#include "soliddseq.h"
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
@@ -28,6 +29,9 @@ HOST("program_start") void psg_program_start(int channel, const char *name,
 HOST("spinlock") void psg_spinlock(int channel, const char *name, double width90,
                                     double resolution, codeint phase, int cycles);
 HOST("program_stop") void psg_program_stop(int channel);
+HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
+                                           double power, double width, double phase, double increment);
+HOST("solid_dseq_off") void psg_solid_dseq_off(int channel);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
 HOST("receiver_gate") void psg_receiver_gate(int on);
@@ -132,6 +136,91 @@ void decspinlock(const char *name, double width90, double resolution, codeint ph
 {
     psg_spinlock(1, name, width90, resolution, phase, cycles);
 }
+static int text_equal(const char *first, const char *second)
+{
+    while (*first && *first == *second) {
+        ++first;
+        ++second;
+    }
+    return *first == *second;
+}
+
+static DSEQ_RF *solid_dseq_rf(DSEQ *sequence)
+{
+    if (text_equal(sequence->seq, "tppm")) return &sequence->t;
+    if (text_equal(sequence->seq, "spinal")) return &sequence->s;
+    if (text_equal(sequence->seq, "spinal2")) return &sequence->r;
+    if (text_equal(sequence->seq, "waltz")) return &sequence->w;
+    if (text_equal(sequence->seq, "paris")) return &sequence->p;
+    abort_message("Unknown Solidspack decoupling sequence");
+    return &sequence->t;
+}
+
+static void dseq_parameter(char *name, const char *prefix, const DSEQ *sequence, const char *mode)
+{
+    const char *parts[] = {prefix, sequence->suffix, mode};
+    unsigned length = 0;
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        for (const char *value = parts[i]; *value; ++value) {
+            if (length + 1 >= MAXSTR) abort_message("Solidspack parameter name is too long");
+            name[length++] = *value;
+        }
+    }
+    name[length] = 0;
+}
+
+DSEQ getdseq(const char *suffix)
+{
+    DSEQ sequence = {0};
+    unsigned i = 0;
+    for (; suffix[i]; ++i) {
+        if (i + 1 >= sizeof(sequence.suffix)) abort_message("Solidspack decoupling suffix is too long");
+        sequence.suffix[i] = suffix[i];
+    }
+    if (i == 0) abort_message("Solidspack decoupling needs a parameter suffix");
+    char name[MAXSTR];
+    dseq_parameter(name, "", &sequence, "seq");
+    getstr(name, sequence.seq);
+    DSEQ_RF *rf = solid_dseq_rf(&sequence);
+    dseq_parameter(name, "ch", &sequence, sequence.seq);
+    getstr(name, rf->ch);
+    dseq_parameter(name, "a", &sequence, sequence.seq);
+    rf->a = getval(name);
+    dseq_parameter(name, "pw", &sequence, sequence.seq);
+    rf->pw = getval(name);
+    dseq_parameter(name, "ph", &sequence, sequence.seq);
+    rf->ph = getvalnwarn(name);
+    dseq_parameter(name, "alp", &sequence, sequence.seq);
+    rf->alp = getvalnwarn(name);
+    return sequence;
+}
+
+static int dseq_channel(const char *name)
+{
+    if (text_equal(name, "obs")) return 0;
+    if (text_equal(name, "dec")) return 1;
+    abort_message("400-MR Solidspack decoupling requires channel obs or dec");
+    return -1;
+}
+
+void _dseqon(DSEQ sequence)
+{
+    DSEQ_RF *rf = solid_dseq_rf(&sequence);
+    if (rf->preset1 || rf->preset2 || rf->offstdelay != 0.0) {
+        abort_message("400-MR Solidspack decoupling requires its standard RF gate timing");
+    }
+    if (rf->a != 0.0) {
+        psg_solid_dseq_on(dseq_channel(rf->ch), sequence.suffix, sequence.seq,
+                          rf->a, rf->pw, rf->ph, rf->alp);
+    }
+}
+
+void _dseqoff(DSEQ sequence)
+{
+    DSEQ_RF *rf = solid_dseq_rf(&sequence);
+    if (rf->a != 0.0) psg_solid_dseq_off(dseq_channel(rf->ch));
+}
+
 void obsprgoff(void) { psg_program_stop(0); }
 void decprgon(const char *name, double width90, double resolution)
 {

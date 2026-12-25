@@ -184,6 +184,8 @@ impl PsgParameters {
                             | custom::Event::EndAcquisition
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
+                            | custom::Event::SolidDseqStart { .. }
+                            | custom::Event::SolidDseqStop(_)
                             | custom::Event::Spinlock { .. }
                             | custom::Event::TransmitGate { .. }
                             | custom::Event::GradientLevel(_)

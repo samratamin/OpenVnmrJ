@@ -239,6 +239,11 @@ in the new acquisition's parameter copy.
   each indirect delay and phase value. The module has an instruction
   budget, constrained memory, and no filesystem or network imports.
   Its PSG calls go through Rust validation and firmware record generation.
+  `solidstandard.h` provides `getdseq`, `_dseqon`, and `_dseqoff`
+  for saved Solidspack waveforms. The Rust compiler generates the patterns
+  for TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS on RF1 or RF2. An RF amplitude
+  of zero leaves the channel idle. An explicitly timed sequence can open and
+  close the receiver without a status block.
   `rotorsync` uses the console rotor-trigger opcode with bounded runtime
   counts, the saved `srate`, and a MAS spinner configured in VNMR globals.
   `xgate` waits for an external trigger count on the VARDDS profile.

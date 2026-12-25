@@ -1494,6 +1494,14 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostquadprog.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinterleave.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostinterleave.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostdseq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostdseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostdseq-spinal.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostdseq-spinal.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostdseq-cw.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostdseq-cw.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostdseq-off.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostdseq-off.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
@@ -1591,6 +1599,10 @@ mod tests {
                             | "400mr-hostquadduplex.par"
                             | "400mr-hostquadprog.par"
                             | "400mr-hostinterleave.par"
+                            | "400mr-hostdseq.par"
+                            | "400mr-hostdseq-spinal.par"
+                            | "400mr-hostdseq-cw.par"
+                            | "400mr-hostdseq-off.par"
                     ));
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
@@ -1626,6 +1638,10 @@ mod tests {
                     | "400mr-hostquadduplex.par"
                     | "400mr-hostquadprog.par"
                     | "400mr-hostinterleave.par"
+                    | "400mr-hostdseq.par"
+                    | "400mr-hostdseq-spinal.par"
+                    | "400mr-hostdseq-cw.par"
+                    | "400mr-hostdseq-off.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();

@@ -7,7 +7,7 @@ use super::{DEC_STATES, DECPROGOFF, DECPROGON, Fifo, Record, delay_ticks};
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
-pub(super) struct Decoupler {
+pub(in super::super) struct Decoupler {
     power: u32,
     state: u32,
     cycle: u32,
@@ -16,7 +16,6 @@ pub(super) struct Decoupler {
 
 impl Decoupler {
     pub(super) fn read(params: &Parameters, suffix: &str) -> Result<Self> {
-        const SPINAL_SIGNS: [f64; 8] = [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0];
         let scheme = format!("{suffix}seq");
         let mode = params
             .text(&scheme)
@@ -43,17 +42,32 @@ impl Decoupler {
         } else {
             value("pw", 0.500_001e-6, 100e-6)?
         };
+        let angle = if matches!(mode, "tppm" | "spinal" | "spinal2") {
+            value("ph", 0.001, 360.0)?
+        } else {
+            0.0
+        };
+        let increment = if mode == "spinal2" {
+            value("alp", -360.0, 360.0)?
+        } else {
+            0.0
+        };
+        Ok(Self::from_solid_dseq(mode, power, width, angle, increment))
+    }
+
+    pub(in super::super) fn from_solid_dseq(
+        mode: &str,
+        power: f64,
+        width: f64,
+        angle: f64,
+        increment: f64,
+    ) -> Self {
+        const SPINAL_SIGNS: [f64; 8] = [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0];
         let state = delay_ticks(width) as u32;
         let mut words = Vec::new();
         let mut states = DEC_STATES;
         match mode {
             "tppm" | "spinal" | "spinal2" => {
-                let angle = value("ph", 0.001, 360.0)?;
-                let increment = if mode == "spinal2" {
-                    value("alp", -360.0, 360.0)?
-                } else {
-                    angle / 2.0
-                };
                 let (signs, phases) = if mode == "tppm" {
                     (
                         [1.0; 8],
@@ -99,12 +113,16 @@ impl Decoupler {
             "paris" => words.extend([phase_word(0.0), phase_word(180.0)].repeat(32)),
             _ => unreachable!("decoupling mode validated above"),
         }
-        Ok(Self {
+        Self {
             power: (power * (65535.0 / 4095.0)) as u32,
             state,
             cycle: states * state,
             words,
-        })
+        }
+    }
+
+    pub(in super::super) fn into_waveform(self) -> (u32, u32, Vec<u32>) {
+        (self.state, self.cycle / self.state, self.words)
     }
 
     pub(super) fn record(&self, id: u32) -> Record {

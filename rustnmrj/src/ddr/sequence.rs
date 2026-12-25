@@ -1078,6 +1078,7 @@ impl Custom {
         let mut loops: Vec<LoopFrame> = Vec::new();
         let mut conditionals: Vec<ConditionalFrame> = Vec::new();
         let mut programmed = [false; 2];
+        let mut solid_dseq = [None; 2];
         let mut acquisition_program = false;
         let mut transmit = [false; 2];
         let mut receiver_on = false;
@@ -1120,6 +1121,8 @@ impl Custom {
                         custom::Event::Status { .. }
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
+                            | custom::Event::SolidDseqStart { .. }
+                            | custom::Event::SolidDseqStop(_)
                             | custom::Event::RotorSync { .. }
                             | custom::Event::ExternalGate(_)
                             | custom::Event::StartAcquisition(_)
@@ -1174,6 +1177,10 @@ impl Custom {
                     events.push(Event::SpareLine { channel, mask, on });
                 }
                 custom::Event::Status { acquire } => {
+                    ensure!(
+                        solid_dseq.iter().all(Option::is_none),
+                        "Stop Solidspack decoupling before changing VNMR status"
+                    );
                     ensure!(
                         !acquire || offsets == saved_offsets,
                         "Restore saved RF offsets before acquisition"
@@ -1383,6 +1390,60 @@ impl Custom {
                     events.push(acquisition.segment(params, points, dwell)?);
                 }
                 custom::Event::EndAcquisition => events.push(acquisition.finish(params)?),
+                custom::Event::SolidDseqStart {
+                    channel,
+                    power,
+                    waveform,
+                } => {
+                    ensure!(
+                        !programmed[channel]
+                            && !transmit[channel]
+                            && solid_dseq[channel].is_none()
+                            && loops.is_empty()
+                            && (channel != 0 || !receiver_on)
+                            && !acquisition.closed,
+                        "400-MR Solidspack decoupling requires idle RF before acquisition and outside hardware loops"
+                    );
+                    let waveform = waveform
+                        .map(|waveform| patterns.solid_decoupling(channel, waveform, power))
+                        .transpose()?;
+                    programmed[channel] = waveform.is_some();
+                    transmit[channel] = true;
+                    solid_dseq[channel] = Some(waveform.is_some());
+                    events.push(Event::AmplifierBlank {
+                        channel,
+                        blank: false,
+                    });
+                    events.push(Event::TransmitGate { channel, on: true });
+                    let fine = nf(power)?;
+                    events.push(if channel == 0 {
+                        Event::FinePower(fine)
+                    } else {
+                        Event::DecFinePower(fine)
+                    });
+                    if let Some(waveform) = waveform {
+                        events.push(Event::ProgramStart { channel, waveform });
+                    }
+                }
+                custom::Event::SolidDseqStop(channel) => {
+                    ensure!(
+                        loops.is_empty(),
+                        "400-MR Solidspack decoupling must stop outside hardware loops"
+                    );
+                    let shaped = solid_dseq[channel]
+                        .take()
+                        .context("No Solidspack decoupling is active on this 400-MR RF channel")?;
+                    if shaped {
+                        events.push(Event::ProgramStop(channel));
+                    }
+                    events.push(Event::TransmitGate { channel, on: false });
+                    events.push(Event::AmplifierBlank {
+                        channel,
+                        blank: false,
+                    });
+                    programmed[channel] = false;
+                    transmit[channel] = false;
+                }
                 custom::Event::ProgramStart {
                     channel,
                     name,
@@ -1431,7 +1492,9 @@ impl Custom {
                         "400-MR hardware loop cannot stop a decoupling program that started outside it"
                     );
                     ensure!(
-                        programmed[channel] && !(channel == 1 && acquisition_program),
+                        programmed[channel]
+                            && solid_dseq[channel].is_none()
+                            && !(channel == 1 && acquisition_program),
                         "400-MR RF{} has no active explicit decoupling program",
                         channel + 1
                     );
@@ -1462,6 +1525,10 @@ impl Custom {
                     events.push(Event::AmplifierBlank { channel, blank });
                 }
                 custom::Event::TransmitGate { channel, on } => {
+                    ensure!(
+                        solid_dseq[channel].is_none(),
+                        "Use _dseqoff before changing the transmitter during Solidspack decoupling"
+                    );
                     ensure!(
                         !on || channel != 0 || !receiver_on,
                         "Use rcvroff before enabling RF1"
@@ -1622,7 +1689,10 @@ impl Custom {
             "Clear the 400-MR RF spare lines before the end of the scan"
         );
         ensure!(
-            !programmed[0] && programmed[1] == acquisition_program && !transmit.contains(&true),
+            !programmed[0]
+                && programmed[1] == acquisition_program
+                && !transmit.contains(&true)
+                && solid_dseq.iter().all(Option::is_none),
             "Custom 400-MR PSG must turn off programmed decoupling and transmit gates before acquisition"
         );
         ensure!(

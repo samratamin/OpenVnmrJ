@@ -26,7 +26,7 @@ pub(super) fn is_gradient_experiment(name: &str) -> bool {
 
 #[path = "solids/spin.rs"]
 mod spin;
-use decoupling::Decoupler;
+pub(super) use decoupling::Decoupler;
 pub(super) use spin::rotary_duration;
 #[path = "solids/depth.rs"]
 mod depth;

@@ -74,6 +74,51 @@ impl Patterns {
         self.decoupling_with_scheme(channel, runtime, name, time_base, 0)
     }
 
+    pub fn solid_decoupling(
+        &mut self,
+        channel: usize,
+        settings: crate::psg::custom::SolidDseq,
+        power: f64,
+    ) -> Result<Decoupling> {
+        let name = format!("\0solid/{}{}", settings.suffix, settings.mode);
+        let (state_ticks, states, words) = super::solids::Decoupler::from_solid_dseq(
+            &settings.mode,
+            power,
+            settings.width,
+            settings.angle,
+            settings.increment,
+        )
+        .into_waveform();
+        let words_per_state = words.len() as u32 / states;
+        let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
+        let patterns = &mut self.0[channel];
+        let id = if let Some(entry) = patterns.iter().find(|entry| {
+            entry.name == name && entry.pattern.states == states && entry.pattern.words == words
+        }) {
+            entry.id
+        } else {
+            ensure!(
+                patterns.len() < 128,
+                "Too many 400-MR RF waveforms on channel {}",
+                channel + 1
+            );
+            patterns.push(NamedPattern {
+                name,
+                id: next_id,
+                optimized_decoupling: Some(true),
+                pattern: RfPattern { words, states },
+            });
+            next_id
+        };
+        Ok(Decoupling {
+            id,
+            state_ticks,
+            cycle_ticks: u64::from(state_ticks) * u64::from(states),
+            words_per_state,
+            async_scheme: 0,
+        })
+    }
+
     pub fn acquisition_decoupling(
         &mut self,
         runtime: &Path,

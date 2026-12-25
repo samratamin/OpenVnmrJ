@@ -7,5 +7,6 @@
 
 #include "standard.h"
 #include "soliddutycycle.h"
+#include "soliddseq.h"
 
 #endif
