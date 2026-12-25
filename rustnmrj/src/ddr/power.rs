@@ -179,7 +179,17 @@ pub(super) fn check_three_channel_solids(
         let requested = params
             .number(name)
             .with_context(|| format!("Missing RF{number} {name}"))?;
-        let coarse = startup.channels[channel].upper_coarse_power(requested)?;
+        let upper = elements
+            .iter()
+            .filter_map(|element| {
+                element
+                    .solid
+                    .as_ref()?
+                    .additional_coarse_power()
+                    .map(|coarse| coarse[channel])
+            })
+            .fold(requested, f64::max);
+        let coarse = startup.channels[channel].upper_coarse_power(upper)?;
         let full_power = alarm.calibration * 10.0_f64.powf((coarse - 47.0) / 10.0);
         let mut energy = 0.0;
         for (index, element) in elements.iter().enumerate() {

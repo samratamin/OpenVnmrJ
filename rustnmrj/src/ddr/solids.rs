@@ -173,6 +173,8 @@ mod saturation;
 mod seac7;
 #[path = "solids/tancpxhdec.rs"]
 mod tancpxhdec;
+#[path = "solids/tancpxyr.rs"]
+mod tancpxyr;
 #[path = "solids/toss.rs"]
 mod toss;
 #[path = "solids/toss5.rs"]
@@ -312,6 +314,7 @@ pub(super) const PARAMETERS: &[&str] = &[
     "tHX",
     "aHhx",
     "aXhx",
+    "aYramp",
     "dHX",
     "ofHX",
     "pwHtilt",
@@ -454,6 +457,7 @@ pub(super) struct Onepul {
     double_contact: Option<dcptan::DoubleContact>,
     dual_pulse: Option<onepulxyr::DualPulse>,
     ineptxy: Option<ineptxy::Inept>,
+    paired_contact: Option<tancpxyr::PairedContact>,
     redor: Option<redor::Redor>,
     redor2: Option<redor2::Symmetric>,
     spin: Option<spin::Spin>,
@@ -498,6 +502,8 @@ pub(super) struct Onepul {
     shaped_two: Option<pboxpulse::ShapedTwoPul>,
     shaped_refocused: Option<pboxpulse::Refocused>,
     shaped_jmas: Option<pboxpulse::Jmas>,
+    jmas_xy: Option<pboxpulse::JmasXy>,
+    fsredor: Option<pboxpulse::FrequencySelective>,
     seac7: Option<seac7::Seac7>,
     tancpxhdec: Option<tancpxhdec::HeteronuclearDecoupling>,
     proton_correlation: Option<hh2dhdec::ProtonCorrelation>,
@@ -680,6 +686,7 @@ pub(super) struct IndirectAssets {
     super2d: Option<Arc<super2d::Settings>>,
     pisema: Option<Arc<pisema::Settings>>,
     shaped_jmas: Option<Arc<pboxpulse::JmasSettings>>,
+    jmas_xy: Option<Arc<pboxpulse::JmasXySettings>>,
     tancpxhdec: Option<Arc<tancpxhdec::Settings>>,
     proton_correlation: Option<Arc<hh2dhdec::Settings>>,
     mas_hmqc: Option<Arc<mas_hmqc::Settings>>,
@@ -731,6 +738,9 @@ impl IndirectAssets {
                 .transpose()?,
             shaped_jmas: (params.text("seqfil") == Some("jmascacosh2d"))
                 .then(|| pboxpulse::JmasSettings::read(params).map(Arc::new))
+                .transpose()?,
+            jmas_xy: matches!(params.text("seqfil"), Some("jmasnca2d" | "jmasnco2d"))
+                .then(|| pboxpulse::JmasXySettings::read(params, maximum).map(Arc::new))
                 .transpose()?,
             super2d: (params.text("seqfil") == Some("super2d"))
                 .then(|| super2d::Settings::read(params).map(Arc::new))
@@ -791,6 +801,7 @@ impl Onepul {
             super2d: super_settings,
             pisema: pisema_settings,
             shaped_jmas: jmas_settings,
+            jmas_xy: jmas_xy_settings,
             tancpxhdec: hdec_settings,
             proton_correlation: hh_settings,
             mas_hmqc: hmqc_settings,
@@ -813,7 +824,7 @@ impl Onepul {
                         .and_then(super::startup::quadrupolar_frequency)
                         .is_some())
                 && params.text("dn") == Some("H1")
-                || (sequence == Some("onepulxyr")
+                || (matches!(sequence, Some("onepulxyr" | "tancpxyr"))
                     && params.text("tn") == Some("C13")
                     && params.text("dn") == Some("N15")
                     && params.text("dn2") == Some("H1"))
@@ -868,6 +879,9 @@ impl Onepul {
         )
         .then(|| ineptxy::Inept::read(params))
         .transpose()?;
+        let paired_contact = (sequence == Some("tancpxyr"))
+            .then(|| tancpxyr::PairedContact::read(params))
+            .transpose()?;
         let redor = matches!(sequence, Some("redor1onepul" | "redor1tancp"))
             .then(|| redor::Redor::read(params))
             .transpose()?;
@@ -950,6 +964,9 @@ impl Onepul {
                 "400-MR interrupted refocusing requires saved TPPM or SPINAL decoupling"
             );
         }
+        let fsredor = (sequence == Some("fsredor"))
+            .then(|| pboxpulse::FrequencySelective::read(params))
+            .transpose()?;
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if homoecho.is_some() || hh_settings.is_some() {
@@ -966,6 +983,8 @@ impl Onepul {
             || super_settings.is_some()
             || pisema_settings.is_some()
             || jmas_settings.is_some()
+            || jmas_xy_settings.is_some()
+            || fsredor.is_some()
             || hmqc_settings.is_some()
             || hsqc_settings.is_some()
             || offset_hetcor_settings.is_some()
@@ -990,6 +1009,7 @@ impl Onepul {
             || redor2.is_some()
             || dual_pulse.is_some()
             || ineptxy.is_some()
+            || paired_contact.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -1001,8 +1021,10 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = matches!(sequence, Some("tancpxref" | "r2inv1d" | "seac71d"))
-            || matches!(sequence, Some("redor1tancp" | "redor2tancp"))
+        let cross_polarization = matches!(
+            sequence,
+            Some("tancpxref" | "r2inv1d" | "seac71d" | "fsredor")
+        ) || matches!(sequence, Some("redor1tancp" | "redor2tancp"))
             || trapdor.is_some()
             || moist.is_some()
             || masapt.is_some()
@@ -1059,8 +1081,12 @@ impl Onepul {
             (0, 0.0)
         } else if let Some(experiment) = &ineptxy {
             (experiment.x_power, 0.0)
+        } else if jmas_xy_settings.is_some() {
+            (0, 0.0)
         } else if let Some(contact) = &double_contact {
             (contact.x_yx, 0.0)
+        } else if let Some(contact) = &paired_contact {
+            (contact.x_power, 0.0)
         } else if let Some(pulse) = &dual_pulse {
             (pulse.x_power, microseconds("pwX90", 0.05, 100.0)?)
         } else if decor.is_some() {
@@ -1093,6 +1119,12 @@ impl Onepul {
         if let Some(pulse) = &dual_pulse {
             let realized = delay_ticks(observe_width).max(pulse.y_width);
             tx = tx.max(realized as f64 / super::CLOCK);
+        }
+        if let Some(contact) = &paired_contact {
+            tx += contact.duty_seconds;
+        }
+        if let Some(experiment) = &fsredor {
+            tx += experiment.duty();
         }
         if let Some(decor) = &decor {
             let (_, maximum, _, _) = indirect.expect("Checked 2D timing");
@@ -1363,6 +1395,7 @@ impl Onepul {
         let mut super2d = None;
         let mut pisema = None;
         let mut shaped_jmas = None;
+        let mut jmas_xy = None;
         let mut tancpxhdec = None;
         let mut proton_correlation = None;
         let mut mas_hmqc = None;
@@ -1411,6 +1444,10 @@ impl Onepul {
                 );
                 tx += experiment.duty_time(&decoupling);
                 tancpxhdec = Some(experiment);
+            } else if let Some(settings) = jmas_xy_settings {
+                let experiment = pboxpulse::JmasXy::new(settings, evolution, quadrature)?;
+                tx += experiment.duty(&decoupling);
+                jmas_xy = Some(experiment);
             } else if let Some(settings) = jmas_settings {
                 let experiment = pboxpulse::Jmas::new(settings, evolution, quadrature)?;
                 tx += experiment.duty_time(&decoupling);
@@ -1730,6 +1767,7 @@ impl Onepul {
             double_contact,
             dual_pulse,
             ineptxy,
+            paired_contact,
             redor,
             redor2,
             spin,
@@ -1774,6 +1812,8 @@ impl Onepul {
             shaped_two,
             shaped_refocused,
             shaped_jmas,
+            jmas_xy,
+            fsredor,
             seac7,
             tancpxhdec,
             proton_correlation,
@@ -1809,9 +1849,11 @@ impl Onepul {
     }
 
     pub fn uses_decoupler(&self) -> bool {
-        self.contact.is_some()
+        self.jmas_xy.is_some()
+            || self.contact.is_some()
             || self.double_contact.is_some()
             || self.ineptxy.as_ref().is_some_and(ineptxy::Inept::mixes)
+            || self.paired_contact.is_some()
             || self.redor.as_ref().is_some_and(|experiment| {
                 experiment.cycles != 0 && experiment.mixing_power.is_some()
             })
@@ -1835,10 +1877,15 @@ impl Onepul {
     }
 
     pub(super) fn uses_third_transmitter(&self) -> bool {
-        self.trapdor.is_some()
+        self.fsredor
+            .as_ref()
+            .is_some_and(pboxpulse::FrequencySelective::starts_rf3)
+            || self.jmas_xy.is_some()
+            || self.trapdor.is_some()
             || self.double_contact.is_some()
             || self.dual_pulse.is_some()
             || self.ineptxy.is_some()
+            || self.paired_contact.is_some()
             || self
                 .redor
                 .as_ref()
@@ -1853,6 +1900,17 @@ impl Onepul {
                 .as_ref()
                 .and_then(AcquisitionDecoupling::bounded_dseq_power)
                 .is_some()
+    }
+
+    pub(super) fn additional_coarse_power(&self) -> Option<[f64; 3]> {
+        self.jmas_xy
+            .as_ref()
+            .map(pboxpulse::JmasXy::coarse)
+            .or_else(|| {
+                self.fsredor
+                    .as_ref()
+                    .map(pboxpulse::FrequencySelective::coarse)
+            })
     }
 
     pub(super) fn three_channel_power(&self) -> Option<[(u32, u64); 3]> {
@@ -1870,6 +1928,12 @@ impl Onepul {
                 ),
                 (trapdor.third_fine, trapdor.evolution),
             ]);
+        }
+        if let Some(experiment) = &self.jmas_xy {
+            return Some(experiment.power(h_acq));
+        }
+        if let Some(experiment) = &self.fsredor {
+            return Some(experiment.power(self, self.contact.as_ref()?, h_acq));
         }
         if let Some(contact) = &self.double_contact {
             return Some([
@@ -1897,6 +1961,9 @@ impl Onepul {
         }
         if let Some(experiment) = &self.ineptxy {
             return Some(experiment.power(h_acq));
+        }
+        if let Some(contact) = &self.paired_contact {
+            return Some(contact.power(h_acq));
         }
         if let Some(experiment) = &self.redor {
             let count = u64::from(experiment.cycles);
@@ -2069,6 +2136,11 @@ impl Onepul {
                 .as_ref()
                 .map_or(0, |experiment| experiment.ticks(self))
             + self.shaped_jmas.as_ref().map_or(0, pboxpulse::Jmas::ticks)
+            + self.jmas_xy.as_ref().map_or(0, pboxpulse::JmasXy::ticks)
+            + self
+                .fsredor
+                .as_ref()
+                .map_or(0, pboxpulse::FrequencySelective::ticks)
             + self
                 .rotational_resonance
                 .as_ref()
@@ -2120,6 +2192,10 @@ impl Onepul {
                 .as_ref()
                 .map_or(0, dcptan::DoubleContact::preparation_ticks)
             + self.ineptxy.as_ref().map_or(0, ineptxy::Inept::ticks)
+            + self
+                .paired_contact
+                .as_ref()
+                .map_or(0, tancpxyr::PairedContact::ticks)
             + self.redor.as_ref().map_or(0, redor::Redor::ticks)
             + self.redor2.as_ref().map_or(0, redor2::Symmetric::ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
@@ -2185,6 +2261,11 @@ impl Onepul {
             .as_ref()
             .map(inad::Inad::initial_phase)
             .into_iter()
+            .chain(
+                self.fsredor
+                    .as_ref()
+                    .map(pboxpulse::FrequencySelective::count_register),
+            )
             .chain(
                 self.quadrupolar
                     .as_ref()
@@ -2338,6 +2419,12 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_refocused {
             records.extend(experiment.pattern(self, node));
         }
+        if let Some(experiment) = &self.jmas_xy {
+            records.extend(experiment.patterns(node));
+        }
+        if let Some(experiment) = &self.fsredor {
+            records.extend(experiment.patterns(node));
+        }
         if let Some(experiment) = &self.shaped_jmas {
             records.extend(experiment.pattern(self, node));
         }
@@ -2469,6 +2556,12 @@ impl Onepul {
         if let Some(experiment) = &self.shaped_refocused {
             return experiment.acquisition_id(self);
         }
+        if self.jmas_xy.is_some() {
+            return 3;
+        }
+        if let Some(experiment) = &self.fsredor {
+            return experiment.acquisition_id();
+        }
         if let Some(experiment) = &self.shaped_jmas {
             return experiment.acquisition_id(self);
         }
@@ -2544,6 +2637,8 @@ impl Onepul {
                 && self.shaped_two.is_none()
                 && self.shaped_refocused.is_none()
                 && self.shaped_jmas.is_none()
+                && self.jmas_xy.is_none()
+                && self.fsredor.is_none()
                 && self.seac7.is_none()
                 && self.mas_hmqc.is_none()
                 && self.mas_hsqc.is_none()
@@ -2646,6 +2741,11 @@ impl Onepul {
             fifo.flush();
             return Ok(fifo.code);
         }
+        if let Some(contact) = &self.paired_contact {
+            contact.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
         if let Some(experiment) = &self.redor {
             experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
@@ -2677,6 +2777,16 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(experiment) = &self.shaped_two {
+            experiment.emit(self, &mut fifo, node, startup, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let (Some(experiment), Some(contact)) = (&self.fsredor, &self.contact) {
+            experiment.emit(self, contact, &mut fifo, node, startup, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.jmas_xy {
             experiment.emit(self, &mut fifo, node, startup, receive)?;
             fifo.flush();
             return Ok(fifo.code);

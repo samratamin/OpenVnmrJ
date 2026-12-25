@@ -9,6 +9,18 @@ The native compiler is compared with the original scalar, array, unequal
 gain and timing, and zero-X/RF2-off programs. The paired site records are
 synthetic calibration fixtures for the offline simulator.
 
+`400mr-dual-tancpxyr*.par` captures the original paired C13/N15 experiment
+on the same calibrated RF1/RF3 route. The comparisons include TPPM and CW,
+inactive RF2 readout, and an array of the Y contact amplitude.
+
+`400mr-rf3-jmasnca2d.par` and `400mr-rf3-jmasnco2d.par` exercise the saved
+States phases, indirect evolution, constant on-carrier HY contact and
+r-SNOB waveform. `400mr-rf3-fsredor*.par` covers original centered RF1/RF3
+waveforms, rotor timing, fine power, unequal widths, and abort.
+
+`400mr-hostrxphase*.par` captures custom receiver step size and phase in
+implicit and explicit sampling windows across saved d2 increments.
+
 `400mr-hostforceinit.par` captures a custom C PSG compiled by original NVPSG.
 It exercises `F_initval` with positive and negative fractional operands, a
 clipped positive value, and a real-time loop count, alongside legacy pulse

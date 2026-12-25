@@ -124,6 +124,9 @@ impl Program {
                     | "ineptxyrefonepul"
                     | "ineptxytancp"
                     | "ineptxyreftancp"
+                    | "jmasnca2d"
+                    | "jmasnco2d"
+                    | "fsredor"
             )
         ) {
             // The stock sequence sets these before copying acquisition parameters
@@ -135,6 +138,23 @@ impl Program {
                     ("toHY", "dec2"),
                     ("frYX", "dec2"),
                     ("toYX", "obs"),
+                ]);
+            } else if matches!(params.text("seqfil"), Some("jmasnca2d" | "jmasnco2d")) {
+                channels.extend([
+                    ("frHY", "dec"),
+                    ("toHY", "dec2"),
+                    ("chXshca", "obs"),
+                    ("chXshco", "obs"),
+                    ("chYsh", "dec2"),
+                    ("chHmixtppm", "dec"),
+                    ("chHmixspinal", "dec"),
+                ]);
+            } else if params.text("seqfil") == Some("fsredor") {
+                channels.extend([
+                    ("frHX", "dec"),
+                    ("toHX", "obs"),
+                    ("chRtppm", "dec"),
+                    ("chRspinal", "dec"),
                 ]);
             } else if matches!(
                 params.text("seqfil"),
@@ -174,10 +194,19 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
-        if params.text("seqfil") == Some("onepulxyr") {
-            for name in ["chHtppm", "chHspinal"] {
-                if params.text(name) != Some("dec2") {
-                    bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, "dec2")))?;
+        if matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr")) {
+            let mut channels = vec![("chHtppm", "dec2"), ("chHspinal", "dec2")];
+            if params.text("seqfil") == Some("tancpxyr") {
+                channels.extend([("frHX", "dec2"), ("toHX", "obs"), ("chYramp", "dec")]);
+                let duration = params.number("tHX").context("Missing tancpxyr tHX")?;
+                bytes = apply_numeric_overrides(
+                    bytes,
+                    &BTreeMap::from([("tYramp".to_owned(), duration)]),
+                )?;
+            }
+            for (name, channel) in channels {
+                if params.text(name) != Some(channel) {
+                    bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
                 }
             }
             params = Parameters::load_bytes(&bytes)?;
@@ -358,6 +387,20 @@ impl Program {
         }
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        // NVPSG keeps the requested step across generated elements. Each
+        // element's selector remains an ordered firmware instruction.
+        let mut step = 1.0;
+        let phase_steps = elements
+            .iter()
+            .map(|element| {
+                for event in &element.events {
+                    if let Event::ReceiverStep(requested) = event {
+                        step = *requested;
+                    }
+                }
+                step
+            })
+            .collect::<Vec<_>>();
         if sequence.checks_cosy_thermal_load() {
             super::power::check_cosy(&params, &site_globals, &startup, scan, &elements, &patterns)?;
         }
@@ -390,7 +433,9 @@ impl Program {
             .flat_map(|element| element.initial_phase.iter().copied())
             .collect::<Vec<_>>();
         let sets_indirect = sequence.sets_indirect_counter();
-        let increments = if sets_indirect { count / phases } else { 1 };
+        let manual_d2 = sequence.manual_d2_axis();
+        let (increments, stride) =
+            manual_d2.unwrap_or_else(|| (if sets_indirect { count / phases } else { 1 }, phases));
         let low_core = startup.low_core(scan, increments, &initial_phase);
         ensure!(
             (params.text("dn") == Some("C13") && !startup.is_shared_rf())
@@ -428,8 +473,9 @@ impl Program {
             let mut gradient_used = false;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
-                let indirect = (sets_indirect && count > 1 && (number - 1).is_multiple_of(phases))
-                    .then_some((number - 1) / phases);
+                let indirect = ((manual_d2.is_some() || sets_indirect && count > 1)
+                    && (number - 1).is_multiple_of(stride))
+                .then_some((number - 1) / stride % increments);
                 gradient_used |= element.uses_gradient();
                 if element.activates_gradient() {
                     active |= 0x200;
@@ -456,6 +502,7 @@ impl Program {
                         indirect,
                         active,
                         gradient_used,
+                        receiver_step: phase_steps[index],
                     },
                     element,
                 )
@@ -520,6 +567,7 @@ struct ScanIndex {
     indirect: Option<u32>,
     active: u32,
     gradient_used: bool,
+    receiver_step: f64,
 }
 
 fn scan_words(
@@ -532,6 +580,7 @@ fn scan_words(
         indirect,
         active,
         gradient_used,
+        receiver_step,
     }: ScanIndex,
     element: &Element,
 ) -> Result<Vec<u32>> {
@@ -610,8 +659,15 @@ fn scan_words(
         if !element.phase_code.is_empty() {
             emit_phase_code(&mut fifo, &element.phase_code);
         }
-        let (acquiring_with_rf, pulse_gate) =
-            scan_events(startup, node, &mut fifo, element, scan.nt, number)?;
+        let (acquiring_with_rf, pulse_gate) = scan_events(
+            startup,
+            node,
+            &mut fifo,
+            element,
+            scan.nt,
+            number,
+            receiver_step,
+        )?;
         if !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition()) {
             final_gate = pulse_gate;
         }
@@ -623,9 +679,13 @@ fn scan_words(
                     fifo.delay(startup.receiver.acquire + startup.receiver.alfa);
                     fifo.pending.push(0x0801_0010);
                 }
-                "ddr1" => startup
-                    .receiver
-                    .sample(&mut fifo, number, startup.receiver.alfa, false),
+                "ddr1" => startup.receiver.sample_with_phase_step(
+                    &mut fifo,
+                    number,
+                    startup.receiver.alfa,
+                    false,
+                    receiver_step,
+                ),
                 _ if !acquiring_with_rf => {
                     fifo.delay(startup.receiver.acquire + startup.receiver.alfa)
                 }
@@ -695,6 +755,7 @@ fn scan_events(
     element: &Element,
     scans: u32,
     number: u32,
+    receiver_step: f64,
 ) -> Result<(bool, Option<u32>)> {
     let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
@@ -715,6 +776,7 @@ fn scan_events(
         scans,
         number,
         sampled: false,
+        receiver_step,
         running: None,
     };
     compiler.emit(fifo, &element.events)?;
@@ -750,6 +812,7 @@ struct Timeline<'a> {
     scans: u32,
     number: u32,
     sampled: bool,
+    receiver_step: f64,
     running: Option<RunningProgram>,
 }
 
@@ -910,7 +973,17 @@ impl Timeline<'_> {
                 fifo.delay(ticks);
             }
             Event::StartAcquisition(ticks) if self.node == "ddr1" => {
-                self.startup.receiver.begin(fifo, self.number, ticks);
+                self.startup.receiver.begin_with_phase_step(
+                    fifo,
+                    self.number,
+                    ticks,
+                    self.receiver_step,
+                );
+            }
+            Event::ReceiverPhase(register) if self.node == "ddr1" => {
+                fifo.flush();
+                // ACode32.h defines SETPVAR_DDR with decimal opcode 216.
+                fifo.code.extend([0xacd0_00d8, register as u32]);
             }
             Event::Acquire(ticks) | Event::AdcAcquire(ticks) if self.node == "ddr1" => {
                 self.startup

@@ -184,6 +184,13 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-tancpxdec2-y-cw.par", 1),
     ("400mr-rf3-decorcptan2d-dual.par", 4),
     ("400mr-rf3-decorcptan2d-y-off.par", 4),
+    ("400mr-rf3-fsredor-x-only.par", 1),
+    ("400mr-rf3-fsredor-xy.par", 1),
+    ("400mr-rf3-fsredor-no-train.par", 1),
+    ("400mr-rf3-fsredor-xy-offset.par", 1),
+    ("400mr-rf3-fsredor-quantized-x.par", 1),
+    ("400mr-rf3-fsredor-quantized-xy.par", 1),
+    ("400mr-rf3-fsredor-unequal-xy.par", 1),
     ("400mr-rf3-dcptan-tppm.par", 1),
     ("400mr-rf3-dcptan-cw.par", 1),
     ("400mr-rf3-dcptan-off.par", 1),
@@ -202,6 +209,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-ineptxyrefonepul.par", 1),
     ("400mr-rf3-ineptxytancp.par", 1),
     ("400mr-rf3-ineptxyreftancp.par", 1),
+    ("400mr-rf3-jmasnca2d.par", 4),
+    ("400mr-rf3-jmasnco2d.par", 4),
     ("400mr-tancp2drad.par", 6),
     ("400mr-tancp2drad-ramp.par", 6),
     ("400mr-jmascaco2d.par", 6),
@@ -505,13 +514,13 @@ impl Program {
             1
         };
         ensure!(
-            params.text("seqfil") == Some("onepulxyr")
+            matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr"))
                 && params.text("rfchannel") == Some("132")
                 && elements.is_multiple_of(2)
                 && u64::from(elements / 2) * u64::from(uploads) <= 64
                 && width == 4
                 && params.number("acqcycles") == Some(f64::from(elements / 2)),
-            "Two-receiver DDS requires the validated onepulxyr routing and at most 64 block uploads per receiver"
+            "Two-receiver DDS requires the validated paired solids routing and at most 64 block uploads per receiver"
         );
         Ok(())
     }
@@ -2427,6 +2436,21 @@ mod tests {
     }
 
     #[test]
+    fn receiver_phase_and_step_match_original_implicit_and_explicit_acquisition() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for name in [
+            "400mr-hostrxphase-implicit.par",
+            "400mr-hostrxphase-explicit.par",
+        ] {
+            eprintln!("Receiver phase reference {name}");
+            compare_native_dds_records(&fixtures, name, &fixtures);
+        }
+    }
+
+    #[test]
     fn native_dual_onepulxyr_matches_original_controller_records() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
         for name in [
@@ -2438,6 +2462,45 @@ mod tests {
             eprintln!("Original dual receiver reference {name}");
             compare_native_dds_records(&fixtures, name, &fixtures.join("sites/400mr-dual"));
         }
+    }
+
+    #[test]
+    fn native_dual_tancpxyr_compiles_constant_contacts_like_original() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for capture in ["tancpxyr", "tancpxyr-cw", "tancpxyr-off", "tancpxyr-array"] {
+            eprintln!("Paired CP reference {capture}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-dual-{capture}.par"),
+                &fixtures.join("sites/400mr-dual"),
+            );
+        }
+    }
+
+    #[test]
+    fn paired_contact_honors_rf3_fine_edits_and_the_site_thermal_limit() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let procpar = fixtures.join("400mr-dual-tancpxyr.par/procpar");
+        let runtime = fixtures.join("sites/400mr-dual");
+        assert!(super::timing::editable_parameter("aYramp"));
+        let edit = BTreeMap::from([("aYramp".to_owned(), 1800.0)]);
+        let edited =
+            Program::from_mr_site(&procpar, &runtime, &fixtures.join("global"), &edit, None)
+                .unwrap();
+        let saved = Parameters::load_bytes(&edited.procpar).unwrap();
+        assert_eq!(saved.number("aYramp"), Some(1800.0));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("global");
+        let mut global = fs::read(fixtures.join("global")).unwrap();
+        global.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&path, global).unwrap();
+        let error = Program::from_mr_site(&procpar, &runtime, &path, &edit, None)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -2523,6 +2586,89 @@ mod tests {
             .err()
             .expect("RF2 decoupling should use its physical coarse power");
         assert!(format!("{error:#}").contains("RF2 thermal"), "{error:#}");
+    }
+
+    #[test]
+    fn compares_frequency_selective_redor_with_original() {
+        for setting in [
+            "x-only",
+            "xy",
+            "no-train",
+            "xy-offset",
+            "quantized-x",
+            "quantized-xy",
+            "unequal-xy",
+        ] {
+            eprintln!("Frequency-selective REDOR {setting}");
+            compare_rf3_records(&format!("400mr-rf3-fsredor-{setting}.par"));
+        }
+    }
+
+    #[test]
+    fn frequency_selective_redor_checks_rotor_geometry_and_shape_power() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let file = fixtures.join("400mr-rf3-fsredor-xy.par/procpar");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        for (parameter, value, message) in [
+            ("srate", 75000.0, "hard pulses overlap"),
+            ("aYg", 4096.0, "Invalid fsredor aYg"),
+            ("d1", 0.03, "duty"),
+        ] {
+            let error = Program::from_mr_site(
+                &file,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::from([(parameter.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let globals = temporary.path().join("global");
+        let mut calibration = fs::read(fixtures.join("global")).unwrap();
+        calibration.extend_from_slice(b"\nrf3elimit 1 1 63 0 0.1 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&globals, calibration).unwrap();
+        let error = Program::from_mr_site(&file, &runtime, &globals, &BTreeMap::new(), None)
+            .err()
+            .expect("the selective Y waveform and XY8 train must contribute to RF3 limits");
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn compares_refocused_nca_and_nco_jmas_with_original() {
+        for name in ["jmasnca2d", "jmasnco2d"] {
+            eprintln!("NCA/NCO J-MAS reference {name}");
+            compare_rf3_records(&format!("400mr-rf3-{name}.par"));
+        }
+    }
+
+    #[test]
+    fn nca_jmas_enforces_the_original_duty_limit_and_saved_pulse_centers() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let file = fixtures.join("400mr-rf3-jmasnca2d.par/procpar");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        for (parameter, value, message) in [
+            ("d1", 0.132, "above the original 10% limit"),
+            ("pwY90", 4.05, "equal width"),
+            ("pwYsh", 100.2, "equal RF1 and RF3 shaped pulse widths"),
+        ] {
+            let error = Program::from_mr_site(
+                &file,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::from([(parameter.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
     }
 
     #[test]
@@ -3071,6 +3217,14 @@ mod tests {
                 true,
                 "400mr-dual-onepulxyr-asymmetric.par",
             ),
+            (0, ConsoleFamily::Mr, false, "400mr-dual-tancpxyr.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dual-tancpxyr.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-dual-tancpxyr-cw.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dual-tancpxyr-cw.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-dual-tancpxyr-off.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dual-tancpxyr-off.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-dual-tancpxyr-array.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-dual-tancpxyr-array.par"),
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
@@ -3460,6 +3614,20 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostnestedacq.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostforceinit.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostforceinit.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostrxphase-implicit.par",
+                    ),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostrxphase-implicit.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostrxphase-explicit.par",
+                    ),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostrxphase-explicit.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostvartxpower.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostvartxpower.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
@@ -3684,6 +3852,9 @@ mod tests {
                             fixture_name,
                             "400mr-dual-onepulxyr-zero-equal-off.par"
                                 | "400mr-dual-onepulxyr-asymmetric.par"
+                                | "400mr-dual-tancpxyr.par"
+                                | "400mr-dual-tancpxyr-cw.par"
+                                | "400mr-dual-tancpxyr-off.par"
                         )
                     || profile.is_some_and(|(_, _, _, elements)| *elements == 1)
                     || matches!(
@@ -3693,6 +3864,7 @@ mod tests {
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
                             | "400mr-hostforceinit.par"
+                            | "400mr-hostrxphase-implicit.par"
                             | "400mr-hostvartxpower.par"
                             | "400mr-tancpxtoss.par"
                             | "400mr-hostphases.par"
@@ -3770,6 +3942,7 @@ mod tests {
                             | "400mr-hostquadduplex.par"
                             | "400mr-hostquadprog.par"
                             | "400mr-hostinterleave.par"
+                            | "400mr-hostrxphase-explicit.par"
                             | "400mr-hostdseq.par"
                             | "400mr-hostrepeatacq.par"
                             | "400mr-hostcontact-constant.par"
@@ -3865,6 +4038,8 @@ mod tests {
                     | "400mr-hostquadduplex.par"
                     | "400mr-hostquadprog.par"
                     | "400mr-hostinterleave.par"
+                    | "400mr-hostrxphase-implicit.par"
+                    | "400mr-hostrxphase-explicit.par"
                     | "400mr-hostdseq.par"
                     | "400mr-hostcontact-constant.par"
                     | "400mr-hostcontact-observe.par"
@@ -3930,12 +4105,16 @@ mod tests {
             {
                 let (points, elements) = match fixture_name {
                     "400mr-cosy.par" => (128, 3),
-                    "400mr-dual-onepulxyr-array.par" => (1024, 4),
+                    "400mr-dual-onepulxyr-array.par" | "400mr-dual-tancpxyr-array.par" => (1024, 4),
                     "400mr-dual-onepulxyr.par"
                     | "400mr-dual-onepulxyr-bad-key.par"
                     | "400mr-dual-onepulxyr-zero-equal-off.par"
-                    | "400mr-dual-onepulxyr-asymmetric.par" => (1024, 2),
+                    | "400mr-dual-onepulxyr-asymmetric.par"
+                    | "400mr-dual-tancpxyr.par"
+                    | "400mr-dual-tancpxyr-cw.par"
+                    | "400mr-dual-tancpxyr-off.par" => (1024, 2),
                     "400mr-cosy-five.par" => (1024, 5),
+                    "400mr-hostrxphase-explicit.par" => (1024, 2),
                     "400mr-cosy-streaming.par" => (1024, 70),
                     "400mr-dqcosy.par" => (1024, 4),
                     "400mr-dqcosy-states.par" => (1024, 8),
@@ -4069,13 +4248,12 @@ mod tests {
             let request_abort = canceled.clone();
             // Production compiles C before opening DDS sockets. Keep that
             // order here too because the in-process peer shares the host's sockets.
-            let archive_global = source.join("global");
-            let global_base = if archive_global.is_file() {
-                archive_global
+            let source_globals = source.join("global");
+            let globals = if source_globals.is_file() {
+                source_globals
             } else {
-                fixtures.join("global")
+                fixture_globals(fixture_name, &fixtures.join("global"), destination.path())
             };
-            let globals = fixture_globals(fixture_name, &global_base, destination.path());
             let custom = external_c.then(|| {
                 Program::from_mr_site(
                     &source.join("procpar"),
@@ -4747,6 +4925,24 @@ mod tests {
                     assert_eq!(dataset.params.text("frHX"), Some("dec"));
                     assert_eq!(dataset.params.text("toHX"), Some("obs"));
                 }
+            }
+            if fixture_name.starts_with("400mr-dual-tancpxyr") {
+                for (name, value) in [
+                    ("frHX", "dec2"),
+                    ("toHX", "obs"),
+                    ("chYramp", "dec"),
+                    ("chHtppm", "dec2"),
+                    ("chHspinal", "dec2"),
+                    ("pYramp", "du"),
+                ] {
+                    assert_eq!(dataset.params.text(name), Some(value));
+                }
+                assert_eq!(dataset.params.number("tYramp"), Some(237.13));
+                assert_eq!(dataset.params.number("arraydim"), Some(elements as f64));
+                assert_eq!(
+                    dataset.params.number("acqcycles"),
+                    Some(f64::from(elements / 2))
+                );
             }
             if edited_s2pul {
                 assert_eq!(dataset.params.number("nt"), Some(24.0));

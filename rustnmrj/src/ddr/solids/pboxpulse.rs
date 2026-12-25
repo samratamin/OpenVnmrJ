@@ -18,6 +18,14 @@ pub(super) use r2inv::RotationalResonance;
 mod pboxonepul;
 pub(in super::super) use pboxonepul::PboxOnepul;
 
+#[path = "pboxpulse/fsredor.rs"]
+mod fsredor;
+pub(super) use fsredor::FrequencySelective;
+
+#[path = "pboxpulse/jmasxy.rs"]
+mod jmasxy;
+pub(super) use jmasxy::{JmasXy, Settings as JmasXySettings};
+
 const STEPSIZE: f64 = 0.2e-6;
 const ATTENUATOR_TICKS: u64 = 4;
 const ATTENUATOR_SETTLE: u64 = 240;

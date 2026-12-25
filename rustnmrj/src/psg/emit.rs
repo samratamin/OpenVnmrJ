@@ -187,6 +187,8 @@ impl PsgParameters {
                             | custom::Event::VariableDelay { .. }
                             | custom::Event::ExternalGate(_)
                             | custom::Event::ReceiverGate(_)
+                            | custom::Event::ReceiverPhase(_)
+                            | custom::Event::ReceiverStep(_)
                             | custom::Event::SpareLine { .. }
                             | custom::Event::StartAcquisition(_)
                             | custom::Event::Acquire { .. }

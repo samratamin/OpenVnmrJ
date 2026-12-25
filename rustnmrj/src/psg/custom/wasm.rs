@@ -266,6 +266,8 @@ impl Program {
         linker.func_wrap("psg", "define_pbox_shape", define_pbox_shape)?;
         linker.func_wrap("psg", "status", status)?;
         linker.func_wrap("psg", "receiver_gate", receiver_gate)?;
+        linker.func_wrap("psg", "receiver_phase", receiver_phase)?;
+        linker.func_wrap("psg", "receiver_step", receiver_step)?;
         linker.func_wrap("psg", "spare_line", spare_line)?;
         linker.func_wrap("psg", "startacq", startacq)?;
         linker.func_wrap("psg", "acquire", acquire)?;
@@ -1948,6 +1950,28 @@ impl State<'_> {
             definition: source.write(id, scope),
         }))
     }
+}
+
+fn receiver_phase(mut caller: Caller<'_, State<'_>>, register: i32) -> Result<(), Error> {
+    let state = caller.data_mut();
+    if register != -1
+        && !(matches!(register, 2 | 9 | 13 | 23 | 26..=29)
+            || (30..=71).contains(&register) && state.registers.contains_key(&register))
+    {
+        return Err(Error::new(
+            "C PSG rcvrphase needs an initialized real-time register or -1",
+        ));
+    }
+    state.emit(Event::ReceiverPhase(register))
+}
+
+fn receiver_step(mut caller: Caller<'_, State<'_>>, step: f64) -> Result<(), Error> {
+    if !(-360.0..=360.0).contains(&step) {
+        return Err(Error::new(
+            "C PSG receiver phase step must be within ±360 degrees",
+        ));
+    }
+    caller.data_mut().emit(Event::ReceiverStep(step))
 }
 
 fn phase_step(mut caller: Caller<'_, State<'_>>, channel: i32, step: f64) -> Result<(), Error> {

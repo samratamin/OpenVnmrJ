@@ -148,6 +148,8 @@ pub(crate) enum Event {
         maximum: u64,
     },
     ReceiverGate(bool),
+    ReceiverPhase(i32),
+    ReceiverStep(f64),
     SpareLine {
         channel: usize,
         line: u32,
@@ -1021,6 +1023,8 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::VariableFinePower { .. }
             | Event::CoarsePower { .. }
             | Event::ReceiverGate(_)
+            | Event::ReceiverPhase(_)
+            | Event::ReceiverStep(_)
             | Event::SpareLine { .. }
             | Event::PulsePair { .. }
             | Event::Pulse { channel: 1.., .. }

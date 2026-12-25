@@ -78,9 +78,12 @@ impl Startup {
                     | "ineptxyrefonepul"
                     | "ineptxytancp"
                     | "ineptxyreftancp"
+                    | "jmasnca2d"
+                    | "jmasnco2d"
+                    | "fsredor"
             )
         );
-        let dual_sequence = params.text("seqfil") == Some("onepulxyr");
+        let dual_sequence = matches!(params.text("seqfil"), Some("onepulxyr" | "tancpxyr"));
         let paired = dual_sequence
             && console_id == ConsoleId::Mr
             && rf == Some(3.0)
@@ -95,7 +98,8 @@ impl Startup {
                 .is_some_and(|flags| flags.bytes().all(|flag| flag == b'n'));
         ensure!(
             !dual_sequence || paired,
-            "400-MR onepulxyr requires receivers on RF1 C13 and RF3 N15, with proton decoupling on RF2"
+            "400-MR {} requires receivers on RF1 C13 and RF3 N15, with proton decoupling on RF2",
+            params.text("seqfil").unwrap_or_default()
         );
         let third_channel_solids = matches!(
             params.text("seqfil"),
@@ -113,6 +117,9 @@ impl Startup {
                     | "ineptxyrefonepul"
                     | "ineptxytancp"
                     | "ineptxyreftancp"
+                    | "jmasnca2d"
+                    | "jmasnco2d"
+                    | "fsredor"
             )
         );
         let mapping = (params.text("tn"), params.text("dn"));
@@ -1124,7 +1131,7 @@ pub(super) struct Receiver {
     data_block: u32,
     corrections: [f64; 4],
     sample_offset: f64,
-    phase_step: f64,
+    phase_correction: f64,
 }
 
 impl Receiver {
@@ -1248,7 +1255,7 @@ impl Receiver {
             sample_offset.abs() <= 50_000.0,
             "400-MR receiver offset is outside supported range"
         );
-        let phase_step = 1.0 + rcvr("rcvrp1", -360.0, 360.0, 0.0)?;
+        let phase_correction = rcvr("rcvrp1", -360.0, 360.0, 0.0)?;
         Ok(Self {
             traces,
             acquire: delay_ticks(at),
@@ -1269,7 +1276,7 @@ impl Receiver {
             data_block,
             corrections,
             sample_offset,
-            phase_step,
+            phase_correction,
         })
     }
 
@@ -1316,7 +1323,19 @@ impl Receiver {
     }
 
     pub fn sample(&self, fifo: &mut Fifo, index: u32, delay: u64, explicit: bool) {
-        self.begin(fifo, index, delay);
+        self.sample_with_phase_step(fifo, index, delay, explicit, 1.0);
+    }
+
+    pub fn sample_with_phase_step(
+        &self,
+        fifo: &mut Fifo,
+        index: u32,
+        delay: u64,
+        explicit: bool,
+        phase_step: f64,
+    ) {
+        self.begin_with_phase_step(fifo, index, delay, phase_step);
+
         if explicit {
             self.explicit_segment(fifo, self.acquire, true);
         } else {
@@ -1329,11 +1348,15 @@ impl Receiver {
     }
 
     pub fn begin(&self, fifo: &mut Fifo, index: u32, delay: u64) {
+        self.begin_with_phase_step(fifo, index, delay, 1.0);
+    }
+
+    pub fn begin_with_phase_step(&self, fifo: &mut Fifo, index: u32, delay: u64, phase_step: f64) {
         fifo.flush();
         fifo.code
             .extend([NEXTSCANDDR, 9, index, 0, 0x42, MIN_DELAY as u32]);
         fifo.code.extend(double(self.sample_offset));
-        fifo.code.extend(double(self.phase_step));
+        fifo.code.extend(double(phase_step + self.phase_correction));
         fifo.pending.push(0x0804_7000);
         fifo.delay(self.recovery.saturating_sub(MIN_DELAY));
         fifo.pending.push(0x0800_9009);

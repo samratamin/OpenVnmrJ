@@ -62,6 +62,8 @@ HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, co
 HOST("solid_dseq_off") void psg_solid_dseq_off(int channel, int preset);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
+HOST("receiver_phase") void psg_receiver_phase(codeint register_index);
+HOST("receiver_step") void psg_receiver_step(double step);
 HOST("receiver_gate") void psg_receiver_gate(int on);
 HOST("spare_line") void psg_spare_line(int line, int on);
 HOST("startacq") void psg_startacq(double delay);
@@ -283,6 +285,8 @@ size_t strlen(const char *text)
 }
 
 int isarry(char *parameter) { return psg_arrayed(parameter); }
+void rcvrphase(codeint register_index) { psg_receiver_phase(register_index); }
+void rcvrstepsize(double step) { psg_receiver_step(step); }
 
 int strcmp(const char *first, const char *second)
 {

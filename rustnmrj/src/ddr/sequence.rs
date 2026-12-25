@@ -58,7 +58,7 @@ pub(super) enum Sequence {
     Trapdor(Vec<f64>),
     Redor(Vec<f64>),
     Redor2(Option<PulseArray>),
-    OnepulXyr(Vec<f64>),
+    PairedSolids(Vec<f64>),
     PboxOnepul(Vec<solids::PboxOnepul>),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery {
@@ -236,6 +236,18 @@ impl PulseArray {
         })
     }
 
+    fn d2_axis(&self) -> Option<(u32, u32)> {
+        let mut inner = 1;
+        for axis in self.axes.iter().rev() {
+            let values = axis.values as u32;
+            if axis.names.iter().any(|name| name == "d2") {
+                return Some((values, inner));
+            }
+            inner *= values;
+        }
+        None
+    }
+
     fn select(&self, params: &Parameters, current: &mut Parameters, mut index: usize) {
         for axis in self.axes.iter().rev() {
             let position = index % axis.values;
@@ -394,6 +406,8 @@ pub(super) enum Event {
         mask: u32,
         on: bool,
     },
+    ReceiverPhase(i32),
+    ReceiverStep(f64),
     StartAcquisition(u64),
     Acquire(u64),
     AdcAcquire(u64),
@@ -722,7 +736,10 @@ impl Event {
                 estimated_ticks, ..
             } => estimated_ticks,
             Self::ReceiverGate { ticks, .. } => ticks,
-            Self::EndAcquisition | Self::SpareLine { .. } => 0,
+            Self::EndAcquisition
+            | Self::SpareLine { .. }
+            | Self::ReceiverPhase(_)
+            | Self::ReceiverStep(_) => 0,
             Self::ExternalGate(_) => 12,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
@@ -770,6 +787,8 @@ impl Event {
                 | Self::ExternalGate(_)
                 | Self::VariableFinePower { .. }
                 | Self::ReceiverGate { .. }
+                | Self::ReceiverPhase(_)
+                | Self::ReceiverStep(_)
                 | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
                 | Self::Acquire(_)
@@ -891,7 +910,7 @@ impl Sequence {
                 | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest"
                 | "masapt1d" | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
                 | "tancpxref" | "seac71d" | "dcptan" | "ineptxyonepul" | "ineptxyrefonepul"
-                | "ineptxytancp" | "ineptxyreftancp",
+                | "ineptxytancp" | "ineptxyreftancp" | "fsredor",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)
@@ -928,8 +947,8 @@ impl Sequence {
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None)),
             Some(
                 "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d" | "sammymstlk2d"
-                | "jmascacosh2d" | "mashmqc2d" | "mashsqc2d" | "tancpxhdec" | "tancpxhdeccpmg"
-                | "hh2dhdec" | "idHetcor" | "idInept",
+                | "jmascacosh2d" | "jmasnca2d" | "jmasnco2d" | "mashmqc2d" | "mashsqc2d"
+                | "tancpxhdec" | "tancpxhdeccpmg" | "hh2dhdec" | "idHetcor" | "idInept",
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None)),
             Some(name) if solids::TUNING_NAMES.contains(&name) => Ok(Self::Onepul),
             Some(name) if solids::OFFSET_HETCOR.contains(&name) => {
@@ -1015,34 +1034,43 @@ impl Sequence {
             Some("zTOCSY" | "ztocsy") => Ok(Self::Tocsy(Tocsy::read(params, true)?)),
             Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
-            Some("onepulxyr") => {
-                let values = params.values("aX90").context("Missing onepulxyr aX90")?;
+            Some("onepulxyr" | "tancpxyr") => {
+                let parameter = if params.text("seqfil") == Some("onepulxyr") {
+                    "aX90"
+                } else {
+                    "aXhx"
+                };
+                let values = params
+                    .values(parameter)
+                    .with_context(|| format!("Missing paired solids {parameter}"))?;
                 let array = params.text("array").unwrap_or_default();
                 ensure!(
                     params.number("ni").unwrap_or_default() <= 1.0
                         && ((array.is_empty() && values.len() == 1)
-                            || (array == "aX90" && (2..=64).contains(&values.len()))),
-                    "Native onepulxyr accepts a single experiment or a single aX90 array"
+                            || (array == parameter && (2..=64).contains(&values.len()))),
+                    "Native paired solids accepts a single experiment or a single {parameter} array"
                 );
                 let powers = values
                     .iter()
                     .map(|value| {
-                        let power: f64 = value.parse().context("Invalid onepulxyr aX90")?;
-                        ensure!((0.0..=4095.0).contains(&power), "Invalid onepulxyr aX90");
+                        let power: f64 = value
+                            .parse()
+                            .with_context(|| format!("Invalid paired solids {parameter}"))?;
+                        ensure!(
+                            (0.0..=4095.0).contains(&power),
+                            "Invalid paired solids {parameter}"
+                        );
                         Ok(power)
                     })
                     .collect::<Result<_>>()?;
-                Ok(Self::OnepulXyr(powers))
+                Ok(Self::PairedSolids(powers))
             }
-            Some(name @ ("hetcorlgcp2dxyr" | "tancpxyr")) => {
+            Some(name @ "hetcorlgcp2dxyr") => {
                 anyhow::bail!(
                     "Stock {name} requires a third RF transmitter and supports simultaneous acquisition with two receivers. The 400-MR profile provides two transmitters and one receiver."
                 )
             }
-            Some(
-                name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5" | "fsredor" | "jmasnca2d"
-                | "jmasnco2d"),
-            ) => {
+            Some(name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5")) => {
                 anyhow::bail!(
                     "Stock {name} still needs a verified sequence implementation for the third RF transmitter."
                 )
@@ -1096,7 +1124,7 @@ impl Sequence {
                 | Self::Trapdor(_)
                 | Self::Redor(_)
                 | Self::Redor2(_)
-                | Self::OnepulXyr(_)
+                | Self::PairedSolids(_)
                 | Self::PboxOnepul(_)
                 | Self::SolidIndirect(..)
                 | Self::SolidRecovery { .. }
@@ -1122,7 +1150,7 @@ impl Sequence {
             Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
-            Self::Trapdor(powers) | Self::OnepulXyr(powers) => powers.len() as u32,
+            Self::Trapdor(powers) | Self::PairedSolids(powers) => powers.len() as u32,
             Self::Redor(gates) => gates.len() as u32,
             Self::Redor2(plan) => plan.as_ref().map_or(1, |plan| plan.count),
             Self::PboxOnepul(elements) => elements.len() as u32,
@@ -1148,6 +1176,18 @@ impl Sequence {
         }
     }
 
+    pub fn manual_d2_axis(&self) -> Option<(u32, u32)> {
+        if let Self::Custom(Custom {
+            plan: CustomPlan::Array(plan),
+            ..
+        }) = self
+        {
+            plan.d2_axis()
+        } else {
+            None
+        }
+    }
+
     pub fn sets_indirect_counter(&self) -> bool {
         !matches!(
             self,
@@ -1155,7 +1195,7 @@ impl Sequence {
                 | Self::Trapdor(_)
                 | Self::Redor(_)
                 | Self::Redor2(_)
-                | Self::OnepulXyr(_)
+                | Self::PairedSolids(_)
                 | Self::PboxOnepul(_)
                 | Self::Custom(Custom {
                     plan: CustomPlan::Array(_),
@@ -1189,7 +1229,7 @@ impl Sequence {
         ensure!(
             !matches!(
                 self,
-                Self::Trapdor(_) | Self::Redor(_) | Self::Redor2(_) | Self::OnepulXyr(_)
+                Self::Trapdor(_) | Self::Redor(_) | Self::Redor2(_) | Self::PairedSolids(_)
             ),
             "Use --inspect-mr-site for a verified 400-MR third-transmitter profile"
         );
@@ -1360,9 +1400,11 @@ impl Sequence {
                     solid: Some(solid),
                 });
             }
-            Self::Trapdor(powers) | Self::OnepulXyr(powers) => {
+            Self::Trapdor(powers) | Self::PairedSolids(powers) => {
                 let power_parameter = if matches!(self, Self::Trapdor(_)) {
                     "aYhytrap"
+                } else if params.text("seqfil") == Some("tancpxyr") {
+                    "aXhx"
                 } else {
                     "aX90"
                 };
@@ -1464,15 +1506,21 @@ impl Sequence {
                     let mut current = params.clone();
                     for index in 0..plan.count {
                         plan.select(params, &mut current, index as usize);
-                        elements.push(source.element(
-                            &current,
-                            params,
-                            scan,
-                            runtime,
-                            patterns,
-                            [index + 1, 0],
-                            &mut fine_steps,
-                        )?);
+                        elements.push(
+                            source.element(
+                                &current,
+                                params,
+                                scan,
+                                runtime,
+                                patterns,
+                                [
+                                    index + 1,
+                                    plan.d2_axis()
+                                        .map_or(0, |(values, inner)| index / inner % values),
+                                ],
+                                &mut fine_steps,
+                            )?,
+                        );
                     }
                 } else {
                     elements.push(source.element(
@@ -2062,6 +2110,20 @@ impl Custom {
                     events.push(Event::RotorSync {
                         register,
                         estimated_ticks,
+                    });
+                }
+                custom::Event::ReceiverPhase(_) | custom::Event::ReceiverStep(_) => {
+                    ensure!(
+                        !acquisition.active
+                            && !acquisition.closed
+                            && conditionals.is_empty()
+                            && loops.is_empty(),
+                        "400-MR receiver phase and step must be set before acquisition and outside hardware loops or conditionals"
+                    );
+                    events.push(match event {
+                        custom::Event::ReceiverPhase(register) => Event::ReceiverPhase(register),
+                        custom::Event::ReceiverStep(step) => Event::ReceiverStep(step),
+                        _ => unreachable!(),
                     });
                 }
                 custom::Event::StartAcquisition(delay) => {
