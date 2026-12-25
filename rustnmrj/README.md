@@ -337,6 +337,9 @@ in the new acquisition's parameter copy.
   `tancpxidref` applies interrupted decoupling around the saved
   carbon refocusing pulse, including programmed TPPM, continuous
   proton RF, and zero decoupler amplitude.
+  `onepuldec2` and `tancpxdec2` preserve the original two-RF
+  400-MR behavior with the first decoupler, including programmed and
+  continuous-wave operation.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

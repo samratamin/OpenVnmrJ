@@ -322,3 +322,5 @@ capacity reply and requires the host to retry the query before download.
 - Four C7 INADEQUATE DUMBO settings compare F1 shapes, F2 windows,
   receiver phase cycling, Fourier coefficients and supercycles, and
   zero or nonzero saved offsets.
+- The two-RF `onepuldec2` and `tancpxdec2` cases compare programmed
+  and continuous-wave decoupling with the original two-channel branch.

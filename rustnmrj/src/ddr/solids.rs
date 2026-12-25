@@ -398,6 +398,7 @@ pub(super) struct Onepul {
     toss: Option<toss::Toss>,
     toss5: Option<toss5::Toss5>,
     idref: Option<idref::InterruptedRefocusing>,
+    optional_dec2: bool,
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
@@ -663,6 +664,7 @@ impl Onepul {
         let uses_recoupling = recoupling_programs.is_some();
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let optional_dec2 = matches!(sequence, Some("onepuldec2" | "tancpxdec2"));
         if interrupted {
             ensure!(
                 matches!(params.text("Hseq"), Some("tppm" | "spinal")),
@@ -681,6 +683,7 @@ impl Onepul {
             || rfdr_name.is_some()
             || presto_name.is_some()
             || interrupted
+            || optional_dec2
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -702,6 +705,7 @@ impl Onepul {
                 Some(
                     "tancpx"
                         | "tancpxidref"
+                        | "tancpxdec2"
                         | "tancpxcpm"
                         | "cpcpmg1d"
                         | "tancpechocpmg1d"
@@ -1226,6 +1230,7 @@ impl Onepul {
             toss,
             toss5,
             idref,
+            optional_dec2,
             contact_trigger,
             depth,
             quadrupole_echo,
@@ -1773,7 +1778,9 @@ impl Onepul {
             fifo.code.extend([TASSIGN, 2, CTSS, PHASE_OPH]);
             table(&mut fifo, 0, &[1, 2, 3, 0]);
         } else {
-            let receiver_table = if matches!(self.decoupling, AcquisitionDecoupling::Cpm(_)) {
+            let receiver_table = if !self.optional_dec2
+                && matches!(self.decoupling, AcquisitionDecoupling::Cpm(_))
+            {
                 2
             } else {
                 1
@@ -1841,7 +1848,7 @@ impl Onepul {
                 5
             } else if self.idref.is_some()
                 || self.flipback.is_some()
-                || matches!(self.decoupling, AcquisitionDecoupling::Cpm(_))
+                || !self.optional_dec2 && matches!(self.decoupling, AcquisitionDecoupling::Cpm(_))
             {
                 table(fifo, 4, &[0, 2, 1, 3]);
                 4
@@ -2222,14 +2229,34 @@ impl Onepul {
     }
 
     fn prepare_cpm(&self, fifo: &mut Fifo, node: &str, table: u32) {
-        if let AcquisitionDecoupling::Cpm(cpm) = &self.decoupling {
+        if !self.optional_dec2
+            && let AcquisitionDecoupling::Cpm(cpm) = &self.decoupling
+        {
             cpm.prepare(fifo, node, table);
         }
     }
 
     fn program_decoupler(&self, fifo: &mut Fifo) {
         if let AcquisitionDecoupling::Cpm(cpm) = &self.decoupling {
-            cpm.play(fifo, self, self.decoupler_pattern_id());
+            if !self.optional_dec2 {
+                cpm.play(fifo, self, self.decoupler_pattern_id());
+                return;
+            }
+            if let cpm::Cpm::Cw(power) = cpm {
+                fifo.pending
+                    .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | power]);
+            }
+            for ticks in [
+                self.receiver_delay,
+                self.acquisition_delay,
+                self.acquisition,
+            ] {
+                fifo.delay(ticks);
+            }
+            if matches!(cpm, cpm::Cpm::Cw(_)) {
+                fifo.pending.extend([0x0800_6000, 0x0802_8028]);
+            }
+            fifo.pending.push(0x0802_8028);
             return;
         }
         self.start_decoupling(fifo);
