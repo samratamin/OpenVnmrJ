@@ -38,6 +38,8 @@ mod exsy;
 mod hetcor;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
+#[path = "solids/masapt.rs"]
+mod masapt;
 #[path = "solids/pisema.rs"]
 mod pisema;
 pub(super) use hetcor::Fslg;
@@ -419,6 +421,7 @@ pub(super) struct Onepul {
     recoupling: Option<recoupling::Recoupling>,
     super2d: Option<super2d::Super>,
     pisema: Option<pisema::Pisema>,
+    masapt: Option<masapt::MasApt>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
 }
@@ -684,6 +687,9 @@ impl Onepul {
         let uses_recoupling = recoupling_programs.is_some();
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let masapt = (sequence == Some("masapt1d"))
+            .then(|| masapt::MasApt::read(params))
+            .transpose()?;
         let optional_dec2 = matches!(sequence, Some("onepuldec2" | "tancpxdec2"));
         if interrupted {
             ensure!(
@@ -705,6 +711,7 @@ impl Onepul {
             || presto_name.is_some()
             || interrupted
             || optional_dec2
+            || masapt.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -716,7 +723,8 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = transfer_name.is_some()
+        let cross_polarization = masapt.is_some()
+            || transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
             || pisema_settings.is_some()
@@ -776,6 +784,9 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &masapt {
+            tx += experiment.ticks() as f64 / super::CLOCK;
+        }
         if let Some(presto) = &presto {
             tx += presto.ticks() as f64 / super::CLOCK;
         }
@@ -1291,6 +1302,7 @@ impl Onepul {
             recoupling,
             super2d,
             pisema,
+            masapt,
             rfdr,
             presto,
         })
@@ -1341,6 +1353,7 @@ impl Onepul {
             + self.super2d.as_ref().map_or(0, super2d::Super::ticks)
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.presto.as_ref().map_or(0, presto::Presto::ticks)
+            + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1497,6 +1510,11 @@ impl Onepul {
         if let Some(pisema) = &self.pisema {
             records.extend(pisema.pattern(self, node));
         }
+        if node == "rf2"
+            && let Some(masapt) = &self.masapt
+        {
+            records.push(masapt.pattern(self));
+        }
         if let Some(super2d) = &self.super2d {
             let base = self.contact_pattern_id()
                 + u32::from(
@@ -1558,6 +1576,9 @@ impl Onepul {
     fn decoupler_pattern_id(&self) -> u32 {
         if let Some(pisema) = &self.pisema {
             return pisema.acquisition_pattern_id(self);
+        }
+        if self.masapt.is_some() {
+            return masapt::MasApt::pattern_id(self) + 1;
         }
         if let Some(id) = self
             .quadrupolar
@@ -1783,6 +1804,8 @@ impl Onepul {
         if let Some(contact) = &self.contact {
             if let Some(pisema) = &self.pisema {
                 pisema.emit(self, contact, &mut fifo, node, startup, receive)?;
+            } else if let Some(masapt) = &self.masapt {
+                masapt.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(super2d) = &self.super2d {
                 super2d.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(rfdr) = &self.rfdr {

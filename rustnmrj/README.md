@@ -331,6 +331,8 @@ in the new acquisition's parameter copy.
   prelock and compensation, and acquisition carrier restoration. Later
   elements retain the original compiler’s zero-duration SAMMY interval
   when it reuses a generated waveform.
+  `masapt1d` preserves both pulse-width orders for the paired refocusing
+  pulses, the two FSLG windows, and zero-length windows from saved settings.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

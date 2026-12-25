@@ -338,3 +338,5 @@ capacity reply and requires the host to retry the query before download.
   carrier changes or programmed-decoupling interlocks during readout.
 - The custom offset-delay fixture compares both RF channels, CW carrier
   hops, delay clamping, and the programmed-decoupling retune interlock.
+- MAS APT covers both center-pulse duration orders, timed alignment of
+  RF1 and RF2, and zero-duration FSLG windows with the original receiver phases.
