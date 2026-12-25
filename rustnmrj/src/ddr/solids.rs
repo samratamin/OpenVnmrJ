@@ -28,6 +28,15 @@ mod inversion;
 #[path = "solids/qmas.rs"]
 mod qmas;
 pub(super) use qmas::Sweeps as QuadrupolarSweeps;
+pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
+    params.text("seqfil") == Some("trapdor1d")
+        && params.text("tn") == Some("H1")
+        && params
+            .text("dn")
+            .and_then(super::startup::quadrupolar_frequency)
+            .is_some()
+}
+
 pub(super) fn is_quadrupolar(name: &str) -> bool {
     qmas::supports(name)
 }
@@ -92,6 +101,16 @@ pub(super) const QUADRUPOLAR_PARAMETERS: &[&str] = &[
     "ofXsfs",
     "of1Xsfs",
     "of2Xsfs",
+    "pwX901",
+    "pwX902",
+    "aX901",
+    "aX902",
+    "pw1Xxhtrap",
+    "pw2Xxhtrap",
+    "aXxhtrap",
+    "aHxhtrap",
+    "t1XHtrap",
+    "t2XHtrap",
     "nXfam1",
     "nXfam2",
     "pwXfam1",
@@ -369,13 +388,14 @@ impl Onepul {
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
         ensure!(
-            (params.text("tn") == Some("C13")
+            ((params.text("tn") == Some("C13")
                 || quadrupolar_sequence
                     && params
                         .text("tn")
                         .and_then(super::startup::quadrupolar_frequency)
                         .is_some())
                 && params.text("dn") == Some("H1")
+                || inverse_trapdor(params))
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
                 && !params.is_active("rof3"),
@@ -802,6 +822,10 @@ impl Onepul {
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self
+                .quadrupolar
+                .as_ref()
+                .is_some_and(qmas::Quadrupolar::drives_decoupler)
             || !matches!(self.decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
     }
 
@@ -963,7 +987,7 @@ impl Onepul {
             self.acquisition == receiver.acquire,
             "400-MR solids receiver timing disagrees with at"
         );
-        self.emit(node, Some(&startup.channels[0]), |fifo| {
+        self.emit(node, Some(startup), |fifo| {
             receiver.sample(fifo, index, self.acquisition_delay, true);
             Ok(())
         })
@@ -972,11 +996,11 @@ impl Onepul {
     fn emit(
         &self,
         node: &str,
-        observe: Option<&super::startup::Rf>,
+        startup: Option<&super::startup::Startup>,
         receive: impl FnOnce(&mut Fifo) -> Result<()>,
     ) -> Result<Vec<u32>> {
         let mut fifo = Fifo::default();
-        if node == "rf1" {
+        if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
         }
@@ -985,7 +1009,9 @@ impl Onepul {
                 self,
                 &mut fifo,
                 node,
-                observe.context("Use --inspect-mr-site for 400-MR quadrupolar acquisition")?,
+                &startup
+                    .context("Use --inspect-mr-site for 400-MR quadrupolar acquisition")?
+                    .channels[0],
                 receive,
             )?;
             return Ok(fifo.code);

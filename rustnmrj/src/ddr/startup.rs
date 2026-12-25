@@ -143,7 +143,8 @@ impl Startup {
         let decouple = params.text("dn").context("Missing decoupler nucleus dn")?;
         ensure!(
             matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1"))
-                || quadrupolar && decouple == "H1" && quadrupolar_frequency(observe).is_some(),
+                || quadrupolar && decouple == "H1" && quadrupolar_frequency(observe).is_some()
+                || super::solids::inverse_trapdor(params),
             "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
         );
         let channels = [

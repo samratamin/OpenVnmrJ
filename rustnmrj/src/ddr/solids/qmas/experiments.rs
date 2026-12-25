@@ -3,7 +3,7 @@ use super::{Fam, Operation, Phase, Sweeps, amplitude_word, bound, duration};
 use crate::fid::Parameters;
 use anyhow::{Result, ensure};
 
-use Operation::{Blank, Coarse, Delay, Fine, FinePhase, ObservePhase, ProtonPhase, Pulse};
+use Operation::{Blank, Coarse, DecouplerPhase, Delay, Fine, FinePhase, ObservePhase, Pulse};
 use Phase::{Table, Zero};
 
 #[derive(Clone, Copy)]
@@ -11,6 +11,8 @@ pub(super) enum Experiment {
     DirectSweep {
         echo: bool,
     },
+    PhaseTest,
+    Trapdor,
     MqTwoPulse,
     MqEcho {
         split: bool,
@@ -40,6 +42,8 @@ pub(super) enum Experiment {
 impl Experiment {
     pub(super) fn read(name: &str) -> Option<Self> {
         Some(match name {
+            "phasetest" => Self::PhaseTest,
+            "trapdor1d" => Self::Trapdor,
             "onepuldfs" | "onepulsfs" => Self::DirectSweep { echo: false },
             "hahnechodfs1d" => Self::DirectSweep { echo: true },
             "mqmas3q2d" => Self::MqTwoPulse,
@@ -95,6 +99,64 @@ impl Experiment {
         })
     }
 
+    pub(super) fn decouples_before_pulses(self) -> bool {
+        !matches!(self, Self::Trapdor)
+    }
+
+    fn direct_pair(
+        self,
+        params: &Parameters,
+    ) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
+        if matches!(self, Self::PhaseTest) {
+            let first = duration(params, "pwX901", 0.05e-6, 100e-6)?;
+            let second = duration(params, "pwX902", 0.05e-6, 100e-6)?;
+            let power = amplitude_word(bound(params, "aX901", 0.0, 4095.0)?);
+            let second_power = amplitude_word(bound(params, "aX902", 0.0, 4095.0)?);
+            return Ok((
+                vec![ObservePhase(Table(0)), Fine(power)],
+                vec![
+                    pulse(first, Table(0)),
+                    ObservePhase(Table(0)),
+                    Fine(second_power),
+                    Blank(false),
+                    pulse(second, Table(1)),
+                ],
+                first + second,
+                0.0,
+            ));
+        }
+        let first = duration(params, "pw1Xxhtrap", 0.05e-6, 100e-6)?;
+        let second = duration(params, "pw2Xxhtrap", 0.05e-6, 100e-6)?;
+        let irradiation = duration(params, "t1XHtrap", 0.05e-6, 0.05)?;
+        let recovery = duration(params, "t2XHtrap", 0.0, 0.05)?;
+        let observe = amplitude_word(bound(params, "aXxhtrap", 0.0, 4095.0)?);
+        let decouple = amplitude_word(bound(params, "aHxhtrap", 0.0, 4095.0)?);
+        let preparation = vec![
+            ObservePhase(Table(0)),
+            DecouplerPhase(Table(1)),
+            Fine(observe),
+            Operation::DecouplerFine(decouple),
+        ];
+        let acquisition = vec![
+            pulse(first, Table(0)),
+            ObservePhase(Table(2)),
+            Blank(false),
+            Operation::DecouplerTransmit(true),
+            delay(irradiation),
+            Operation::DecouplerTransmit(false),
+            pulse(second, Table(2)),
+            Blank(false),
+            delay(recovery),
+        ];
+        let rf_on = if decouple == 0 { 0.0 } else { irradiation };
+        Ok((
+            preparation,
+            acquisition,
+            first + second + rf_on,
+            recovery + irradiation - rf_on,
+        ))
+    }
+
     pub(super) fn whole_echo(self) -> bool {
         matches!(
             self,
@@ -114,6 +176,9 @@ impl Experiment {
     ) -> Result<(Vec<Operation>, Vec<Operation>, f64, f64)> {
         if let Self::DirectSweep { echo } = self {
             return direct_sweep(params, echo, sweeps);
+        }
+        if matches!(self, Self::PhaseTest | Self::Trapdor) {
+            return self.direct_pair(params);
         }
         let mq = matches!(
             self,
@@ -135,28 +200,28 @@ impl Experiment {
         let mut preparation = match self {
             Self::MqDfs {
                 preparation: true, ..
-            } => vec![ObservePhase(Table(4)), ProtonPhase(Zero)],
+            } => vec![ObservePhase(Table(4)), DecouplerPhase(Zero)],
             Self::MqDfs {
                 zero_filter: true, ..
             } => vec![
                 FinePhase(Table(1)),
                 ObservePhase(Table(0)),
-                ProtonPhase(Zero),
+                DecouplerPhase(Zero),
             ],
             Self::MqTwoPulse | Self::MqEcho { .. } | Self::MqDfs { .. } | Self::MqFam { .. } => {
-                vec![FinePhase(Table(0)), ProtonPhase(Zero)]
+                vec![FinePhase(Table(0)), DecouplerPhase(Zero)]
             }
             Self::MqZeroFilter { order: 3 } => vec![
                 FinePhase(Table(1)),
                 ObservePhase(Table(2)),
-                ProtonPhase(Table(0)),
+                DecouplerPhase(Table(0)),
             ],
             Self::MqZeroFilter { .. } => vec![
                 FinePhase(Table(1)),
                 ObservePhase(Table(0)),
-                ProtonPhase(Zero),
+                DecouplerPhase(Zero),
             ],
-            _ => vec![ObservePhase(Table(0)), ProtonPhase(Zero)],
+            _ => vec![ObservePhase(Table(0)), DecouplerPhase(Zero)],
         };
         let pre_power = if matches!(
             self,
@@ -470,7 +535,11 @@ fn direct_sweep(
     } else {
         (Table(0), sweeps.0[0].power)
     };
-    let preparation = vec![ObservePhase(phase), ProtonPhase(Zero), Fine(initial_power)];
+    let preparation = vec![
+        ObservePhase(phase),
+        DecouplerPhase(Zero),
+        Fine(initial_power),
+    ];
     let settling = 200e-6;
     let mut acquisition = vec![
         sweep(0, sweeps, Table(0)),

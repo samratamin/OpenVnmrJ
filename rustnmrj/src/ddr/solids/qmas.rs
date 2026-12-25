@@ -1,4 +1,4 @@
-// Quadrupolar solidspack experiments with explicit DDS acquisition.
+// Solidspack pulse programs with explicit DDS acquisition.
 use super::{AcquisitionDecoupling, CTSS, Fifo, Onepul, PHASE_OPH, PHASE_ZERO, RT_TABLE, TASSIGN};
 use super::{cpm::Cpm, decoupling, decoupling::Decoupler};
 use std::sync::Arc;
@@ -28,10 +28,12 @@ enum Phase {
 enum Operation {
     ObservePhase(Phase),
     FinePhase(Phase),
-    ProtonPhase(Phase),
+    DecouplerPhase(Phase),
     Blank(bool),
     Coarse(f64),
     Fine(u32),
+    DecouplerFine(u32),
+    DecouplerTransmit(bool),
     Delay(u64),
     Pulse {
         width: u64,
@@ -91,6 +93,7 @@ pub(super) struct Quadrupolar {
     sweeps: Arc<Sweeps>,
     tables: Vec<Vec<u32>>,
     fine_step: u32,
+    decouples_before_pulses: bool,
     preparation: Vec<Operation>,
     acquisition: Vec<Operation>,
 }
@@ -104,6 +107,9 @@ pub(super) fn supports_whole_echo(name: &str) -> bool {
 }
 
 pub(super) fn decoupling(params: &Parameters) -> Result<AcquisitionDecoupling> {
+    if params.text("seqfil") == Some("phasetest") {
+        return Ok(AcquisitionDecoupling::Cpm(Cpm::Off));
+    }
     let mode = params.text("Hseq").context("Missing quadrupolar Hseq")?;
     ensure!(
         matches!(mode, "tppm" | "spinal" | "spinal2" | "waltz" | "paris"),
@@ -152,7 +158,7 @@ impl Quadrupolar {
         let phases = phase_cycles::cycle(name, second_phase, whole);
         let (preparation, acquisition, observed, conditional) =
             experiment.operations(params, evolution, maximum, &sweeps)?;
-        let (tx, off) = if decoupled {
+        let (tx, off) = if decoupled && experiment.decouples_before_pulses() {
             (observed + conditional, 0.0)
         } else {
             (observed, conditional)
@@ -163,12 +169,19 @@ impl Quadrupolar {
                 sweeps,
                 tables: phases.tables,
                 fine_step: phases.fine_step,
+                decouples_before_pulses: experiment.decouples_before_pulses(),
                 preparation,
                 acquisition,
             },
             tx,
             off,
         ))
+    }
+
+    pub(super) fn drives_decoupler(&self) -> bool {
+        self.acquisition
+            .iter()
+            .any(|op| matches!(op, Operation::DecouplerTransmit(true)))
     }
 
     pub(super) fn initial_phase(&self) -> Option<(usize, u32)> {
@@ -244,40 +257,33 @@ impl Quadrupolar {
                 output.delay(super::TICKS_2US);
             }
         }
-        if node == "rf2" {
-            match &scan.decoupling {
-                AcquisitionDecoupling::Cpm(Cpm::Off) => {}
-                AcquisitionDecoupling::Cpm(Cpm::Cw(power)) => {
-                    output
-                        .fifo
-                        .pending
-                        .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | power]);
-                }
-                _ => {
-                    scan.start_decoupling(output.fifo);
-                    output.decoupling_asynchronously = true;
-                }
-            }
+        if self.decouples_before_pulses {
+            output.start_decoupling();
         }
         for &op in &self.acquisition {
             output.apply(op)?;
+        }
+        if !self.decouples_before_pulses {
+            output.start_decoupling();
         }
         match node {
             "rf1" => scan.observe_acquire(output.fifo),
             "rf2" if output.decoupling_asynchronously => {
                 // NVLOOP adds the later FAM iterations on RF2. DECPROGOFF
                 // carries the time for the first iteration.
-                let ticks = self
-                    .acquisition
-                    .iter()
-                    .map(|operation| match operation {
-                        Operation::Fam(fam) => fam.ticks(),
-                        _ => operation_ticks(operation),
-                    })
-                    .sum::<u64>()
-                    + scan.receiver_delay
-                    + scan.acquisition_delay
-                    + scan.acquisition;
+                let irradiation = if self.decouples_before_pulses {
+                    self.acquisition
+                        .iter()
+                        .map(|operation| match operation {
+                            Operation::Fam(fam) => fam.ticks(),
+                            _ => operation_ticks(operation),
+                        })
+                        .sum::<u64>()
+                } else {
+                    0
+                };
+                let ticks =
+                    irradiation + scan.receiver_delay + scan.acquisition_delay + scan.acquisition;
                 scan.stop_decoupling(output.fifo, ticks);
                 output.fifo.pending.push(0x0802_8028);
             }
@@ -315,6 +321,24 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
+    fn start_decoupling(&mut self) {
+        if self.node != "rf2" {
+            return;
+        }
+        match &self.scan.decoupling {
+            AcquisitionDecoupling::Cpm(Cpm::Off) => {}
+            AcquisitionDecoupling::Cpm(Cpm::Cw(power)) => {
+                self.fifo
+                    .pending
+                    .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | power]);
+            }
+            _ => {
+                self.scan.start_decoupling(self.fifo);
+                self.decoupling_asynchronously = true;
+            }
+        }
+    }
+
     fn delay(&mut self, ticks: u64) {
         if self.node != "lock1" && !self.decoupling_asynchronously {
             self.fifo.delay(ticks);
@@ -429,7 +453,7 @@ impl Output<'_> {
         use Operation::*;
         match op {
             ObservePhase(phase) => self.phase(phase, "rf1", false),
-            ProtonPhase(phase) => self.phase(phase, "rf2", false),
+            DecouplerPhase(phase) => self.phase(phase, "rf2", false),
             FinePhase(phase) => self.phase(phase, "rf1", true),
             Blank(blank) if self.node == "rf1" => {
                 self.fifo
@@ -439,6 +463,15 @@ impl Output<'_> {
             Blank(_) => {}
             Fine(power) if self.node == "rf1" => self.fifo.pending.push(0x1c00_0000 | power),
             Fine(_) => {}
+            DecouplerFine(power) if self.node == "rf2" => {
+                self.fifo.pending.push(0x1c00_0000 | power)
+            }
+            DecouplerTransmit(on) if self.node == "rf2" => {
+                self.fifo
+                    .pending
+                    .push(if on { 0x0800_6006 } else { 0x0800_6000 })
+            }
+            DecouplerFine(_) | DecouplerTransmit(_) => {}
             Coarse(power) if self.node == "rf1" => {
                 self.fifo.pending.push(self.observe.coarse_word(power)?)
             }

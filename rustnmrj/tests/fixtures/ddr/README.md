@@ -221,3 +221,6 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-hostquadduplex.par` and `400mr-hostquadprog.par` compare simultaneous
   RF1 and RF2 pulses and controller timing through programmed proton
   decoupling and loops on the aluminium observe profile.
+- `400mr-phasetest.par` covers back-to-back phase cycling. The TRAPDOR fixtures
+  compare the observe pulses and RF2 irradiation under both nucleus mappings
+  and with acquisition decoupling disabled.

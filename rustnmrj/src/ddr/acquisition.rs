@@ -104,6 +104,10 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const QUADRUPOLAR_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-phasetest.par", 1),
+    ("400mr-trapdor1d.par", 1),
+    ("400mr-trapdor1d-off.par", 1),
+    ("400mr-trapdor1d-inverse.par", 1),
     ("400mr-hahnechodfs1d.par", 1),
     ("400mr-onepuldfs.par", 1),
     ("400mr-onepulsfs.par", 1),

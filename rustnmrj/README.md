@@ -293,6 +293,9 @@ in the new acquisition's parameter copy.
   include DFS, FAM, zero-filter, and single and split spin-echo variants.
   The 1D `onepuldfs`, `onepulsfs`, and `hahnechodfs1d` programs use
   the saved frequency sweeps and excitation or Hahn echo settings.
+  `phasetest` runs the original back-to-back phase check. `trapdor1d`
+  uses the saved RF2 irradiation window and supports the original carbon
+  observe mapping and H1 observe with a quadrupolar nucleus on RF2.
   RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected
   by the saved `Hseq`. Use `wft2da` for paired quadrature or
   `wft2d(1,0,0,1)` with a saved `phase=0` whole echo. The `mqf1shear`,

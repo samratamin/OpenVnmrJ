@@ -81,6 +81,7 @@ impl Program {
                 && (nucleus == "C13"
                     || quadrupolar && super::startup::quadrupolar_frequency(nucleus).is_some())
                 && startup.is_shared_rf())
+                || (super::solids::inverse_trapdor(&params) && !startup.is_shared_rf())
                 || (!sequence.is_solid() && nucleus == "H1"),
             "400-MR observe and decoupler nuclei do not match the supported RF profile for this sequence"
         );

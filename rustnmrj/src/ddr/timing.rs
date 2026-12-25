@@ -1159,6 +1159,13 @@ mod tests {
             ),
             ("400mr-gdqcosy.par", "gstab2", -0.1, "gDQCOSY gstab2"),
             ("400mr-mqmas3q2d.par", "sfrq", 100.4, "sfrq=100.4"),
+            ("400mr-trapdor1d-inverse.par", "dfrq", 399.95, "dfrq=399.95"),
+            (
+                "400mr-trapdor1d.par",
+                "d1",
+                0.04,
+                "above the original 10% limit",
+            ),
             (
                 "400mr-mqmas3qspltse2d.par",
                 "dbXechsel",
