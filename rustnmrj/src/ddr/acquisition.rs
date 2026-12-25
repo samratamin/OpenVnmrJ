@@ -161,6 +161,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-pisematest1-off.par", 6),
     ("400mr-pisematest2.par", 6),
     ("400mr-pisematest2-off.par", 6),
+    ("400mr-sammy2d.par", 6),
+    ("400mr-sammy2d-cw.par", 6),
     ("400mr-wpmlgxmx1d.par", 1),
     ("400mr-wpmlgxmx1d1.par", 1),
     ("400mr-wpmlgxmx1d1-offset.par", 1),

@@ -4,7 +4,7 @@
 
 use super::{
     CTSS, Contact, Fifo, Fslg, Onepul, PHASE_OPH, Record, TASSIGN, TICKS_2US, binary_table,
-    decoupling, observe_phase, ramp, table, transfers,
+    decoupling, observe_phase, ramp, recoupling, table, transfers,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,10 @@ const OBSERVE: [u32; 4] = [3, 3, 0, 0];
 const AMPLIFIER: [u32; 2] = [0x0802_9029, 0x0802_8028];
 
 pub(super) enum Settings {
+    Sammy {
+        observe: SammyWave,
+        decouple: SammyWave,
+    },
     Dual {
         observe: Fslg,
         decouple: Fslg,
@@ -27,6 +31,104 @@ pub(super) enum Settings {
         observe_cw: u32,
         locked: bool,
     },
+}
+
+pub(super) struct SammyWave {
+    program: recoupling::Program,
+    power: u32,
+}
+
+impl SammyWave {
+    fn read(params: &Parameters, on_proton: bool) -> Result<Self> {
+        let suffix = if on_proton { "Hsmyd" } else { "Xsmyo" };
+        let bounded = |prefix: &str, min, max| -> Result<f64> {
+            let name = format!("{prefix}{suffix}");
+            let mut value = params
+                .number(&name)
+                .with_context(|| format!("Missing 400-MR SAMMY {name}"))?;
+            if params.is_pulse(&name) {
+                value *= 1e-6;
+            }
+            ensure!(
+                (min..=max).contains(&value),
+                "400-MR SAMMY {name} is outside {min}–{max}"
+            );
+            Ok(value)
+        };
+        let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
+        let even_steps = |seconds: f64| (seconds / (2.0 * step) + 0.5).floor() as i64 * 2;
+        let ninety = even_steps(bounded("pw", 0.4e-6, 100e-6)?);
+        let delay1 = (bounded("t1", -100e-6, 100e-6)? / step + 0.5).floor() as i64;
+        let delay2 = even_steps(bounded("t2", -100e-6, 100e-6)?);
+        let offset = bounded("of", -50_000.0, 50_000.0)?;
+        let power = (bounded("a", 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32;
+        let repeats = bounded("q", 1.0, 10_000.0)?.trunc() as u32;
+        let mut segments = Vec::new();
+        if on_proton {
+            let lock = 7 * ninety / 2 + delay1;
+            let gap = 3 * ninety + delay2;
+            let widths = [
+                lock,
+                ninety,
+                gap,
+                ninety,
+                2 * lock,
+                ninety,
+                gap,
+                ninety,
+                lock,
+            ];
+            let phases = [0., 90., 270., 270., 180., 270., 90., 90., 0.];
+            for (index, (states, phase)) in widths.into_iter().zip(phases).enumerate() {
+                ensure!(states > 0, "400-MR SAMMY proton segment width is too short");
+                segments.push(recoupling::Segment {
+                    states: states as u32,
+                    phase,
+                    gate: Some(index != 2 && index != 6),
+                });
+            }
+        } else {
+            let width = 6 * ninety + delay1 + delay2 / 2;
+            ensure!(width > 0, "400-MR SAMMY observe segment width is too short");
+            for (states, phase) in [(width, 0.), (2 * width, 180.), (width, 0.)] {
+                segments.push(recoupling::Segment {
+                    states: states as u32,
+                    phase,
+                    gate: None,
+                });
+            }
+        }
+        let states = repeats * segments.iter().map(|segment| segment.states).sum::<u32>();
+        ensure!(
+            states <= 250_000,
+            "400-MR SAMMY waveform exceeds the native pattern limit"
+        );
+        let entries = (0..repeats).flat_map(|_| {
+            segments.iter().map(|segment| recoupling::Segment {
+                states: segment.states,
+                phase: segment.phase,
+                gate: segment.gate,
+            })
+        });
+        let program = recoupling::Program::build(entries, offset, &mut 0.0, states);
+        Ok(Self { program, power })
+    }
+
+    fn record(&self, id: u32) -> Record {
+        super::super::pattern::record(id, self.program.words.clone())
+    }
+
+    fn start(&self, fifo: &mut Fifo, id: u32, scans: u32) {
+        fifo.pending.extend([0x0800_6006, 0x1c00_0000 | self.power]);
+        decoupling::start_program(
+            fifo,
+            id,
+            ramp::STEP_TICKS,
+            self.program.ticks() as u32,
+            self.program.words.len() as u32 / self.program.states,
+            scans,
+        );
+    }
 }
 
 pub(super) struct Pisema {
@@ -49,6 +151,10 @@ impl Settings {
             Ok(power)
         };
         match name {
+            "sammy2d" => Ok(Self::Sammy {
+                observe: SammyWave::read(params, false)?,
+                decouple: SammyWave::read(params, true)?,
+            }),
             "pisematest1" => Ok(Self::Observe {
                 observe: fslg("X")?,
                 proton_cw: amplitude("aHlock")? > 0.0,
@@ -69,7 +175,11 @@ impl Settings {
     }
 
     pub(super) fn tilt_count(&self) -> u64 {
-        1 + u64::from(matches!(self, Self::Proton { .. }))
+        match self {
+            Self::Sammy { .. } => 0,
+            Self::Proton { .. } => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -98,7 +208,7 @@ impl Pisema {
     pub(super) fn acquisition_pattern_id(&self, scan: &Onepul) -> u32 {
         Self::after_contact(scan)
             + match self.settings.as_ref() {
-                Settings::Dual { .. } => 2,
+                Settings::Dual { .. } | Settings::Sammy { .. } => 2,
                 Settings::Observe { .. } => 1,
                 Settings::Proton { .. } => 0,
             }
@@ -107,6 +217,8 @@ impl Pisema {
     pub(super) fn pattern(&self, scan: &Onepul, node: &str) -> Option<Record> {
         let base = Self::after_contact(scan);
         match (self.settings.as_ref(), node) {
+            (Settings::Sammy { observe, .. }, "rf1") => Some(observe.record(base + 1)),
+            (Settings::Sammy { decouple, .. }, "rf2") => Some(decouple.record(base)),
             (Settings::Dual { observe, .. }, "rf1") => Some(observe.record(base + 1)),
             (Settings::Dual { decouple, .. }, "rf2") => Some(decouple.record(base)),
             (Settings::Observe { observe, .. }, "rf1") => Some(observe.record(base)),
@@ -131,8 +243,13 @@ impl Pisema {
         observe_power: u32,
         tilt_follows: bool,
     ) {
-        table(fifo, 6, &[1, 3, 2, 0]);
-        fifo.code.extend([TASSIGN, 6, CTSS, PHASE_OPH]);
+        let receiver = if matches!(self.settings.as_ref(), Settings::Sammy { .. }) {
+            5
+        } else {
+            6
+        };
+        table(fifo, receiver, &[1, 3, 2, 0]);
+        fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
         table(fifo, observe_table, &OBSERVE);
         if node == "rf1" {
             observe_phase(fifo, observe_table);
@@ -191,6 +308,9 @@ impl Pisema {
         self.excitation(scan, contact, fifo, node, 1, scan.observe_power, false);
         table(fifo, 2, &[3; 4]);
         scan.contact_window(fifo, node, contact, [1, 2]);
+        if let Settings::Sammy { observe, decouple } = self.settings.as_ref() {
+            return self.sammy_mix(scan, fifo, node, observe, decouple, receive);
+        }
         let observe_diagnostic = matches!(self.settings.as_ref(), Settings::Observe { .. });
 
         match node {
@@ -255,7 +375,7 @@ impl Pisema {
                 }
                 (observe, base)
             }
-            Settings::Proton { .. } => unreachable!("handled before cross-polarization"),
+            _ => unreachable!("handled by a dedicated phase sequence"),
         };
         if node == "rf1" {
             fifo.pending.push(AMPLIFIER[0]);
@@ -285,8 +405,54 @@ impl Pisema {
                         fifo.pending.push(0x0800_6000);
                     }
                 }
-                Settings::Proton { .. } => unreachable!("handled before cross-polarization"),
+                _ => unreachable!("handled by a dedicated phase sequence"),
             },
+            "lock1" => {}
+            _ => fifo.delay(self.evolution),
+        }
+        self.acquire(scan, fifo, node, receive)
+    }
+
+    fn sammy_mix(
+        &self,
+        scan: &Onepul,
+        fifo: &mut Fifo,
+        node: &str,
+        observe: &SammyWave,
+        decouple: &SammyWave,
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
+        if node == "rf2" {
+            fifo.pending.push(AMPLIFIER[1]);
+        }
+        fifo.flush();
+        let base = Self::after_contact(scan);
+        binary_table(fifo, 3, 4, 0b1111);
+        if node == "rf2" {
+            observe_phase(fifo, 3);
+            decouple.start(fifo, base, scan.scans);
+        }
+        if node == "rf1" {
+            fifo.pending.push(AMPLIFIER[0]);
+            fifo.flush();
+        }
+        table(fifo, 4, &OBSERVE);
+        match node {
+            "rf1" => {
+                observe_phase(fifo, 4);
+                observe.start(fifo, base + 1, scan.scans);
+                decoupling::stop_on_channel(
+                    fifo,
+                    base + 1,
+                    ramp::STEP_TICKS,
+                    self.evolution,
+                    [0x0803_f03f, 0x0800_f000, AMPLIFIER[0]],
+                );
+                scan.observe_acquire(fifo);
+            }
+            "rf2" => {
+                decoupling::stop_program(fifo, base, ramp::STEP_TICKS, self.evolution);
+            }
             "lock1" => {}
             _ => fifo.delay(self.evolution),
         }

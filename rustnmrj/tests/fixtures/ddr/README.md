@@ -331,3 +331,5 @@ capacity reply and requires the host to retry the query before download.
 - The PISEMA diagnostics compare each single-channel FSLG spinlock
   with the opposite RF gate enabled and disabled, including the
   observe and proton tilt timing and the original cross-polarization order.
+- SAMMY compares simultaneous magic-sandwich RF waveforms with both
+  zero and signed offsets, repeated elements, and the original proton gates.

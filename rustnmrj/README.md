@@ -322,6 +322,8 @@ in the new acquisition's parameter copy.
   proton tilt, and programmed or continuous-wave decoupling during readout.
   `pisematest1` and `pisematest2` preserve the original calibration
   phase tables and optional CW gating on the opposite channel.
+  `sammy2d` preserves the paired magic-sandwich spinlocks, including
+  phase offsets, proton gate windows, and the saved repeat counts.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

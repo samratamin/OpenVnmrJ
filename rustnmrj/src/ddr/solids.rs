@@ -571,7 +571,12 @@ impl IndirectAssets {
             recoupling_programs: recoupling_programs(params)?,
             pisema: params
                 .text("seqfil")
-                .filter(|name| matches!(*name, "pisema2d" | "pisematest1" | "pisematest2"))
+                .filter(|name| {
+                    matches!(
+                        *name,
+                        "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d"
+                    )
+                })
                 .map(|name| pisema::Settings::read(params, name).map(Arc::new))
                 .transpose()?,
             super2d: (params.text("seqfil") == Some("super2d"))
@@ -950,7 +955,11 @@ impl Onepul {
             indirect.filter(|_| !quadrupolar_sequence)
         {
             if let Some(settings) = pisema_settings {
-                let tilt = delay_ticks(seconds("pwHtilt", 0.05e-6, 100e-6)?);
+                let tilt = if settings.tilt_count() == 0 {
+                    0
+                } else {
+                    delay_ticks(seconds("pwHtilt", 0.05e-6, 100e-6)?)
+                };
                 tx += maximum + (settings.tilt_count() * tilt) as f64 / super::CLOCK;
                 pisema = Some(pisema::Pisema::new(settings, delay_ticks(evolution), tilt));
             } else if let Some(settings) = super_settings {
