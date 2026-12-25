@@ -39,7 +39,7 @@ const MAX_MEMORY: usize = 4 * 1024 * 1024;
 const FUEL: u64 = 1_000_000;
 const TABLE_BASE: i32 = 128;
 const TABLES: i32 = 60;
-const MAX_TABLE_PHASES: i32 = 256;
+const MAX_TABLE_PHASES: i32 = 1024;
 const PHASE_VARS: std::ops::RangeInclusive<i32> = 30..=71;
 
 pub(super) struct Program(Module);
@@ -270,6 +270,7 @@ impl Program {
         linker.func_wrap("psg", "acquire", acquire)?;
         linker.func_wrap("psg", "adc_window", adc_window)?;
         linker.func_wrap("psg", "dumbo_fine_phases", dumbo_fine_phases)?;
+        linker.func_wrap("psg", "dumbo_fourier_phases", dumbo_fourier_phases)?;
         linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
@@ -393,7 +394,7 @@ fn table_index(table: i32) -> Result<u32, Error> {
 fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> Result<(), Error> {
     let index = table_index(name)?;
     if !(1..=MAX_TABLE_PHASES).contains(&count) {
-        return Err(Error::new("C PSG phase table must contain 1–256 entries"));
+        return Err(Error::new("C PSG phase table must contain 1–1024 entries"));
     }
     let memory = caller
         .get_export("memory")
@@ -1064,6 +1065,47 @@ fn dumbo_fine_phases(mut caller: Caller<'_, State<'_>>, destination: i32) -> Res
         .get_export("memory")
         .and_then(wasmi::Extern::into_memory)
         .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    memory
+        .write(&mut caller, destination as u32 as usize, &bytes)
+        .map_err(|error| Error::new(error.to_string()))
+}
+
+fn dumbo_fourier_phases(
+    mut caller: Caller<'_, State<'_>>,
+    steps: i32,
+    supercycle: i32,
+    coefficients: i32,
+    destination: i32,
+) -> Result<(), Error> {
+    if !(2..=512).contains(&steps) || steps % 2 != 0 || !matches!(supercycle, 0 | 1) {
+        return Err(Error::new(
+            "400-MR Fourier DUMBO needs 2–512 even steps and supercycle 0 or 1",
+        ));
+    }
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    let mut bytes = [0; 12 * 8];
+    memory
+        .read(&caller, coefficients as u32 as usize, &mut bytes)
+        .map_err(|error| Error::new(error.to_string()))?;
+    let words = bytes.as_chunks::<8>().0;
+    let a = std::array::from_fn(|index| f64::from_le_bytes(words[index]));
+    let b = std::array::from_fn(|index| f64::from_le_bytes(words[index + 6]));
+    if !a
+        .iter()
+        .chain(&b)
+        .all(|coefficient| (-360.0..=360.0).contains(coefficient))
+    {
+        return Err(Error::new(
+            "400-MR Fourier DUMBO coefficients are outside the validated range",
+        ));
+    }
+    let bytes: Vec<_> = crate::ddr::dumbo_fourier_phases(steps as u32, supercycle != 0, a, b)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
     memory
         .write(&mut caller, destination as u32 as usize, &bytes)
         .map_err(|error| Error::new(error.to_string()))

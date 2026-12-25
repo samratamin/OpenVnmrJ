@@ -372,3 +372,7 @@ capacity reply and requires the host to retry the query before download.
 - Shaped refocusing and two-pulse fixtures compare rotor padding,
   coarse and fine power, the mixing-to-readout handoff, signed offsets,
   and d2 array elements above and below the original settling delay.
+
+- The custom Fourier DUMBO fixtures use the original NVPSG with the supplied
+  C source and saved coefficients. They cover a 32-step cycle and the full
+  512-step cycle with a 1,024-entry table, ADC windows, and original timing.

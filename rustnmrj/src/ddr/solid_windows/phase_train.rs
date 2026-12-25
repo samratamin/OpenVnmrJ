@@ -1067,7 +1067,7 @@ pub(in super::super) fn fourier_angles(steps: u32, a: [f64; 6], b: [f64; 6]) -> 
     angles
 }
 
-pub(super) fn phase_steps(angle: f64) -> u32 {
+pub(in super::super) fn phase_steps(angle: f64) -> u32 {
     (angle.rem_euclid(360.0) / PHASE_SCALE + 0.5 + 1e-14) as u32
 }
 

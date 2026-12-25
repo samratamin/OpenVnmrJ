@@ -32,8 +32,8 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 mod timing;
 
 pub(crate) use timing::{
-    PboxRsnob, PhasePulse, coherent_train_details, dumbo_fine_phases, editable_parameter,
-    homonuclear_duration, quadrupolar_sequence, quadrupolar_whole_echo,
+    PboxRsnob, PhasePulse, coherent_train_details, dumbo_fine_phases, dumbo_fourier_phases,
+    editable_parameter, homonuclear_duration, quadrupolar_sequence, quadrupolar_whole_echo,
 };
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
@@ -2059,6 +2059,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmrevmodule.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcustomwdumbo.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostcustomdumbogen-super.par",
+                    ),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostcustomdumbogen.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostcustomwdumbot.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostwindowpmlg.par"),
                     (
@@ -2087,6 +2094,13 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmrevmodule.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcustomwdumbo.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostcustomdumbogen-super.par",
+                    ),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostcustomdumbogen.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostcustomwdumbot.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostwindowpmlg.par"),
                     (
@@ -2222,6 +2236,8 @@ mod tests {
                             | "400mr-hostcpmg.par"
                             | "400mr-hostmrevmodule.par"
                             | "400mr-hostcustomwdumbo.par"
+                            | "400mr-hostcustomdumbogen.par"
+                            | "400mr-hostcustomdumbogen-super.par"
                             | "400mr-hostcustomwdumbot.par"
                             | "400mr-hostwindowpmlg.par"
                             | "400mr-hostwindowpmlg-positive.par"
@@ -2316,6 +2332,8 @@ mod tests {
                     | "400mr-hostcpmg.par"
                     | "400mr-hostmrevmodule.par"
                     | "400mr-hostcustomwdumbo.par"
+                    | "400mr-hostcustomdumbogen.par"
+                    | "400mr-hostcustomdumbogen-super.par"
                     | "400mr-hostcustomwdumbot.par"
                     | "400mr-hostwindowpmlg.par"
                     | "400mr-hostwindowpmlg-positive.par"

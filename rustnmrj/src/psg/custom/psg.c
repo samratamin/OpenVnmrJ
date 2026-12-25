@@ -66,6 +66,8 @@ HOST("spare_line") void psg_spare_line(int line, int on);
 HOST("startacq") void psg_startacq(double delay);
 HOST("acquire") void psg_acquire(double points, double dwell);
 HOST("dumbo_fine_phases") void psg_dumbo_fine_phases(int *phases);
+HOST("dumbo_fourier_phases") void psg_dumbo_fourier_phases(
+    int steps, int supercycle, const double *coefficients, int *phases);
 HOST("adc_window") void psg_adc_window(double points, double tail);
 HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
@@ -2072,29 +2074,21 @@ WMPA getwpmlg(const char *name)
 }
 
 
-static WMPA window_dumbo(const char *name, int tilted)
+static WMPA window_dumbo_phases(WMPA train, const char *name, int tilted,
+                               int steps, int total_steps, int *phases, double cycles,
+                               int quadrature)
 {
-    WMPA train = window_parameters(name, tilted ? "wdumbotX" : "wdumboX",
-                                    tilted ? "pw1" : "pw");
-    if (tilted) {
-        train.t1 = shape_number(name, "pw2");
-        if (!(train.t1 >= 0.05e-6 && train.t1 <= 100e-6))
-            psg_abort("400-MR windowed DUMBO tilt pulse width is out of range");
-    }
     train.dtaua = train.tau - train.pw - train.r1 - train.r2 - train.r3 - train.npa * 1.0e-7;
-    double cycles = np / (train.tau * 2.0 * sw);
-    train.pw = roundoff(train.pw / 64.0, 12.5e-9);
+    train.pw = roundoff(train.pw / steps, 12.5e-9);
     if (!(train.pw >= 0.05e-6 && train.pw <= 100e-6 &&
           train.dtaua >= 0.05e-6 && cycles >= 1.0 && cycles < 32769.0))
         psg_abort("400-MR windowed DUMBO needs 1–32768 cycles with positive RF and receiver intervals");
-    int phases[64];
-    psg_dumbo_fine_phases(phases);
     train.vcycles1 = setvvarname();
     train.vcount1 = setvvarname();
-    initval(64.0, train.vcycles1);
-    train.q = 64;
+    initval(steps, train.vcycles1);
+    train.q = steps;
     train.cycles = (int)cycles;
-    train = window_registers(train, 64, phases);
+    train = window_registers(train, total_steps, phases);
     double phase = shape_number(name, "ph");
     if (!(phase >= -360.0 && phase <= 360.0))
         psg_abort("400-MR windowed DUMBO phase offset must be within one turn");
@@ -2106,12 +2100,51 @@ static WMPA window_dumbo(const char *name, int tilted)
         train.vb = setvvarname();
         train.vc = setvvarname();
     }
-    initval(2048.0, train.va);
+    initval(quadrature, train.va);
     return train;
+}
+
+static WMPA window_dumbo(const char *name, int tilted)
+{
+    WMPA train = window_parameters(name, tilted ? "wdumbotX" : "wdumboX",
+                                    tilted ? "pw1" : "pw");
+    if (tilted) {
+        train.t1 = shape_number(name, "pw2");
+        if (!(train.t1 >= 0.05e-6 && train.t1 <= 100e-6))
+            psg_abort("400-MR windowed DUMBO tilt pulse width is out of range");
+    }
+    int phases[64];
+    psg_dumbo_fine_phases(phases);
+    return window_dumbo_phases(train, name, tilted, 64, 64, phases,
+                               np / (train.tau * 2.0 * sw), 2048);
 }
 
 WMPA getwdumbo(const char *name) { return window_dumbo(name, 0); }
 WMPA getwdumbot(const char *name) { return window_dumbo(name, 1); }
+
+WMPA getwdumbogen(const char *name, const char *coefficients)
+{
+    if (!coefficients[0] || strlen(coefficients) > 20)
+        psg_abort("400-MR Fourier DUMBO coefficient suffix length is out of range");
+    WMPA train = window_parameters(name, "wdumboX", "pw");
+    const double steps = shape_number(coefficients, "q");
+    const double supercycle = shape_number(coefficients, "sc");
+    if (!(steps >= 2 && steps <= 512 && steps == (int)steps && (int)steps % 2 == 0 &&
+          (supercycle == 0 || supercycle == 1)))
+        psg_abort("400-MR Fourier DUMBO needs 2–512 even steps and supercycle 0 or 1");
+    const double pairs = np / (train.tau * 4.0 * sw);
+    if (!(pairs >= 1.0 && pairs < 16385.0))
+        psg_abort("400-MR Fourier DUMBO needs 1–16384 pairs of acquisition windows");
+    const char *keys[] = {"ca1", "ca2", "ca3", "ca4", "ca5", "ca6",
+                          "cb1", "cb2", "cb3", "cb4", "cb5", "cb6"};
+    double values[12];
+    for (int index = 0; index < 12; ++index)
+        values[index] = shape_number(coefficients, keys[index]);
+    int phases[1024];
+    psg_dumbo_fourier_phases((int)steps, (int)supercycle, values, phases);
+    return window_dumbo_phases(train, name, 0, (int)steps,
+                               (int)steps * (1 + (int)supercycle), phases, 2 * (int)pairs, 16384);
+}
 
 static void windowed_fine_phase(WMPA train, codeint phase, int tilted)
 {

@@ -252,7 +252,8 @@ in the new acquisition's parameter copy.
   `getwpmlg` and `_wpmlg` also preserve the nested fine-phase loop and
   both winding directions of saved windowed PMLG settings.
   Custom windowed and tilted DUMBO keep the original phase table and
-  receiver windows, including the tilt pulses.
+  receiver windows, including the tilt pulses. `getwdumbogen` uses saved
+  Fourier coefficients and supports the original 1,024-entry supercycle.
   `gettoss4` and `gettoss5` preserve rotor-timed sideband suppression,
   including the TOSS5 fine-phase tables.
   Saved 1D custom pulse arrays support independent and jointly arrayed

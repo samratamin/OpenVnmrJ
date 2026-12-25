@@ -63,6 +63,21 @@ pub(crate) fn dumbo_fine_phases() -> [i32; 64] {
     solids::DUMBO_PHASES.map(|degrees| (degrees / increment + 0.5 + 1e-14) as i32)
 }
 
+pub(crate) fn dumbo_fourier_phases(
+    steps: u32,
+    supercycle: bool,
+    cosine: [f64; 6],
+    sine: [f64; 6],
+) -> Vec<u32> {
+    use solid_windows::phase_train::{fourier_angles, phase_steps};
+    let angles = fourier_angles(steps, cosine, sine);
+    let mut phases: Vec<_> = angles.iter().copied().map(phase_steps).collect();
+    if supercycle {
+        phases.extend(angles.into_iter().map(|angle| phase_steps(angle + 180.0)));
+    }
+    phases
+}
+
 pub(crate) fn coherent_train_details(
     params: &Parameters,
     name: &str,
@@ -986,6 +1001,7 @@ mod tests {
             "psglib/hostcpmg.c",
             "psglib/hostmrevmodule.c",
             "psglib/hostcustomwdumbo.c",
+            "psglib/hostcustomdumbogen.c",
             "psglib/hostcustomwdumbot.c",
             "psglib/hostwindowpmlg.c",
             "psglib/hostsmallangle.c",
@@ -1191,6 +1207,8 @@ mod tests {
                     "400mr-hostcpmg.par",
                     "400mr-hostmrevmodule.par",
                     "400mr-hostcustomwdumbo.par",
+                    "400mr-hostcustomdumbogen.par",
+                    "400mr-hostcustomdumbogen-super.par",
                     "400mr-hostcustomwdumbot.par",
                     "400mr-hostwindowpmlg.par",
                     "400mr-hostwindowpmlg-positive.par",

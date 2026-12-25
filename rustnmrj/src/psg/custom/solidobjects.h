@@ -50,6 +50,7 @@ void _hssmall(WMPA train, codeint phase);
 WMPA getwpmlg(const char *name);
 void _wpmlg(WMPA train, codeint phase);
 WMPA getwdumbo(const char *name);
+WMPA getwdumbogen(const char *name, const char *coefficients);
 void _wdumbo(WMPA train, codeint phase);
 WMPA getwdumbot(const char *name);
 void _wdumbot(WMPA train, codeint phase);
