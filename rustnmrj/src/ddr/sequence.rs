@@ -619,7 +619,8 @@ impl Sequence {
                 | "tancpxtoss5" | "onepulHrr" | "onepulhrr" | "onepuldfs" | "onepulsfs"
                 | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "cpcpmg1d"
                 | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest" | "masapt1d"
-                | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs",
+                | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
+                | "tancpxref",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)
@@ -663,7 +664,7 @@ impl Sequence {
             )),
             Some(
                 name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho"
-                | "tancpxt1rho" | "tancpht1rho"),
+                | "tancpxt1rho" | "tancpht1rho" | "shapedtwopul1d"),
             ) => {
                 let parameter = if name.ends_with("t1rho") {
                     "tlock"

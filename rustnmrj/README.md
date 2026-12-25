@@ -346,6 +346,10 @@ in the new acquisition's parameter copy.
   disabled-program setting.
   `onepulhs` generates the default r-SNOB shape using the saved
   pulse width, offset, phase, and calibrated coarse and fine power settings.
+  `onepulref` and `tancpxref` use the same native waveform for
+  rotor-centered refocusing and preserve the mixing and acquisition
+  decoupling settings. `shapedtwopul1d` preserves both saved shapes
+  and the original settling-time correction for d2 arrays.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

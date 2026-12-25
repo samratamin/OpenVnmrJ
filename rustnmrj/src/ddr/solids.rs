@@ -437,6 +437,8 @@ pub(super) struct Onepul {
     masapt: Option<masapt::MasApt>,
     homoecho: Option<homoecho::HomoEcho>,
     shaped_onepul: Option<pboxpulse::ShapedOnepul>,
+    shaped_two: Option<pboxpulse::ShapedTwoPul>,
+    shaped_refocused: Option<pboxpulse::Refocused>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
@@ -707,6 +709,17 @@ impl Onepul {
             .transpose()?;
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let shaped_two = (sequence == Some("shapedtwopul1d"))
+            .then(|| {
+                pboxpulse::ShapedTwoPul::read(
+                    params,
+                    relaxation.context("Missing shaped pulse d2")?,
+                )
+            })
+            .transpose()?;
+        let shaped_refocused = matches!(sequence, Some("onepulref" | "tancpxref"))
+            .then(|| pboxpulse::Refocused::read(params))
+            .transpose()?;
         let shaped_onepul = (sequence == Some("onepulhs"))
             .then(|| pboxpulse::ShapedOnepul::read(params))
             .transpose()?;
@@ -745,6 +758,8 @@ impl Onepul {
             || lg_fm.is_some()
             || moist.is_some()
             || shaped_onepul.is_some()
+            || shaped_two.is_some()
+            || shaped_refocused.is_some()
             || masapt.is_some()
         {
             qmas::decoupling(params)?
@@ -757,7 +772,8 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = moist.is_some()
+        let cross_polarization = sequence == Some("tancpxref")
+            || moist.is_some()
             || masapt.is_some()
             || transfer_name.is_some()
             || uses_recoupling
@@ -795,16 +811,19 @@ impl Onepul {
             );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
-        let (observe_power, observe_width) =
-            if presto_name.is_some() || lg_fm.is_some() || homoecho.is_some() {
-                (0, 0.0)
-            } else if cross_polarization {
-                (power("aXhx")?, 0.0)
-            } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
-                (0, 0.0)
-            } else {
-                (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
-            };
+        let (observe_power, observe_width) = if presto_name.is_some()
+            || lg_fm.is_some()
+            || homoecho.is_some()
+            || shaped_two.is_some()
+        {
+            (0, 0.0)
+        } else if cross_polarization {
+            (power("aXhx")?, 0.0)
+        } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
+            (0, 0.0)
+        } else {
+            (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
+        };
         let rfdr = rfdr_name
             .map(|name| rfdr::Rfdr::read(params, name == "tancp1dptrfdr"))
             .transpose()?;
@@ -820,6 +839,13 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(experiment) = &shaped_two {
+            let enabled = !matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
+            tx += experiment.duty_ticks(enabled) as f64 / super::CLOCK;
+        }
+        if let Some(experiment) = &shaped_refocused {
+            tx += experiment.duty_ticks() as f64 / super::CLOCK;
+        }
         if let Some(experiment) = &shaped_onepul {
             let decoupling_enabled =
                 !matches!(decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
@@ -1234,7 +1260,9 @@ impl Onepul {
         };
         let mut cp_relaxation = None;
         let mut inversion = None;
-        if let Some(delay) = relaxation.filter(|_| spin.is_none() && contact_lock.is_none()) {
+        if let Some(delay) =
+            relaxation.filter(|_| spin.is_none() && contact_lock.is_none() && shaped_two.is_none())
+        {
             if sequence != Some("satrec1d") {
                 off += delay;
             }
@@ -1356,6 +1384,8 @@ impl Onepul {
             masapt,
             homoecho,
             shaped_onepul,
+            shaped_two,
+            shaped_refocused,
             moist,
             rfdr,
             presto,
@@ -1374,6 +1404,10 @@ impl Onepul {
 
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
+            || self
+                .shaped_refocused
+                .as_ref()
+                .is_some_and(pboxpulse::Refocused::mixing_rf)
             || self.presto.is_some()
             || self.lg_evolution.is_some()
             || self.lg_fm.is_some()
@@ -1412,6 +1446,14 @@ impl Onepul {
                 .shaped_onepul
                 .as_ref()
                 .map_or(0, pboxpulse::ShapedOnepul::ticks)
+            + self
+                .shaped_two
+                .as_ref()
+                .map_or(0, pboxpulse::ShapedTwoPul::ticks)
+            + self
+                .shaped_refocused
+                .as_ref()
+                .map_or(0, pboxpulse::Refocused::ticks)
             + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
             + self.homoecho.as_ref().map_or(0, homoecho::HomoEcho::ticks)
             + self
@@ -1548,6 +1590,9 @@ impl Onepul {
             if let Some(experiment) = &self.shaped_onepul {
                 records.push(experiment.pattern(self));
             }
+            if let Some(experiment) = &self.shaped_two {
+                records.extend(experiment.patterns(self));
+            }
             records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
         }
         if node == "rf2"
@@ -1586,6 +1631,9 @@ impl Onepul {
             && ((ramp.observe && node == "rf1") || (!ramp.observe && node == "rf2"))
         {
             records.push(ramp.record(self.contact_pattern_id()));
+        }
+        if let Some(experiment) = &self.shaped_refocused {
+            records.extend(experiment.pattern(self, node));
         }
         if let Some(pisema) = &self.pisema {
             records.extend(pisema.pattern(self, node));
@@ -1673,6 +1721,9 @@ impl Onepul {
         if let Some(experiment) = &self.homoecho {
             return 1 + u32::from(experiment.enabled());
         }
+        if let Some(experiment) = &self.shaped_refocused {
+            return experiment.acquisition_id(self);
+        }
         if self.lg_evolution.is_some() || self.lg_fm.is_some() {
             return 3;
         }
@@ -1719,7 +1770,9 @@ impl Onepul {
                 && self.rfdr.is_none()
                 && self.presto.is_none()
                 && self.homoecho.is_none()
-                && self.shaped_onepul.is_none(),
+                && self.shaped_onepul.is_none()
+                && self.shaped_two.is_none()
+                && self.shaped_refocused.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1790,6 +1843,16 @@ impl Onepul {
         }
         if let Some(experiment) = &self.lg_evolution {
             experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.shaped_two {
+            experiment.emit(self, &mut fifo, node, startup, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.shaped_refocused {
+            experiment.emit(self, &mut fifo, node, startup, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }
