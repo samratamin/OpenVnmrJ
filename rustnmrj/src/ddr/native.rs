@@ -118,6 +118,30 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
+        if params.text("rfchannel") == Some("123")
+            && matches!(
+                params.text("seqfil"),
+                Some("onepuldec2" | "tancpxdec2" | "decorcptan2d")
+            )
+        {
+            let mut channels = vec![
+                ("chHtppm", "dec"),
+                ("chHspinal", "dec"),
+                ("chYtppm", "dec2"),
+                ("chYspinal", "dec2"),
+            ];
+            if params.text("seqfil") == Some("decorcptan2d") {
+                channels.extend([("frYX", "dec2"), ("toYX", "obs")]);
+            } else if params.text("seqfil") == Some("tancpxdec2") {
+                channels.extend([("frHX", "dec"), ("toHX", "obs")]);
+            }
+            for (name, channel) in channels {
+                if params.text(name) != Some(channel) {
+                    bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
+                }
+            }
+            params = Parameters::load_bytes(&bytes)?;
+        }
         let sequence = Sequence::open(&params, runtime)?;
         Ok(PreparedExperiment {
             bytes,
@@ -268,8 +292,14 @@ impl Program {
         if sequence.checks_cosy_thermal_load() {
             super::power::check_cosy(&params, &site_globals, &startup, scan, &elements, &patterns)?;
         }
-        if matches!(sequence, Sequence::Trapdor(_)) {
-            super::power::check_trapdor(&params, &site_globals, &startup, scan, &elements)?;
+        if startup.channels.len() == 3 && elements.iter().any(|element| element.solid.is_some()) {
+            super::power::check_three_channel_solids(
+                &params,
+                &site_globals,
+                &startup,
+                scan,
+                &elements,
+            )?;
         }
         if sequence.allows_custom_adc() && params.is_active("rof3") {
             ensure!(
@@ -339,8 +369,7 @@ impl Program {
                 if element
                     .solid
                     .as_ref()
-                    .and_then(Onepul::trapdor_power)
-                    .is_some()
+                    .is_some_and(Onepul::uses_third_transmitter)
                 {
                     active |= 8;
                 }

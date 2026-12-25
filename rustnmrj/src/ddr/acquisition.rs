@@ -175,6 +175,12 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-trapdorycpx-tppm.par", 1),
     ("400mr-rf3-trapdorycpx-spinal.par", 1),
     ("400mr-rf3-trapdorycpx-off.par", 1),
+    ("400mr-rf3-onepuldec2-dual.par", 1),
+    ("400mr-rf3-onepuldec2-y-only.par", 1),
+    ("400mr-rf3-tancpxdec2-dual.par", 1),
+    ("400mr-rf3-tancpxdec2-y-cw.par", 1),
+    ("400mr-rf3-decorcptan2d-dual.par", 4),
+    ("400mr-rf3-decorcptan2d-y-off.par", 4),
     ("400mr-tancp2drad.par", 6),
     ("400mr-tancp2drad-ramp.par", 6),
     ("400mr-jmascaco2d.par", 6),
@@ -2013,6 +2019,91 @@ mod tests {
     fn compares_the_shaped_trapdorycpx_with_original_nvpsg() {
         compare_rf3_records("400mr-rf3-trapdorycpx-tppm.par");
         compare_rf3_records("400mr-rf3-trapdorycpx-spinal.par");
+    }
+
+    #[test]
+    fn compares_independent_rf2_and_rf3_decoupling_with_original_nvpsg() {
+        for case in [
+            "400mr-rf3-onepuldec2-dual.par",
+            "400mr-rf3-onepuldec2-y-only.par",
+            "400mr-rf3-tancpxdec2-dual.par",
+            "400mr-rf3-tancpxdec2-y-cw.par",
+        ] {
+            eprintln!("Independent decoupler reference {case}");
+            compare_rf3_records(case);
+        }
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("procpar");
+        let mut saved = fs::read(fixtures.join("400mr-rf3-tancpxdec2-dual.par/procpar")).unwrap();
+        for name in ["frHX", "toHX", "chYspinal", "chHtppm"] {
+            saved =
+                crate::fid::apply_scalar_overrides(saved, &BTreeMap::new(), Some((name, "dec3")))
+                    .unwrap();
+        }
+        fs::write(&path, saved).unwrap();
+        let program = Program::from_mr_site(
+            &path,
+            &runtime,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let archived = Parameters::load_bytes(&program.procpar).unwrap();
+        for (name, channel) in [
+            ("frHX", "dec"),
+            ("toHX", "obs"),
+            ("chYspinal", "dec2"),
+            ("chHtppm", "dec"),
+        ] {
+            assert_eq!(archived.text(name), Some(channel));
+        }
+    }
+
+    #[test]
+    fn compares_three_channel_2d_contact_with_original_nvpsg() {
+        compare_rf3_records("400mr-rf3-decorcptan2d-dual.par");
+        compare_rf3_records("400mr-rf3-decorcptan2d-y-off.par");
+    }
+
+    #[test]
+    fn decor_rejects_y_readout_using_the_shortest_f1_cooling_window() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let source = fixtures.join("400mr-rf3-decorcptan2d-dual.par/procpar");
+        let edits = BTreeMap::from([
+            ("aHtppm".into(), 0.0),
+            ("sw1".into(), 10.0),
+            ("d2".into(), 0.0),
+            ("d1".into(), 0.02),
+        ]);
+        let error =
+            Program::from_mr_site(&source, &runtime, &fixtures.join("global"), &edits, None)
+                .err()
+                .expect("RF3 on-time cannot borrow relaxation from a later FID");
+        assert!(format!("{error:#}").contains("duty"), "{error:#}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let globals = tmp.path().join("global");
+        let mut calibration = fs::read(fixtures.join("global")).unwrap();
+        calibration.extend_from_slice(b"\nrf3elimit 1 1 63 0 0.1 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&globals, calibration).unwrap();
+        let error = Program::from_mr_site(
+            &fixtures.join("400mr-rf3-onepuldec2-y-only.par/procpar"),
+            &runtime,
+            &globals,
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("RF3 emission must be bounded independently of RF2");
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
     }
 
     #[test]

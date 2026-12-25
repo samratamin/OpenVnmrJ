@@ -868,9 +868,9 @@ impl Sequence {
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
                 None,
             )),
-            Some("exsy2d" | "wisetancp2d" | "wiselgcp2d" | "lgcp2d" | "cpinad2d") => {
-                Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
-            }
+            Some(
+                "exsy2d" | "wisetancp2d" | "wiselgcp2d" | "lgcp2d" | "cpinad2d" | "decorcptan2d",
+            ) => Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None)),
             Some(
                 "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d" | "sammymstlk2d"
                 | "jmascacosh2d" | "mashmqc2d" | "mashsqc2d" | "tancpxhdec" | "tancpxhdeccpmg"
@@ -966,10 +966,10 @@ impl Sequence {
                 )
             }
             Some(
-                name @ ("dcp2tan3drad" | "dcptan" | "dcptan3drad" | "dcptan3dspc5" | "decorcptan2d"
-                | "fsredor" | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp"
-                | "ineptxytancp" | "jmasnca2d" | "jmasnco2d" | "redor1onepul"
-                | "redor1tancp" | "redor2onepul" | "redor2tancp"),
+                name @ ("dcp2tan3drad" | "dcptan" | "dcptan3drad" | "dcptan3dspc5" | "fsredor"
+                | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp" | "ineptxytancp"
+                | "jmasnca2d" | "jmasnco2d" | "redor1onepul" | "redor1tancp"
+                | "redor2onepul" | "redor2tancp"),
             ) => {
                 anyhow::bail!(
                     "Stock {name} still needs a verified sequence implementation for the third RF transmitter."

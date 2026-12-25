@@ -569,7 +569,7 @@ console ID when generating and validating controller records.
 Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
 or `--inspect-ddr-site` to compile offline. The commands default to console
 IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
-The 400-MR VARDDS compiler has original NVPSG reference fixtures for 143
+The 400-MR VARDDS compiler has original NVPSG reference fixtures for 144
 of the 162 stock Solidspack sequence names across two tested RF topologies.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
@@ -587,7 +587,14 @@ coarse power and peak-weighted thermal exposure on each transmitter and
 checks the discovered controller set again before start. The site fixture
 uses synthetic calibration values for testing.
 
-Nineteen stock RF3 sequences still need a compiler path, including
+`onepuldec2` and `tancpxdec2` also compile for this three-transmitter site.
+H and Y use independent TPPM, SPINAL, CW, or zero-amplitude readout windows.
+`decorcptan2d` uses its saved F1 timing and States phases, on-carrier constant
+RF3-to-RF1 contact, and independently timed H and Y decoupling. The original
+NVPSG captures cover simultaneous programmed decouplers and one inactive
+channel. The preflight checks RF3 even when RF2 decoupling is off.
+
+Eighteen stock RF3 sequences still need a compiler path, including
 `hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`, which also need their
 dual-receiver routing and archive format verified.
 Measured amplifier corrections and additional controller or accessory

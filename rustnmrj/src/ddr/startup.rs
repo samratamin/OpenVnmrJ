@@ -63,12 +63,16 @@ impl Startup {
 
         let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
         let trapdor = params.text("seqfil") == Some("trapdorycpx");
+        let third_channel_solids = matches!(
+            params.text("seqfil"),
+            Some("trapdorycpx" | "onepuldec2" | "tancpxdec2" | "decorcptan2d")
+        );
         let mapping = (params.text("tn"), params.text("dn"));
         let third = rf == Some(3.0)
             && console_id == ConsoleId::Mr
             && params.text("rfchannel") == Some("123")
             && ((params.text("seqfil") == Some("s2pul") && mapping == (Some("H1"), Some("C13")))
-                || (trapdor && mapping == (Some("C13"), Some("H1"))))
+                || (third_channel_solids && mapping == (Some("C13"), Some("H1"))))
             && params.text("dn2") == Some("N15")
             && params
                 .text("dm2")
@@ -84,8 +88,9 @@ impl Startup {
             display_setting(receivers)
         );
         ensure!(
-            !trapdor || third,
-            "trapdorycpx requires the three-transmitter RF1 C13 / RF2 H1 / RF3 N15 400-MR profile"
+            !(trapdor || params.text("seqfil") == Some("decorcptan2d")) || third,
+            "{} requires the three-transmitter RF1 C13 / RF2 H1 / RF3 N15 400-MR profile",
+            params.text("seqfil").unwrap_or_default()
         );
         let site = Site {
             system: &system,

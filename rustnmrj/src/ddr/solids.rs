@@ -20,6 +20,8 @@ mod coherent_train;
 pub(super) use coherent_train::Train as CoherentTrain;
 #[path = "solids/codex.rs"]
 mod codex;
+#[path = "solids/decorcptan2d.rs"]
+mod decorcptan2d;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
 #[path = "solids/tuning.rs"]
@@ -437,6 +439,8 @@ pub(super) struct Onepul {
     observe_power: u32,
     observe_width: u64,
     decoupling: AcquisitionDecoupling,
+    third_decoupling: Option<AcquisitionDecoupling>,
+    decor: Option<decorcptan2d::Decor>,
     spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
@@ -499,6 +503,39 @@ enum AcquisitionDecoupling {
     Fslg(Fslg),
     Multipulse(multipulse::Acquisition),
     Cpm(cpm::Cpm),
+}
+
+impl AcquisitionDecoupling {
+    fn bounded_dseq_power(&self) -> Option<u32> {
+        match self {
+            Self::PhaseModulated(decoupler) => Some(decoupler.power_word()),
+            Self::Cpm(cpm::Cpm::Cw(power)) => Some(*power),
+            _ => None,
+        }
+    }
+
+    fn emit_dseq_window(&self, fifo: &mut Fifo, pattern: u32, scans: u32, durations: &[u64]) {
+        match self {
+            Self::PhaseModulated(decoupler) => {
+                decoupler.start(fifo, pattern, scans);
+                decoupler.stop(fifo, pattern, durations.iter().sum());
+            }
+            Self::Cpm(cpm::Cpm::Cw(power)) => {
+                fifo.pending
+                    .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | power]);
+                for &ticks in durations {
+                    fifo.delay(ticks);
+                }
+                fifo.pending.extend([0x0800_6000, 0x0802_8028]);
+            }
+            Self::Cpm(cpm::Cpm::Off) => {
+                for &ticks in durations {
+                    fifo.delay(ticks);
+                }
+            }
+            _ => unreachable!("Only bounded TPPM and SPINAL are used for RF3 DSEQ"),
+        }
+    }
 }
 
 struct ContactEdit {
@@ -851,6 +888,25 @@ impl Onepul {
             .then(|| masapt::MasApt::read(params))
             .transpose()?;
         let optional_dec2 = matches!(sequence, Some("onepuldec2" | "tancpxdec2"));
+        let with_third_decoupling = (optional_dec2 || sequence == Some("decorcptan2d"))
+            && params.text("rfchannel") == Some("123");
+        let third_decoupling = if with_third_decoupling {
+            ensure!(
+                matches!(params.text("Hseq"), Some("tppm" | "spinal"))
+                    && matches!(params.text("Yseq"), Some("tppm" | "spinal")),
+                "Three-channel solids require TPPM or SPINAL selections on RF2 and RF3"
+            );
+            Some(qmas::decoupling_on(params, "Y")?)
+        } else {
+            None
+        };
+        let decor = if sequence == Some("decorcptan2d") {
+            let (evolution, _, _, quadrature) =
+                indirect.context("decorcptan2d requires a paired indirect dimension")?;
+            Some(decorcptan2d::Decor::read(params, evolution, quadrature)?)
+        } else {
+            None
+        };
         if interrupted {
             ensure!(
                 matches!(params.text("Hseq"), Some("tppm" | "spinal")),
@@ -882,6 +938,7 @@ impl Onepul {
             || presto_name.is_some()
             || interrupted
             || optional_dec2
+            || with_third_decoupling
             || lg_fm.is_some()
             || moist.is_some()
             || shaped_onepul.is_some()
@@ -957,6 +1014,8 @@ impl Onepul {
             || shaped_two.is_some()
         {
             (0, 0.0)
+        } else if decor.is_some() {
+            (power("aXyx")?, 0.0)
         } else if cross_polarization {
             (power("aXhx")?, 0.0)
         } else if quadrupolar_sequence || sequence == Some("lgcp2d") {
@@ -982,6 +1041,15 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(decor) = &decor {
+            let (_, maximum, _, _) = indirect.expect("Checked 2D timing");
+            tx += (decor.excitation_ticks + decor.contact_ticks) as f64 / super::CLOCK;
+            if decoupling.bounded_dseq_power().is_some() {
+                tx += maximum;
+            } else {
+                off += decor.evolution as f64 / super::CLOCK;
+            }
+        }
         if let Some(trapdor) = &trapdor {
             tx += trapdor.duty_ticks() as f64 / super::CLOCK;
             off += trapdor.recovery as f64 / super::CLOCK;
@@ -1138,8 +1206,8 @@ impl Onepul {
             );
             let offset = bounded("ofHX", -50_000.0, 50_000.0)?;
             ensure!(
-                trapdor.is_none() || shape == "c" && offset == 0.0,
-                "400-MR trapdorycpx requires a constant on-carrier contact"
+                (trapdor.is_none() && !with_third_decoupling) || shape == "c" && offset == 0.0,
+                "400-MR three-channel solids require a constant on-carrier contact"
             );
             let duration = seconds("tHX", 0.2e-6, 0.05)?;
             let (proton_width, excitation_power) = if let Some(trapdor) = &trapdor {
@@ -1571,12 +1639,25 @@ impl Onepul {
             tx += 3.0 * observe_width;
             off += 10e-6;
         }
+        if third_decoupling
+            .as_ref()
+            .and_then(AcquisitionDecoupling::bounded_dseq_power)
+            .is_some()
+            && decoupling.bounded_dseq_power().is_none()
+        {
+            // H and Y overlap during readout. Include Y when H is off.
+            let window = receiver_delay + acquisition_delay + acquisition;
+            tx += window;
+            off -= window;
+        }
         check_duty(tx, off)?;
         Ok(Self {
             d1: delay_ticks(d1),
             observe_power,
             observe_width: delay_ticks(observe_width),
             decoupling,
+            third_decoupling,
+            decor,
             spin,
             receiver_delay: delay_ticks(receiver_delay),
             acquisition_delay: delay_ticks(acquisition_delay),
@@ -1670,30 +1751,66 @@ impl Onepul {
             || !matches!(self.decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
     }
 
-    pub(super) fn trapdor_power(&self) -> Option<[(u32, u64); 3]> {
-        let trapdor = self.trapdor.as_ref()?;
-        let contact = self.contact.as_ref()?;
-        let acquisition_power = match &self.decoupling {
-            AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.power_word(),
-            AcquisitionDecoupling::Cpm(cpm::Cpm::Cw(power)) => *power,
-            _ => 0,
-        };
-        let acquisition_ticks = if acquisition_power != 0 {
-            self.receiver_delay + self.acquisition_delay + self.acquisition
-        } else {
-            0
-        };
-        Some([
-            (self.observe_power, contact.ticks),
-            (
-                trapdor
-                    .proton_fine
-                    .max(contact.proton_power)
-                    .max(acquisition_power),
-                trapdor.proton_ticks() + contact.ticks + acquisition_ticks,
-            ),
-            (trapdor.third_fine, trapdor.evolution),
-        ])
+    pub(super) fn uses_third_transmitter(&self) -> bool {
+        self.trapdor.is_some()
+            || self.decor.is_some()
+            || self
+                .third_decoupling
+                .as_ref()
+                .and_then(AcquisitionDecoupling::bounded_dseq_power)
+                .is_some()
+    }
+
+    pub(super) fn three_channel_power(&self) -> Option<[(u32, u64); 3]> {
+        let window = self.acquisition_durations().iter().sum();
+        let h_acq = self
+            .decoupling
+            .bounded_dseq_power()
+            .map_or((0, 0), |power| (power, window));
+        if let (Some(trapdor), Some(contact)) = (&self.trapdor, &self.contact) {
+            return Some([
+                (self.observe_power, contact.ticks),
+                (
+                    trapdor.proton_fine.max(contact.proton_power).max(h_acq.0),
+                    trapdor.proton_ticks() + contact.ticks + h_acq.1,
+                ),
+                (trapdor.third_fine, trapdor.evolution),
+            ]);
+        }
+        let y_acq = self
+            .third_decoupling
+            .as_ref()?
+            .bounded_dseq_power()
+            .map_or((0, 0), |power| (power, window));
+        if let Some(decor) = &self.decor {
+            let h_window = self
+                .decoupling
+                .bounded_dseq_power()
+                .map_or((0, 0), |power| {
+                    (power, decor.evolution + decor.contact_ticks + window)
+                });
+            return Some([
+                (self.observe_power, decor.contact_ticks),
+                h_window,
+                (
+                    decor.excitation_power.max(decor.contact_power).max(y_acq.0),
+                    decor.excitation_ticks + decor.contact_ticks + y_acq.1,
+                ),
+            ]);
+        }
+        let (observe, h_window) = self
+            .contact
+            .as_ref()
+            .map_or((self.observe_width, h_acq), |cp| {
+                (
+                    cp.ticks,
+                    (
+                        cp.excitation_power.max(cp.proton_power).max(h_acq.0),
+                        cp.proton_width + cp.ticks + h_acq.1,
+                    ),
+                )
+            });
+        Some([(self.observe_power, observe), h_window, y_acq])
     }
 
     pub fn seconds(&self) -> f64 {
@@ -1722,6 +1839,9 @@ impl Onepul {
         (self.d1
             + trigger_time
             + self.observe_width
+            + self.decor.as_ref().map_or(0, |decor| {
+                decor.excitation_ticks + decor.evolution + decor.contact_ticks
+            })
             + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
             + self.mas_hmqc.as_ref().map_or(0, mas_hmqc::MasHmqc::ticks)
@@ -1915,6 +2035,11 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf3"
+            && let Some(AcquisitionDecoupling::PhaseModulated(program)) = &self.third_decoupling
+        {
+            records.push(program.record(self.third_decoupler_pattern_id()));
+        }
         if let Some(experiment) = &self.detected_hetcor {
             experiment.settings.records(node, records);
         }
@@ -2295,6 +2420,11 @@ impl Onepul {
             fifo.flush();
             return Ok(fifo.code);
         }
+        if let Some(decor) = &self.decor {
+            decor.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
         if let Some(experiment) = &self.proton_correlation {
             experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
@@ -2534,6 +2664,10 @@ impl Onepul {
         match node {
             "rf1" => self.observe(&mut fifo),
             "rf2" => self.decouple(&mut fifo),
+            "rf3" if self.third_decoupling.is_some() => {
+                self.prepare_third_readout(&mut fifo, self.observe_width);
+                self.third_readout(&mut fifo);
+            }
             "lock1" => {
                 self.prepare_cpm(&mut fifo, node, 1);
                 if let Some(echo) = &self.echo {
@@ -2649,6 +2783,9 @@ impl Onepul {
                         fifo.pending.push(0x0803_8038);
                     }
                 }
+            }
+            "rf3" if self.third_decoupling.is_some() => {
+                self.prepare_third_readout(fifo, contact.proton_width)
             }
             "lock1" => {}
             _ => {
@@ -2817,6 +2954,7 @@ impl Onepul {
                 }
                 self.program_decoupler(fifo);
             }
+            "rf3" if self.third_decoupling.is_some() => self.third_readout(fifo),
             "lock1" => {
                 if let Some(echo) = &self.echo {
                     echo_table(fifo, 3, echo);
@@ -2968,6 +3106,41 @@ impl Onepul {
         }
         self.prepare_cpm(fifo, "rf2", 1);
         self.program_decoupler(fifo);
+    }
+
+    fn acquisition_durations(&self) -> [u64; 3] {
+        [
+            self.receiver_delay,
+            self.acquisition_delay,
+            self.acquisition,
+        ]
+    }
+
+    fn prepare_third_readout(&self, fifo: &mut Fifo, excitation: u64) {
+        fifo.phase(PHASE_ZERO);
+        fifo.pending.push(0x0802_8028);
+        for ticks in [self.d1, TICKS_2US, TICKS_2US, excitation] {
+            fifo.delay(ticks);
+        }
+    }
+
+    fn third_readout(&self, fifo: &mut Fifo) {
+        self.third_decoupling
+            .as_ref()
+            .expect("Configured RF3 decoupler")
+            .emit_dseq_window(
+                fifo,
+                self.third_decoupler_pattern_id(),
+                self.scans,
+                &self.acquisition_durations(),
+            );
+    }
+
+    fn third_decoupler_pattern_id(&self) -> u32 {
+        1 + u32::from(matches!(
+            &self.decoupling,
+            AcquisitionDecoupling::PhaseModulated(_)
+        ))
     }
 
     fn prepare_cpm(&self, fifo: &mut Fifo, node: &str, table: u32) {

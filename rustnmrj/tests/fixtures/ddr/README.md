@@ -1,5 +1,13 @@
 # 400-MR compiled program fixture
 
+`400mr-rf3-onepuldec2-*`, `400mr-rf3-tancpxdec2-*`, and
+`400mr-rf3-decorcptan2d-*` use untouched stock PSG routines with the synthetic
+three-transmitter site. The records cover simultaneous H TPPM and Y SPINAL,
+Y CW, an inactive H or Y channel, and both States phases at two F1 delays.
+The simulator compares all seven controller streams and returns or aborts the
+same saved experiment. Shaped pattern identifiers follow NVPSG allocation
+order across channels.
+
 `400mr-s2pul.par` contains unmodified compiled controller records from the
 original OpenVnmrJ NVPSG for stock `s2pul.c` and `conpar.400mr`. The offline
 Ubuntu C PSG build omitted host IPC initialization and queue submission.

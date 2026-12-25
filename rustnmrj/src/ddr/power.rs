@@ -163,13 +163,16 @@ impl Alarm {
         Ok(self.cool(energy, receiver))
     }
 }
-pub(super) fn check_trapdor(
+pub(super) fn check_three_channel_solids(
     params: &Parameters,
     globals: &Parameters,
     startup: &Startup,
     scan: Scan,
     elements: &[Element],
 ) -> Result<()> {
+    let sequence = params
+        .text("seqfil")
+        .context("Missing three-channel solids sequence")?;
     for (channel, name) in ["tpwr", "dpwr", "dpwr2"].into_iter().enumerate() {
         let number = channel + 1;
         let alarm = Alarm::from_site(globals, &startup.system, &format!("rf{number}"))?;
@@ -180,10 +183,13 @@ pub(super) fn check_trapdor(
         let full_power = alarm.calibration * 10.0_f64.powf((coarse - 47.0) / 10.0);
         let mut energy = 0.0;
         for (index, element) in elements.iter().enumerate() {
-            let solid = element.solid.as_ref().context("Missing trapdorycpx scan")?;
+            let solid = element
+                .solid
+                .as_ref()
+                .context("Missing three-channel solids scan")?;
             let (word, gate) = solid
-                .trapdor_power()
-                .context("Missing trapdorycpx RF timing")?[channel];
+                .three_channel_power()
+                .context("Missing verified three-channel solids RF timing")?[channel];
             if gate == 0 {
                 energy = alarm.cool(energy, solid.d1 as f64 / CLOCK * f64::from(scan.nt));
                 continue;
@@ -201,7 +207,7 @@ pub(super) fn check_trapdor(
             let peak = first.max(energy);
             ensure!(
                 first.is_finite() && energy.is_finite() && peak <= alarm.limit,
-                "RF{number} thermal energy {peak:.4} exceeds the site limit {:.4} in trapdorycpx FID {}",
+                "RF{number} thermal energy {peak:.4} exceeds the site limit {:.4} in {sequence} FID {}",
                 alarm.limit,
                 index + 1
             );
