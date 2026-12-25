@@ -1720,6 +1720,7 @@ mod tests {
                     | "400mr-hostcontact-proton.par"
                     | "400mr-hostvdelay.par"
                     | "400mr-hostrepeatacq.par"
+                    | "400mr-hostnestedacq.par"
                     | "400mr-hostrepeatacq-off.par"
                     | "400mr-hostdseq-spinal.par"
                     | "400mr-hostdseq-cw.par"
