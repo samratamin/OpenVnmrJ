@@ -239,6 +239,7 @@ impl Program {
         linker.func_wrap("psg", "set_phase", set_phase)?;
         linker.func_wrap("psg", "phase_step", phase_step)?;
         linker.func_wrap("psg", "rotor_sync", rotor_sync)?;
+        linker.func_wrap("psg", "xgate", xgate)?;
         linker.func_wrap("psg", "program_start", program_start)?;
         linker.func_wrap("psg", "program_stop", program_stop)?;
         linker.func_wrap("psg", "spinlock", spinlock)?;
@@ -845,6 +846,19 @@ fn rotor_sync(mut caller: Caller<'_, State<'_>>, register: i32) -> Result<(), Er
         register: register as u32,
         maximum: maximum as u32,
     })
+}
+
+fn xgate(mut caller: Caller<'_, State<'_>>, events: f64) -> Result<(), Error> {
+    let count = (events + 0.5).trunc();
+    if !events.is_finite() || !(0.0..=f64::from(0x03ff_ffff)).contains(&count) {
+        return Err(Error::new(
+            "400-MR xgate count does not fit the master duration word",
+        ));
+    }
+    if count == 0.0 {
+        return Ok(());
+    }
+    caller.data_mut().emit(Event::ExternalGate(count as u32))
 }
 
 fn startacq(mut caller: Caller<'_, State<'_>>, delay: f64) -> Result<(), Error> {

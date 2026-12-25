@@ -72,6 +72,7 @@ int rlloop(int repetitions, codeint count, codeint counter);
 void rlendloop(codeint counter);
 void starthardloop(codeint count);
 void rotorsync(codeint count);
+void xgate(double count);
 void endhardloop(void);
 void ifzero(codeint register_index);
 void ifmod2zero(codeint register_index);

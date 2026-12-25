@@ -241,7 +241,8 @@ in the new acquisition's parameter copy.
   Its PSG calls go through Rust validation and firmware record generation.
   `rotorsync` uses the console rotor-trigger opcode with bounded runtime
   counts, the saved `srate`, and a MAS spinner configured in VNMR globals.
-  RF and gradients must be off during the wait. `rcvron` and `rcvroff`
+  `xgate` waits for an external trigger count on the VARDDS profile.
+  Trigger waits require idle RF and gradients. `rcvron` and `rcvroff`
   switch the receiver and observe amplifier. `sp1on` through `sp6on`
   and their off commands control the RF spare lines. `statusdelay`
   applies the saved status transition and then waits for the requested delay.

@@ -120,6 +120,7 @@ pub(crate) enum Event {
         register: u32,
         maximum: u32,
     },
+    ExternalGate(u32),
     ReceiverGate(bool),
     SpareLine {
         channel: usize,
@@ -916,6 +917,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::LoopBegin { .. }
             | Event::LoopEnd
             | Event::RotorSync { .. }
+            | Event::ExternalGate(_)
             | Event::StartAcquisition(_)
             | Event::Acquire { .. }
             | Event::EndAcquisition

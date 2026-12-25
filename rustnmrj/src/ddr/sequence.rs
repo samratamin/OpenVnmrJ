@@ -205,6 +205,7 @@ pub(super) enum Event {
         offset: f64,
     },
     Loop(HardwareLoop),
+    ExternalGate(u32),
     RotorSync {
         register: u32,
         estimated_ticks: u64,
@@ -497,6 +498,7 @@ impl Event {
             } => estimated_ticks,
             Self::ReceiverGate { ticks, .. } => ticks,
             Self::EndAcquisition | Self::SpareLine { .. } => 0,
+            Self::ExternalGate(_) => 12,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
             | Self::AcquisitionProgram(_)
@@ -537,6 +539,7 @@ impl Event {
                 | Self::CarrierOffset { .. }
                 | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
+                | Self::ExternalGate(_)
                 | Self::ReceiverGate { .. }
                 | Self::SpareLine { .. }
                 | Self::StartAcquisition(_)
@@ -1113,11 +1116,12 @@ impl Custom {
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
                             | custom::Event::RotorSync { .. }
+                            | custom::Event::ExternalGate(_)
                             | custom::Event::StartAcquisition(_)
                             | custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition
                     ),
-                    "400-MR real-time conditionals cannot change status, gate the receiver, wait for the rotor or start/stop programmable decoupling"
+                    "400-MR real-time conditionals cannot change status, gate the receiver, wait for triggers or start/stop programmable decoupling"
                 );
             }
             match event {
@@ -1308,6 +1312,19 @@ impl Custom {
                         body_ticks,
                         body,
                     }));
+                }
+                custom::Event::ExternalGate(count) => {
+                    super::ensure_external_gate_profile(params)?;
+                    ensure!(
+                        loops.is_empty()
+                            && !acquisition.closed
+                            && !receiver_on
+                            && !programmed.contains(&true)
+                            && !transmit.contains(&true)
+                            && gradient_level == 0,
+                        "400-MR xgate requires idle RF, gradients and receiver outside hardware loops"
+                    );
+                    events.push(Event::ExternalGate(count));
                 }
                 custom::Event::RotorSync { register, maximum } => {
                     ensure!(

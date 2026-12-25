@@ -1500,6 +1500,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostptable.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostrotor.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostrotor.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostxgate.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostxgate.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostduplex2d.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
@@ -1535,6 +1537,7 @@ mod tests {
                     || matches!(
                         fixture_name,
                         "400mr-hostrotor.par"
+                            | "400mr-hostxgate.par"
                             | "400mr-tancpxtoss.par"
                             | "400mr-hostphases.par"
                             | "400mr-hoststep.par"
@@ -1581,6 +1584,7 @@ mod tests {
                     | "400mr-hostsimshape.par"
                     | "400mr-hostptable.par"
                     | "400mr-hostrotor.par"
+                    | "400mr-hostxgate.par"
                     | "400mr-hostduplex.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostgradient2d.par"

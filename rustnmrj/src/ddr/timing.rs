@@ -941,6 +941,7 @@ mod tests {
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
             "psglib/hostrotor.c",
+            "psglib/hostxgate.c",
             "psglib/hostduplex.c",
             "psglib/hostduplex2d.c",
             "psglib/hostgradient2d.c",
@@ -1093,6 +1094,7 @@ mod tests {
                     "400mr-hostsimshape.par",
                     "400mr-hostptable.par",
                     "400mr-hostrotor.par",
+                    "400mr-hostxgate.par",
                     "400mr-hostduplex.par",
                     "400mr-hostduplex2d.par",
                     "400mr-hostgradient2d.par",
@@ -1667,6 +1669,43 @@ mod tests {
             .err()
             .expect("invalid receiver or spare-line commands must fail before download");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_xgate_checks_the_count_and_rf_state() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostxgate.c",
+        ] {
+            let target = site.path().join(file);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), target).unwrap();
+        }
+        let source = site.path().join("psglib/hostxgate.c");
+        let original = std::fs::read_to_string(&source).unwrap();
+        for (command, expected) in [
+            ("xgate(67108864.0);", "count does not fit"),
+            ("xmtron(); xgate(1.0); xmtroff();", "requires idle RF"),
+            ("xgate(-2.0);", "count does not fit"),
+        ] {
+            std::fs::write(&source, original.replace("xgate(1.0);", command)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostxgate.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("invalid external trigger must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

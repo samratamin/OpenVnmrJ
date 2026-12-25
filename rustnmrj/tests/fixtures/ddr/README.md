@@ -237,3 +237,6 @@ capacity reply and requires the host to retry the query before download.
   the original MAS spinner configuration, rotor wait, and external gates.
   The simulator compares all controller records and verifies FID collection
   and abort.
+- `400mr-hostxgate.par` verifies the master external trigger count, the
+  other controllers' FIFO hold and resume, and acquisition and abort.
+  The fixture exercises the original rounding of a fractional trigger count.

@@ -487,6 +487,7 @@ impl Timeline<'_> {
                         fifo.phase(register);
                     }
                 }
+                Event::ExternalGate(count) => fifo.external_gate(self.node, count),
                 Event::RotorSync { register, .. } => {
                     emit_phase_code(fifo, &[0xacd0_01f4, 1, register]);
                 }
