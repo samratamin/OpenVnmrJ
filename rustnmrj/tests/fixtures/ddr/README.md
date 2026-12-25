@@ -312,3 +312,5 @@ capacity reply and requires the host to retry the query before download.
 - The two windowed PMLG 2D cases compare all six States records and
   their F1 waveforms with the original, including negative winding,
   a saved transmitter offset, and zero initial evolution.
+- Shaped PMLG XMX is compared with and without a transmitter offset,
+  including the waveform bytes and phase advancement each receiver cycle.

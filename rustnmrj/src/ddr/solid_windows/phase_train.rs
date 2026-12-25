@@ -676,11 +676,11 @@ impl WindowedPhaseTrain {
     }
 }
 
-fn allocate(words: &mut Vec<u32>, register: u32) {
+pub(super) fn allocate(words: &mut Vec<u32>, register: u32) {
     words.extend([0xacd0_0065, 20, 26, register]);
 }
 
-fn initial_value(
+pub(super) fn initial_value(
     words: &mut Vec<u32>,
     low_core: &mut Vec<(usize, u32)>,
     register: u32,
@@ -729,11 +729,11 @@ fn fourier_angles(steps: u32, a: [f64; 6], b: [f64; 6]) -> Vec<f64> {
     angles
 }
 
-fn phase_steps(angle: f64) -> u32 {
+pub(super) fn phase_steps(angle: f64) -> u32 {
     (angle.rem_euclid(360.0) / PHASE_SCALE + 0.5 + 1e-14) as u32
 }
 
-fn prep_pulse(id: u32, width: u64, definition: Vec<u32>) -> Event {
+pub(super) fn prep_pulse(id: u32, width: u64, definition: Vec<u32>) -> Event {
     Event::Pulse {
         channel: 0,
         width,
@@ -748,11 +748,11 @@ fn prep_pulse(id: u32, width: u64, definition: Vec<u32>) -> Event {
     }
 }
 
-fn tx(on: bool) -> Event {
+pub(super) fn tx(on: bool) -> Event {
     Event::TransmitGate { channel: 0, on }
 }
 
-fn counted_loop(count: u32, counter: u32, repetitions: u32, body: Vec<Event>) -> Event {
+pub(super) fn counted_loop(count: u32, counter: u32, repetitions: u32, body: Vec<Event>) -> Event {
     Event::Loop(HardwareLoop {
         count,
         counter,

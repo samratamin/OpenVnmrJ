@@ -54,7 +54,16 @@ pub(super) fn pmlg_evolution(
     params: &Parameters,
     patterns: &mut super::pattern::Patterns,
 ) -> Result<(u32, super::pattern::Decoupling)> {
-    multipulse::Acquisition::read_on(params, multipulse::Method::Pmlg, "X")?.evolution(patterns)
+    multipulse::Acquisition::read_on(params, multipulse::Method::Pmlg, "X")?
+        .evolution(patterns, "pmlgX")
+}
+
+pub(super) fn windowed_pmlg_waveform(
+    params: &Parameters,
+    patterns: &mut super::pattern::Patterns,
+) -> Result<(u32, super::pattern::Decoupling)> {
+    multipulse::Acquisition::read_on(params, multipulse::Method::WindowedPmlg, "X")?
+        .evolution(patterns, "wpmlgX")
 }
 
 #[path = "solids/qmas.rs"]

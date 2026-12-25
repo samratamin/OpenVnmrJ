@@ -2185,6 +2185,13 @@ mod tests {
     #[test]
     fn rejects_invalid_400mr_windowed_phase_train_settings() {
         for (case, name, value, diagnostic) in [
+            (
+                "wpmlgxmx1d1",
+                "nXwpmlg",
+                2.0,
+                "waveform and receiver recovery do not fit",
+            ),
+            ("wpmlgxmx1d1", "aXwpmlg", 4096.0, "aXwpmlg=4096"),
             ("wsam1d", "aXwsam", 4096.0, "wsam1d aXwsam"),
             ("wsam1d", "qXwsam", 3.5, "must be an integer"),
             ("wsam1d", "pwXwsam", 0.0, "count is outside 2–4096"),

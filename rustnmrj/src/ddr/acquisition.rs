@@ -148,6 +148,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-wpmlg2d.par", 6),
     ("400mr-wpmlg2d-offset.par", 6),
     ("400mr-wpmlgxmx1d.par", 1),
+    ("400mr-wpmlgxmx1d1.par", 1),
+    ("400mr-wpmlgxmx1d1-offset.par", 1),
     ("400mr-wsam1d.par", 1),
     ("400mr-wsam1d-second.par", 1),
     ("400mr-tancpxidref.par", 1),

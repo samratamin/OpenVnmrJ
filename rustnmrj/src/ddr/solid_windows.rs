@@ -12,6 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 #[path = "solid_windows/phase_train.rs"]
 pub(super) mod phase_train;
+#[path = "solid_windows/shaped_pmlg.rs"]
+pub(super) mod shaped_pmlg;
 
 const CTSS: u32 = 9;
 const PHASE_TABLE: u32 = 74;
@@ -75,7 +77,7 @@ pub(super) fn supports(name: &str) -> bool {
 }
 
 pub(super) fn uses_raw_receiver(name: &str) -> bool {
-    supports(name) || phase_train::supports(name)
+    supports(name) || phase_train::supports(name) || name == "wpmlgxmx1d1"
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

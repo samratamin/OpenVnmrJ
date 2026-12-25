@@ -40,6 +40,7 @@ use wet::Wet4;
 pub(super) enum Sequence {
     Windowed(super::solid_windows::Windowed),
     WindowedPhaseTrain(super::solid_windows::phase_train::WindowedPhaseTrain),
+    WindowedShapedPmlg,
     WindowedPmlg2d(
         Indirect,
         super::solid_windows::phase_train::WindowedPhaseTrain,
@@ -621,6 +622,7 @@ impl Sequence {
             {
                 Ok(Self::Onepul)
             }
+            Some("wpmlgxmx1d1") => Ok(Self::WindowedShapedPmlg),
             Some("wpmlg2d") => Ok(Self::WindowedPmlg2d(
                 Indirect::saved(params, false)?,
                 super::solid_windows::phase_train::WindowedPhaseTrain::read(params, "wpmlg2d")?,
@@ -828,6 +830,9 @@ impl Sequence {
             || matches!(self, Self::Windowed(_)) && super::solid_windows::PARAMETERS.contains(&name)
             || matches!(self, Self::WindowedPhaseTrain(_) | Self::WindowedPmlg2d(..))
                 && super::solid_windows::phase_train::PARAMETERS.contains(&name)
+            || matches!(self, Self::WindowedShapedPmlg)
+                && (super::solid_windows::phase_train::PARAMETERS.contains(&name)
+                    || matches!(name, "nXwpmlg" | "ofXwpmlg"))
             || self.is_solid() && solids::PARAMETERS.contains(&name)
             || matches!(self, Self::SolidIndirect(..))
                 && solids::QUADRUPOLAR_PARAMETERS.contains(&name)
@@ -929,6 +934,11 @@ impl Sequence {
             }
             Self::Windowed(window) => elements.push(window.element()),
             Self::WindowedPhaseTrain(window) => elements.push(window.element()),
+            Self::WindowedShapedPmlg => {
+                elements.push(super::solid_windows::shaped_pmlg::element(
+                    params, patterns,
+                )?);
+            }
             Self::WindowedPmlg2d(plan, window) => {
                 let mix = window.pmlg_mix(params, plan.delay(plan.increments - 1))?;
                 let (power, waveform) = solids::pmlg_evolution(params, patterns)?;

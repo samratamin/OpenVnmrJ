@@ -14,6 +14,7 @@ pub(super) enum Method {
     Blew,
     Dumbo,
     Pmlg,
+    WindowedPmlg,
     Pips,
 }
 
@@ -43,6 +44,7 @@ impl Acquisition {
             Method::Blew => "blew",
             Method::Dumbo => "dumbo",
             Method::Pmlg => "pmlg",
+            Method::WindowedPmlg => "wpmlg",
             Method::Pips => "pips",
         };
         let get = |prefix, min, max| number(params, &format!("{prefix}{axis}{suffix}"), min, max);
@@ -79,7 +81,7 @@ impl Acquisition {
                     step_lengths(states(width), DUMBO.len()),
                 )
             }
-            Method::Pmlg => {
+            Method::Pmlg | Method::WindowedPmlg => {
                 let count = get("q", -128.0, 128.0)?;
                 ensure!(
                     count != 0.0 && count.fract() == 0.0,
@@ -159,13 +161,14 @@ impl Acquisition {
     pub(super) fn evolution(
         self,
         patterns: &mut super::super::pattern::Patterns,
+        name: &str,
     ) -> Result<(u32, super::super::pattern::Decoupling)> {
         let waveform = self
             .waveform
             .context("Missing 400-MR PMLG evolution waveform")?;
         let registered = patterns.generated_decoupling(
             0,
-            "\0solid/pmlgX".into(),
+            format!("\0solid/{name}"),
             ramp::STEP_TICKS,
             waveform.states,
             waveform.words,
