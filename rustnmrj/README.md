@@ -243,6 +243,8 @@ in the new acquisition's parameter copy.
   1D and paired States 2D experiments.
   `getcpmg` and `_cpmg` use the DDR ADC clock for windowed observe-channel
   CPMG acquisition, with saved echo timing and decoupling settings.
+  `getidref`, `_idref`, and `adj_dseq` preserve the rotor-synchronized
+  refocusing gap and the original decoupler stop and restart gate order.
   `gettoss4` and `gettoss5` preserve rotor-timed sideband suppression,
   including the TOSS5 fine-phase tables.
   Supported real-time instructions include table and receiver phase

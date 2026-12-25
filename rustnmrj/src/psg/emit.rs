@@ -194,7 +194,7 @@ impl PsgParameters {
                             | custom::Event::HomonuclearStart { .. }
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
-                            | custom::Event::SolidDseqStop(_)
+                            | custom::Event::SolidDseqStop { .. }
                             | custom::Event::Spinlock { .. }
                             | custom::Event::TransmitGate { .. }
                             | custom::Event::GradientLevel(_)

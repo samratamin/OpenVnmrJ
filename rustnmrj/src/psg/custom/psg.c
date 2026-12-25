@@ -57,8 +57,8 @@ HOST("homonuclear_start") void psg_homonuclear_start(int channel, int index, int
 HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
-                                           double power, double width, double phase, double increment);
-HOST("solid_dseq_off") void psg_solid_dseq_off(int channel);
+                                           double power, double width, double phase, double increment, int preset);
+HOST("solid_dseq_off") void psg_solid_dseq_off(int channel, int preset);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
 HOST("receiver_gate") void psg_receiver_gate(int on);
@@ -451,22 +451,37 @@ static int dseq_channel(const char *name)
     return -1;
 }
 
+DSEQ adj_dseq(DSEQ sequence, double *before, double *after, int start, int stop)
+{
+    DSEQ_RF *rf = solid_dseq_rf(&sequence);
+    if (start < 0 || start > 1 || stop < 0 || stop > 1 || rf->offstdelay != 0.0)
+        abort_message("400-MR adj_dseq supports RF gate presets 0 and 1 with zero waveform offset delay");
+    rf->preset1 = start;
+    rf->preset2 = stop;
+    // This console's programmed RF and fine power setup delays are zero.
+    if (*before < 0.0)
+        *before = 0.0;
+    if (*after < 0.0)
+        *after = 0.0;
+    return sequence;
+}
+
 void _dseqon(DSEQ sequence)
 {
     DSEQ_RF *rf = solid_dseq_rf(&sequence);
-    if (rf->preset1 || rf->preset2 || rf->offstdelay != 0.0) {
-        abort_message("400-MR Solidspack decoupling requires its standard RF gate timing");
-    }
+    if (rf->offstdelay != 0.0)
+        abort_message("400-MR Solidspack decoupling requires zero waveform offset delay");
     if (rf->a != 0.0) {
         psg_solid_dseq_on(dseq_channel(rf->ch), sequence.suffix, sequence.seq,
-                          rf->a, rf->pw, rf->ph, rf->alp);
+                          rf->a, rf->pw, rf->ph, rf->alp, rf->preset1);
     }
 }
 
 void _dseqoff(DSEQ sequence)
 {
     DSEQ_RF *rf = solid_dseq_rf(&sequence);
-    if (rf->a != 0.0) psg_solid_dseq_off(dseq_channel(rf->ch));
+    if (rf->a != 0.0)
+        psg_solid_dseq_off(dseq_channel(rf->ch), rf->preset2);
 }
 
 void obsprgoff(void) { psg_program_stop(0); }
@@ -1565,7 +1580,7 @@ static int pbox_channel(const PBOXPULSE *pulse)
     return transfer_channel(pulse->ch);
 }
 
-static double pbox_parameter(const char *name, const char *prefix)
+static double shape_number(const char *name, const char *prefix)
 {
     char parameter[24];
     shape_parameter(parameter, prefix, name);
@@ -1591,12 +1606,12 @@ PBOXPULSE getpboxpulse(const char *name, int record, int calculate)
     if (strcmp(text, "rsnob"))
         psg_abort("400-MR getpboxpulse supports r-SNOB refocusing pulses");
     strcpy(pulse.wv, text);
-    pulse.db = pbox_parameter(name, "db");
-    pulse.a = pbox_parameter(name, "a");
-    pulse.pw = pbox_parameter(name, "pw");
-    pulse.of = pbox_parameter(name, "of");
-    pulse.st = pbox_parameter(name, "st");
-    pulse.ph = pbox_parameter(name, "ph");
+    pulse.db = shape_number(name, "db");
+    pulse.a = shape_number(name, "a");
+    pulse.pw = shape_number(name, "pw");
+    pulse.of = shape_number(name, "of");
+    pulse.st = shape_number(name, "st");
+    pulse.ph = shape_number(name, "ph");
     pulse.fla = 180.0;
     double rate = getval("srate");
     if (!(rate >= 500.0 && rate <= 80000.0) || !(pulse.pw >= 10e-6 && pulse.pw <= 0.05))
@@ -1700,4 +1715,53 @@ void _pboxsim3pulse(PBOXPULSE first, PBOXPULSE second, PBOXPULSE third,
     PBOXPULSE pulses[] = {first, second, third};
     const codeint phases[] = {first_phase, second_phase, third_phase};
     pbox_simultaneous(pulses, phases, 3);
+}
+
+WMPA getidref(const char *name)
+{
+    if (strcmp(name, "idrefX") && strcmp(name, "idrefH"))
+        psg_abort("400-MR getidref supports idrefX and idrefH");
+    WMPA pulse = {0};
+    strcpy(pulse.seqName, name);
+    char parameter[24], channel[MAXSTR];
+    shape_parameter(parameter, "ch", name);
+    getstr(parameter, channel);
+    if (strcmp(channel, "obs") && strcmp(channel, "dec"))
+        psg_abort("400-MR interrupted refocusing channel must be obs or dec");
+    strcpy(pulse.ch, channel);
+    pulse.a = shape_number(name, "a");
+    pulse.pw = shape_number(name, "pw");
+    pulse.t1 = shape_number(name, "t1");
+    double rate = getval("srate");
+    if (!(rate >= 500.0 && rate <= 80000.0) ||
+        !(pulse.pw >= 0.05e-6 && pulse.pw <= 100e-6))
+        psg_abort("400-MR interrupted refocusing spin rate or pulse width is out of range");
+    pulse.rtau = 1.0 / rate;
+    return pulse;
+}
+
+void _idref(WMPA pulse, DSEQ decoupling, codeint phase)
+{
+    if (strcmp(decoupling.seq, "tppm") && strcmp(decoupling.seq, "spinal"))
+        psg_abort("400-MR interrupted refocusing supports TPPM and SPINAL");
+    const DSEQ_RF *rf = solid_dseq_rf(&decoupling);
+    int channel = transfer_channel(pulse.ch);
+    if (channel == transfer_channel(rf->ch))
+        psg_abort("400-MR interrupted refocusing and decoupling require different channels");
+    double after = pulse.rtau - pulse.pw / 2.0;
+    double before = after - pulse.t1;
+    if (!(pulse.t1 >= 0.0 && before >= 0.05e-6))
+        psg_abort("400-MR interrupted refocusing pulse and gap must fit in one rotor period");
+    decoupling = adj_dseq(decoupling, &pulse.t1, &pulse.t1, 1, 1);
+    transfer_phase(channel, phase);
+    transfer_power(channel, pulse.a);
+    transfer_unblank(channel);
+    delay(before);
+    _dseqoff(decoupling);
+    delay(pulse.t1);
+    _dseqon(decoupling);
+    psg_transmit_gate(channel, 1);
+    delay(pulse.pw);
+    psg_transmit_gate(channel, 0);
+    delay(after);
 }

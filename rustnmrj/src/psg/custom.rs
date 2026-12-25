@@ -208,8 +208,12 @@ pub(crate) enum Event {
         channel: usize,
         power: f64,
         waveform: Option<SolidDseq>,
+        gate_after_power: bool,
     },
-    SolidDseqStop(usize),
+    SolidDseqStop {
+        channel: usize,
+        gate_before_stop: bool,
+    },
     Spinlock {
         channel: usize,
         name: String,
@@ -1004,7 +1008,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::HomonuclearStart { .. }
             | Event::Contact { .. }
             | Event::SolidDseqStart { .. }
-            | Event::SolidDseqStop(_)
+            | Event::SolidDseqStop { .. }
             | Event::Spinlock { .. }
             | Event::TransmitGate { .. }
             | Event::GradientLevel(_)

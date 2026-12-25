@@ -1303,11 +1303,13 @@ fn solid_dseq_on(
     width: f64,
     angle: f64,
     increment: f64,
+    preset: i32,
 ) -> Result<(), Error> {
     let channel = checked_channel(channel)?;
     let suffix = read_string(&caller, suffix)?;
     let mode = read_string(&caller, mode)?;
-    if suffix.is_empty()
+    if !matches!(preset, 0 | 1)
+        || suffix.is_empty()
         || !suffix.bytes().all(|value| value.is_ascii_alphanumeric())
         || !matches!(
             mode.as_str(),
@@ -1347,13 +1349,24 @@ fn solid_dseq_on(
         channel,
         power,
         waveform,
+        gate_after_power: preset == 1,
     })
 }
 
-fn solid_dseq_off(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
-    caller
-        .data_mut()
-        .emit(Event::SolidDseqStop(checked_channel(channel)?))
+fn solid_dseq_off(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    preset: i32,
+) -> Result<(), Error> {
+    if !matches!(preset, 0 | 1) {
+        return Err(Error::new(
+            "Invalid 400-MR Solidspack decoupling stop preset",
+        ));
+    }
+    caller.data_mut().emit(Event::SolidDseqStop {
+        channel: checked_channel(channel)?,
+        gate_before_stop: preset == 1,
+    })
 }
 
 fn transmit_gate(mut caller: Caller<'_, State<'_>>, channel: i32, on: i32) -> Result<(), Error> {

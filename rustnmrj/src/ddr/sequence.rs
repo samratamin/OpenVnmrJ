@@ -1347,7 +1347,7 @@ impl Custom {
                             | custom::Event::ProgramStop(_)
                             | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { .. }
-                            | custom::Event::SolidDseqStop(_)
+                            | custom::Event::SolidDseqStop { .. }
                             | custom::Event::RotorSync { .. }
                             | custom::Event::ExternalGate(_)
                             | custom::Event::StartAcquisition(_)
@@ -1688,6 +1688,7 @@ impl Custom {
                     channel,
                     power,
                     waveform,
+                    gate_after_power,
                 } => {
                     ensure!(
                         !programmed[channel]
@@ -1708,7 +1709,9 @@ impl Custom {
                         channel,
                         blank: false,
                     });
-                    events.push(Event::TransmitGate { channel, on: true });
+                    if !gate_after_power {
+                        events.push(Event::TransmitGate { channel, on: true });
+                    }
                     let fine = nf(power)?;
                     events.push(if channel == 0 {
                         Event::FinePower(fine)
@@ -1717,9 +1720,14 @@ impl Custom {
                     });
                     if let Some(waveform) = waveform {
                         events.push(Event::ProgramStart { channel, waveform });
+                    } else if gate_after_power {
+                        events.push(Event::TransmitGate { channel, on: true });
                     }
                 }
-                custom::Event::SolidDseqStop(channel) => {
+                custom::Event::SolidDseqStop {
+                    channel,
+                    gate_before_stop,
+                } => {
                     ensure!(
                         loops.is_empty(),
                         "400-MR Solidspack decoupling must stop outside hardware loops"
@@ -1730,7 +1738,11 @@ impl Custom {
                     if shaped {
                         events.push(Event::ProgramStop(channel));
                     }
-                    events.push(Event::TransmitGate { channel, on: false });
+                    // The gate change preceding progDecOff is suppressed while
+                    // the programmable decoupler owns this transmitter.
+                    if !gate_before_stop || !shaped {
+                        events.push(Event::TransmitGate { channel, on: false });
+                    }
                     events.push(Event::AmplifierBlank {
                         channel,
                         blank: false,

@@ -6,6 +6,7 @@
 #define RUSTNMRJ_SOLIDOBJECTS_H
 
 #include "solidhhdec.h"
+#include "soliddseq.h"
 
 typedef struct {
     char seqName[16];
@@ -28,6 +29,9 @@ WMPA gettoss4(const char *name);
 WMPA gettoss5(const char *name);
 void _toss4(WMPA train, codeint phase);
 void _toss5(WMPA train, codeint phase);
+
+WMPA getidref(const char *name);
+void _idref(WMPA pulse, DSEQ decoupling, codeint phase);
 
 WMPA getcpmg(const char *name);
 void _cpmg(WMPA train, codeint phase);

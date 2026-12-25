@@ -21,6 +21,7 @@ typedef struct {
 } DSEQ;
 
 DSEQ getdseq(const char *suffix);
+DSEQ adj_dseq(DSEQ sequence, double *before, double *after, int start, int stop);
 void _dseqon(DSEQ sequence);
 void _dseqoff(DSEQ sequence);
 
