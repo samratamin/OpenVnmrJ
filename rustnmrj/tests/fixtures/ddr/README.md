@@ -328,3 +328,6 @@ capacity reply and requires the host to retry the query before download.
   positive and negative fine-phase settings.
 - The PISEMA 2D cases compare the simultaneous carbon and proton FSLG
   patterns, powered proton tilt, and TPPM or CW readout over six traces.
+- The PISEMA diagnostics compare each single-channel FSLG spinlock
+  with the opposite RF gate enabled and disabled, including the
+  observe and proton tilt timing and the original cross-polarization order.

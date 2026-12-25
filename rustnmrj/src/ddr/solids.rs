@@ -569,8 +569,10 @@ impl IndirectAssets {
                 .transpose()?,
             lg_programs: lg_programs(params, maximum)?,
             recoupling_programs: recoupling_programs(params)?,
-            pisema: (params.text("seqfil") == Some("pisema2d"))
-                .then(|| pisema::Settings::read(params).map(Arc::new))
+            pisema: params
+                .text("seqfil")
+                .filter(|name| matches!(*name, "pisema2d" | "pisematest1" | "pisematest2"))
+                .map(|name| pisema::Settings::read(params, name).map(Arc::new))
                 .transpose()?,
             super2d: (params.text("seqfil") == Some("super2d"))
                 .then(|| super2d::Settings::read(params).map(Arc::new))
@@ -949,7 +951,7 @@ impl Onepul {
         {
             if let Some(settings) = pisema_settings {
                 let tilt = delay_ticks(seconds("pwHtilt", 0.05e-6, 100e-6)?);
-                tx += maximum + tilt as f64 / super::CLOCK;
+                tx += maximum + (settings.tilt_count() * tilt) as f64 / super::CLOCK;
                 pisema = Some(pisema::Pisema::new(settings, delay_ticks(evolution), tilt));
             } else if let Some(settings) = super_settings {
                 let experiment = super2d::Super::new(settings, evolution, quadrature);
@@ -1448,6 +1450,9 @@ impl Onepul {
                 records.push(hetcor.fslg.record(hetcor::PATTERN));
             }
         }
+        if let Some(pisema) = &self.pisema {
+            records.extend(pisema.pre_contact_pattern(node));
+        }
         if let Some(ramp) = self
             .contact
             .as_ref()
@@ -1509,6 +1514,9 @@ impl Onepul {
     }
 
     fn contact_pattern_id(&self) -> u32 {
+        if let Some(pisema) = &self.pisema {
+            return pisema.contact_pattern_id();
+        }
         1 + u32::from(
             self.hetcor.is_some() || self.wise.as_ref().is_some_and(wise::Wise::has_program),
         )
@@ -1516,7 +1524,7 @@ impl Onepul {
 
     fn decoupler_pattern_id(&self) -> u32 {
         if let Some(pisema) = &self.pisema {
-            return pisema.pattern_base(self) + 2;
+            return pisema.acquisition_pattern_id(self);
         }
         if let Some(id) = self
             .quadrupolar
