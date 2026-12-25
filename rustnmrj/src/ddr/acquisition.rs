@@ -1797,7 +1797,21 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostsweep.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostsweep.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostoffset.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostoffsetmodules.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostoffsetmodules-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostoffset.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostoffsetmodules.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostoffsetmodules-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept.par"),
@@ -1942,6 +1956,8 @@ mod tests {
                             | "400mr-hostmpseq.par"
                             | "400mr-hostmpseq-static.par"
                             | "400mr-hostoffset.par"
+                            | "400mr-hostoffsetmodules.par"
+                            | "400mr-hostoffsetmodules-static.par"
                             | "400mr-hostoffset-static.par"
                             | "400mr-hostsweep.par"
                             | "400mr-homopair.par"
@@ -2012,6 +2028,8 @@ mod tests {
                     | "400mr-hostmpseq.par"
                     | "400mr-hostmpseq-static.par"
                     | "400mr-hostoffset.par"
+                    | "400mr-hostoffsetmodules.par"
+                    | "400mr-hostoffsetmodules-static.par"
                     | "400mr-hostoffset-static.par"
                     | "400mr-hostsweep.par"
                     | "400mr-homopair.par"

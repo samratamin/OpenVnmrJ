@@ -10,6 +10,8 @@ const MAX_STATES: u32 = 250_000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Method {
+    LeeGoldburg,
+    SinglePulse,
     Fslg,
     Pmlg,
     Dumbo,
@@ -53,6 +55,10 @@ impl Wave {
 impl Train {
     pub(in crate::ddr) fn named(params: &Parameters, name: &str) -> Result<Self> {
         let (method, axis) = match name {
+            "lgH" => (Method::LeeGoldburg, "H"),
+            "lgX" => (Method::LeeGoldburg, "X"),
+            "pulH" => (Method::SinglePulse, "H"),
+            "pulX" => (Method::SinglePulse, "X"),
             "fslgH" => (Method::Fslg, "H"),
             "fslgX" => (Method::Fslg, "X"),
             "pmlgH" => (Method::Pmlg, "H"),
@@ -72,6 +78,8 @@ impl Train {
 
     pub(super) fn read(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
         let suffix = match method {
+            Method::LeeGoldburg => "lg",
+            Method::SinglePulse => "pul",
             Method::Fslg => "fslg",
             Method::Pmlg => "pmlg",
             Method::Dumbo => "dumbo",
@@ -89,17 +97,28 @@ impl Train {
             );
             Ok::<_, anyhow::Error>(value)
         };
-        let scale = if params.is_pulse(&format!("pw{suffix}")) {
+        let duration = if method == Method::LeeGoldburg {
+            "t"
+        } else {
+            "pw"
+        };
+        let scale = if params.is_pulse(&format!("{duration}{suffix}")) {
             1e-6
         } else {
             1.0
         };
-        let width = number("pw", STEP / scale, 0.01 / scale)? * scale;
+        let width = number(duration, STEP / scale, 0.01 / scale)? * scale;
         let offset = number("of", -50_000.0, 50_000.0)?;
         let power = (number("a", 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32;
         let mut nominal_cycle = width;
         let mut supercycle = 1;
         let shape = match method {
+            Method::LeeGoldburg | Method::SinglePulse => Shape::Phase(vec![Segment {
+                phase: 0.0,
+                // MPchopper quantizes these single-width modules without a tie bias.
+                states: (width / STEP + 0.5) as u32,
+                offset,
+            }]),
             Method::Fslg => {
                 nominal_cycle *= 2.0;
                 let deviation = number("ofd", -50_000.0, 50_000.0)?;

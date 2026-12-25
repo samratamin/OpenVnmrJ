@@ -779,7 +779,7 @@ static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, do
     strcpy(amplitude + 2, suffix);
     strcpy(channel + 3, suffix);
 
-    double count = getval(repeats);
+    double count = !strcmp(suffix, "lg") || !strcmp(suffix, "pul") ? 1.0 : getval(repeats);
     if (!(count >= 0.0 && count <= 8192.0) || count != (int)count)
         psg_abort("400-MR multipulse waveform needs an integral repeat count");
     MPSEQ seq = {0};
@@ -800,6 +800,18 @@ static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, do
     if (calculate)
         return update_mpseq(seq, supercycle, phase, remainder, record);
     return seq;
+}
+
+MPSEQ getlg(const char *name, int supercycle, double phase, double remainder,
+            int record, int calculate)
+{
+    return read_mpseq(name, "lg", supercycle, phase, remainder, record, calculate);
+}
+
+MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
+             int record, int calculate)
+{
+    return read_mpseq(name, "pul", supercycle, phase, remainder, record, calculate);
 }
 
 MPSEQ getfslg(const char *name, int supercycle, double phase, double remainder,

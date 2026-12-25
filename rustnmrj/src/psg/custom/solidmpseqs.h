@@ -19,6 +19,10 @@ typedef struct {
     double phAccum, phInt, initial_phase, initial_remainder;
 } MPSEQ;
 
+MPSEQ getlg(const char *name, int supercycle, double phase, double remainder,
+            int record, int calculate);
+MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
+             int record, int calculate);
 MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
              double remainder, int record, int calculate);
 MPSEQ getpmlgxmx(const char *name, int supercycle, double phase, double remainder,

@@ -221,6 +221,8 @@ in the new acquisition's parameter copy.
   of retunes during a programmed decoupling interval.
   `getfslg`, `getpmlgxmx`, `getdumboxmx`, and `getsamn` generate
   phase-coherent multipulse trains for either calibrated RF channel.
+  `getlg` and `getpul` generate the original phase-coherent Lee–Goldburg
+  and single-pulse waveform modules.
   `update_mpseq` preserves the requested repeat count, phase, and supercycle.
   `getpulse` and `update_shape` generate constant-amplitude offset pulses
   and carry phase between waveform segments.
