@@ -429,3 +429,9 @@ DD2 console IDs. They cover hardware loops, nested and phase-timed ADC
 windows, programmable decoupling and spinlock, and a programmable RF2
 fine-power step. The simulator compares the resulting controller records
 and asks the firmware endpoint to acknowledge abort.
+
+The additional DD2 and 400-MR DD2 captures cover DQCOSY, gCOSY, HSQC,
+adiabatic HMBC, gradient HMQC, and six solid-state sequences. Original records
+exercise paired phases, hard and shaped RF, TOSS, spin-echo timing, and
+saved mixing delays. The RTPS scenarios compare every controller record,
+return the expected number of FIDs, and confirm the firmware abort.

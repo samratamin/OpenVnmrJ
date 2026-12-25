@@ -2366,6 +2366,48 @@ mod tests {
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hmqc-bird.par", 6),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-homo2dj.par", 3),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hetero2dj.par", 3),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-dqcosy.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hsqc.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-gcosy.par", 3),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ghmbcad.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ghmqc.par", 6),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hahnecho1d.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-onepuldpth.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-onepultoss.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-ssecho1d.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-tancpxecho.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-twopul.par", 3),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-dqcosy.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-hsqc.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-gcosy.par", 3),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ghmbcad.par", 6),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ghmqc.par", 6),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hahnecho1d.par",
+                1,
+            ),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-onepuldpth.par",
+                1,
+            ),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-onepultoss.par",
+                1,
+            ),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-ssecho1d.par", 1),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-tancpxecho.par",
+                1,
+            ),
+            (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-twopul.par", 3),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hosthwloop.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostnestedacq.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostvartxpower.par", 1),
@@ -2429,14 +2471,14 @@ mod tests {
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let streamed = fixture_name == "400mr-cosy-streaming.par";
-            // Custom fixtures invoke Zig before the second monitor connection.
-            // The simulator must stay available through that compilation.
+            // Custom fixtures may invoke Zig before opening the DDS client.
+            // Keep the simulator alive through compilation and discovery.
             let scenario_timeout = Duration::from_secs(if fixture_name.contains("-host") {
                 60
             } else if streamed {
                 45
             } else {
-                20
+                35
             });
             let profile = profiles
                 .iter()

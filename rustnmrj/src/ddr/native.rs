@@ -154,6 +154,17 @@ impl Program {
                             | "HMQC"
                             | "HOMO2DJ"
                             | "HETERO2DJ"
+                            | "DQCOSY"
+                            | "HSQC"
+                            | "gCOSY"
+                            | "gHMBCAD"
+                            | "gHMQC"
+                            | "hahnecho1d"
+                            | "onepuldpth"
+                            | "onepultoss"
+                            | "ssecho1d"
+                            | "tancpxecho"
+                            | "twopul"
                     )
                 ),
             "Native iCAT acquisition for console ID {} does not yet support this sequence. A matching compiled bundle is required.",
