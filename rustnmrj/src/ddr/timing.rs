@@ -2117,7 +2117,7 @@ mod tests {
     #[test]
     fn rejects_400mr_windowed_dumbo_overdrive_and_mismatched_timers() {
         for (case, name, value, diagnostic) in [
-            ("wdumbo1d", "aXwdumbo", 4096.0, "DUMBO aXwdumbo"),
+            ("wdumbo1d", "aXwdumbo", 4096.0, "wdumbo1d aXwdumbo"),
             (
                 "wdumbo1d",
                 "pwXwdumbo",
@@ -2137,6 +2137,33 @@ mod tests {
             )
             .err()
             .expect("unsafe windowed DUMBO must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_400mr_windowed_phase_train_settings() {
+        for (case, name, value, diagnostic) in [
+            ("wpmlg1d", "qXwpmlg", 0.0, "must be a nonzero integer"),
+            ("wpmlgxmx1d", "qXwpmlg", 129.0, "outside"),
+            ("wdumbogen1d", "qXdcf", 47.0, "even phase count"),
+            ("wdumbogen1d", "scXdcf", 0.5, "scXdcf of 0 or 1"),
+            (
+                "wpmlg1d",
+                "pwXwpmlg",
+                20e-6,
+                "RF steps and receiver recovery",
+            ),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(&format!("400mr-{case}.par/procpar")),
+                &fixture(""),
+                &fixture("global"),
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe windowed phase setting must fail before download");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
         }
     }

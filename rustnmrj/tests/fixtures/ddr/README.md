@@ -300,3 +300,6 @@ capacity reply and requires the host to retry the query before download.
   Both loop counts are fixed and the 16 windows total the saved point count.
 - The two windowed DUMBO cases compare the nested phase loop,
   RF power and blanking, raw acquisition, and tilt timing against NVPSG.
+- The DUMBO and PMLG supercycle cases compare the table-driven phase
+  steps, including negative PMLG winding and Fourier-generated DUMBO
+  with and without its supercycle.

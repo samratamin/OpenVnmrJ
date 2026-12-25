@@ -10,8 +10,8 @@ use super::{
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
-#[path = "solid_windows/dumbo.rs"]
-pub(super) mod dumbo;
+#[path = "solid_windows/phase_train.rs"]
+pub(super) mod phase_train;
 
 const CTSS: u32 = 9;
 const PHASE_TABLE: u32 = 74;
@@ -75,7 +75,7 @@ pub(super) fn supports(name: &str) -> bool {
 }
 
 pub(super) fn uses_raw_receiver(name: &str) -> bool {
-    supports(name) || matches!(name, "wdumbo1d" | "wdumbot1d")
+    supports(name) || phase_train::supports(name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -20,7 +20,6 @@ const STEP_INDEX: u32 = 53;
 const QUARTER_TURN: u32 = 52;
 const TILT_FIRST: u32 = 51;
 const TILT_SECOND: u32 = 50;
-const TABLE_STATES: u32 = DUMBO_PHASES.len() as u32;
 const PHASE_SCALE: f64 = 360.0 / 65536.0;
 
 pub(in super::super) const PARAMETERS: &[&str] = &[
@@ -49,15 +48,47 @@ pub(in super::super) const PARAMETERS: &[&str] = &[
     "npaXwdumbot",
     "phXwdumbot",
     "rof3",
+    "aXwpmlg",
+    "pwXwpmlg",
+    "r1Xwpmlg",
+    "r2Xwpmlg",
+    "r3Xwpmlg",
+    "tauXwpmlg",
+    "npaXwpmlg",
+    "qXwpmlg",
+    "qXdcf",
+    "scXdcf",
+    "ca1Xdcf",
+    "ca2Xdcf",
+    "ca3Xdcf",
+    "ca4Xdcf",
+    "ca5Xdcf",
+    "ca6Xdcf",
+    "cb1Xdcf",
+    "cb2Xdcf",
+    "cb3Xdcf",
+    "cb4Xdcf",
+    "cb5Xdcf",
+    "cb6Xdcf",
 ];
 
-pub(in super::super) struct WindowedDumbo {
+pub(in super::super) fn supports(name: &str) -> bool {
+    matches!(
+        name,
+        "wdumbo1d" | "wdumbot1d" | "wdumboxmx1d" | "wdumbogen1d" | "wpmlg1d" | "wpmlgxmx1d"
+    )
+}
+
+pub(in super::super) struct WindowedPhaseTrain {
+    phases: Vec<u32>,
+    receiver_phases: [u32; 4],
+    steps_per_cycle: u32,
+    base_phase_scale: u32,
     count: u32,
     recycle: u64,
     prep: [u64; 2],
     prep_power: u32,
     prep_phase: u32,
-    offset: u32,
     power: u32,
     step: u64,
     tilt: Option<u64>,
@@ -68,15 +99,15 @@ pub(in super::super) struct WindowedDumbo {
     sample: u64,
 }
 
-impl WindowedDumbo {
+impl WindowedPhaseTrain {
     pub(in super::super) fn read(params: &Parameters, name: &str) -> Result<Self> {
         let number = |key: &str, low, high| {
             let value = params
                 .number(key)
-                .with_context(|| format!("Missing DUMBO {key}"))?;
+                .with_context(|| format!("Missing {name} {key}"))?;
             ensure!(
                 (low..=high).contains(&value),
-                "400-MR DUMBO {key} is outside {low}–{high}"
+                "400-MR {name} {key} is outside {low}–{high}"
             );
             Ok(value)
         };
@@ -90,7 +121,17 @@ impl WindowedDumbo {
         let level =
             |key: &str| number(key, 0.01, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
         let tilted = name == "wdumbot1d";
-        let suffix = if tilted { "wdumbot" } else { "wdumbo" };
+        let pmlg = matches!(name, "wpmlg1d" | "wpmlgxmx1d");
+        let generated = name == "wdumbogen1d";
+        let xmx = matches!(name, "wdumboxmx1d" | "wpmlgxmx1d");
+        let two_prep = !tilted && !xmx;
+        let suffix = if pmlg {
+            "wpmlg"
+        } else if tilted {
+            "wdumbot"
+        } else {
+            "wdumbo"
+        };
         let setting = |prefix| time(&format!("{prefix}X{suffix}"), 0.0, 1e-3);
         let width = setting(if tilted { "pw1" } else { "pw" })?;
         let tilt = if tilted {
@@ -103,17 +144,69 @@ impl WindowedDumbo {
         } else {
             None
         };
-        let prep = if tilted {
-            [delay_ticks(time("pwXprep", 0.05e-6, 100e-6)?), 0]
-        } else {
+        let prep = if two_prep {
             [
                 delay_ticks(time("pw1Xprep1", 0.05e-6, 100e-6)?),
                 delay_ticks(time("pw2Xprep1", 0.05e-6, 100e-6)?),
             ]
+        } else {
+            [delay_ticks(time("pwXprep", 0.05e-6, 100e-6)?), 0]
         };
-        let prep_power = level(if tilted { "aXprep" } else { "aXprep1" })?;
-        let prep_phase = number(if tilted { "phXprep" } else { "phXprep1" }, -360.0, 360.0)?;
-        let step = (width * CLOCK / f64::from(TABLE_STATES) + 0.5 + 1e-14) as u64;
+        let prep_power = level(if two_prep { "aXprep1" } else { "aXprep" })?;
+        let prep_phase = number(if two_prep { "phXprep1" } else { "phXprep" }, -360.0, 360.0)?;
+        let (divisor, supercycle, phase_angles) = if pmlg {
+            let limit = if xmx { 128.0 } else { 256.0 };
+            let q = number("qXwpmlg", -limit, limit)?;
+            ensure!(
+                q != 0.0 && q.fract() == 0.0,
+                "400-MR PMLG qXwpmlg must be a nonzero integer"
+            );
+            (q.abs() as u32, xmx, pmlg_angles(q))
+        } else if generated {
+            let steps = number("qXdcf", 2.0, 512.0)?;
+            let sc = number("scXdcf", 0.0, 1.0)?;
+            ensure!(
+                steps % 2.0 == 0.0 && sc.fract() == 0.0,
+                "400-MR Fourier DUMBO requires an even phase count and scXdcf of 0 or 1"
+            );
+            let mut a = [0.0; 6];
+            let mut b = [0.0; 6];
+            for index in 0..6 {
+                a[index] = number(&format!("ca{}Xdcf", index + 1), -360.0, 360.0)?;
+                b[index] = number(&format!("cb{}Xdcf", index + 1), -360.0, 360.0)?;
+            }
+            (steps as u32, sc == 1.0, fourier_angles(steps as u32, a, b))
+        } else {
+            (DUMBO_PHASES.len() as u32, xmx, DUMBO_PHASES.to_vec())
+        };
+        let steps_per_cycle = phase_angles.len() as u32;
+        let step = (width * CLOCK / f64::from(divisor) + 0.5 + 1e-14) as u64;
+        let offset = if pmlg {
+            0
+        } else {
+            phase_steps(number(&format!("phX{suffix}"), -360.0, 360.0)?)
+        };
+        let phase_word = |angle| (phase_steps(angle) + offset) % 65536;
+        let mut phases: Vec<_> = phase_angles.iter().copied().map(phase_word).collect();
+        if supercycle {
+            phases.extend(
+                phase_angles
+                    .into_iter()
+                    .map(|angle| phase_word(angle + 180.0)),
+            );
+        }
+        let receiver_phases = if tilted {
+            [2, 0, 2, 0]
+        } else if pmlg {
+            [2, 0, 3, 1]
+        } else {
+            [2, 0, 1, 3]
+        };
+        let base_phase_scale = if generated || xmx && !pmlg {
+            16384
+        } else {
+            2048
+        };
         let before = setting("r1")?;
         let after = setting("r2")?;
         let r3 = setting("r3")?;
@@ -125,7 +218,8 @@ impl WindowedDumbo {
             "400-MR DUMBO requires an even sample count and matching rof3 and r3"
         );
         let sample = samples * RAW_DWELL / 2.0;
-        let acquisition_delay = tau - width - before - after - r3 - sample;
+        let requested_pulse = if pmlg { 2.0 * width } else { width };
+        let acquisition_delay = tau - requested_pulse - before - after - r3 - sample;
         ensure!(
             step >= 4 && acquisition_delay >= 0.05e-6,
             "400-MR DUMBO RF steps and receiver recovery do not fit in tau"
@@ -133,28 +227,36 @@ impl WindowedDumbo {
         let points = number("np", 64.0, 8_388_608.0)?;
         let sweep = number("sw", 1_000.0, 50_000.0)?;
         let at = number("at", 1e-6, 0.82)?;
-        let count = (points / (tau * 2.0 * sweep)) as u32;
+        let cycle_pair = if xmx || generated { 2 } else { 1 };
+        let count = cycle_pair * (points / (tau * 2.0 * f64::from(cycle_pair) * sweep)) as u32;
         let recycle = delay_ticks(number("d1", 0.0, 600.0)?);
         ensure!(
-            count > 0 && (at - tau * f64::from(count)).abs() <= tau,
+            count > 0 && (at - tau * f64::from(count)).abs() <= tau * f64::from(cycle_pair),
             "400-MR DUMBO cycle count does not match the saved acquisition duration"
         );
-        let pulse_per_cycle = u64::from(TABLE_STATES) * step + 2 * tilt.unwrap_or(0);
+        let pulse_per_cycle = u64::from(steps_per_cycle) * step + 2 * tilt.unwrap_or(0);
         let nominal_at = delay_ticks(at);
         let actual_prep = prep.iter().sum::<u64>();
-        let duty_prep = delay_ticks(time("pwXprep", 0.0, 200e-6)?).max(actual_prep);
+        let duty_prep = if generated || pmlg {
+            actual_prep
+        } else {
+            delay_ticks(time("pwXprep", 0.0, 200e-6)?).max(actual_prep)
+        };
         let transmit = duty_prep + u64::from(count) * pulse_per_cycle;
         ensure!(
             transmit <= (recycle + nominal_at + delay_ticks(9e-6 + before + after)) / 10,
             "400-MR DUMBO exceeds the original 10% RF duty limit"
         );
         Ok(Self {
+            phases,
+            receiver_phases,
+            steps_per_cycle,
+            base_phase_scale,
             count,
             recycle,
             prep,
             prep_power,
             prep_phase: (prep_phase.rem_euclid(360.0) / PHASE_SCALE + 0.1) as u32,
-            offset: phase_steps(number(&format!("phX{suffix}"), -360.0, 360.0)?),
             power: level(&format!("aX{suffix}"))?,
             step,
             tilt,
@@ -168,12 +270,14 @@ impl WindowedDumbo {
 
     pub(in super::super) fn element(&self) -> Element {
         let tilted = self.tilt.is_some();
+        let two_prep = self.prep[1] > 0;
         let [phase_register, zero_register, receiver, window, steps] = if tilted {
             [49, 48, 2, 1, 20]
-        } else {
+        } else if two_prep {
             [51, 50, 3, 2, 10]
+        } else {
+            [51, 50, 2, 1, 10]
         };
-        let receiver_phases = if tilted { [2, 0, 2, 0] } else { [2, 0, 1, 3] };
         let mut setup = vec![
             0xacd0_0065,
             20,
@@ -184,7 +288,7 @@ impl WindowedDumbo {
             26,
             STEP_COUNTER,
             0xacd0_0067,
-            TABLE_STATES,
+            self.steps_per_cycle,
             STEP_COUNT,
             0xacd0_0065,
             20,
@@ -229,8 +333,8 @@ impl WindowedDumbo {
                 TILT_SECOND,
             ]);
         }
-        setup.extend([0xacd0_0067, 2048, QUARTER_TURN]);
-        setup.extend(table(receiver, &receiver_phases));
+        setup.extend([0xacd0_0067, self.base_phase_scale, QUARTER_TURN]);
+        setup.extend(table(receiver, &self.receiver_phases));
         setup.extend([
             0xacd0_007f,
             receiver,
@@ -254,7 +358,7 @@ impl WindowedDumbo {
         let mut events = vec![
             Event::PhaseCode(setup),
             fine_phase(phase_register),
-            Event::PhaseCode(table(0, &receiver_phases)),
+            Event::PhaseCode(table(0, &self.receiver_phases)),
             phase(PHASE_TABLE, Some([0, CTSS])),
             Event::FinePower(self.prep_power),
             blank(0, false),
@@ -280,7 +384,7 @@ impl WindowedDumbo {
             Event::Delay(self.before),
             prep_pulse(0, self.prep[0], Vec::new()),
         ];
-        if !tilted {
+        if two_prep {
             events.push(prep_pulse(1, self.prep[1], table(1, &[1; 4])));
         }
         events.extend([
@@ -353,14 +457,13 @@ impl WindowedDumbo {
         } else {
             cycle.push(tx(true));
         }
-        let phase_values = DUMBO_PHASES.map(|angle| (phase_steps(angle) + self.offset) % 65536);
         cycle.extend([
             counted_loop(
                 STEP_COUNT,
                 STEP_COUNTER,
-                TABLE_STATES,
+                self.steps_per_cycle,
                 vec![
-                    Event::PhaseCode(table(steps, &phase_values)),
+                    Event::PhaseCode(table(steps, &self.phases)),
                     Event::PhaseCode(vec![
                         0xacd0_007f,
                         steps,
@@ -393,14 +496,50 @@ impl WindowedDumbo {
             events,
             phase_code: Vec::new(),
             initial_phase: vec![
-                (STEP_COUNT as usize, TABLE_STATES),
+                (STEP_COUNT as usize, self.steps_per_cycle),
                 (CYCLES as usize, self.count),
-                (QUARTER_TURN as usize, 2048),
+                (QUARTER_TURN as usize, self.base_phase_scale),
                 (phase_register as usize, self.prep_phase),
             ],
             solid: None,
         }
     }
+}
+
+fn pmlg_angles(q: f64) -> Vec<f64> {
+    let steps = q.abs() as u32;
+    let direction = q.signum();
+    let delta = 360.0 / (3.0_f64.sqrt() * f64::from(steps));
+    (0..2 * steps)
+        .map(|index| {
+            if index < steps {
+                direction * (f64::from(index) * delta + delta / 2.0)
+            } else {
+                180.0 + direction * (f64::from(2 * steps - index) * delta - delta / 2.0)
+            }
+        })
+        .collect()
+}
+
+fn fourier_angles(steps: u32, a: [f64; 6], b: [f64; 6]) -> Vec<f64> {
+    let half = steps / 2;
+    let mut angles: Vec<_> = (0..half)
+        .map(|index| {
+            let scale = std::f64::consts::TAU * f64::from(index) / f64::from(half);
+            a.into_iter()
+                .zip(b)
+                .enumerate()
+                .map(|(i, (cosine, sine))| {
+                    let theta = (i + 1) as f64 * scale;
+                    360.0 * sine * theta.sin() + 360.0 * cosine * theta.cos()
+                })
+                .sum::<f64>()
+        })
+        .collect();
+    for index in (0..half as usize).rev() {
+        angles.push(angles[index] + 180.0);
+    }
+    angles
 }
 
 fn phase_steps(angle: f64) -> u32 {
