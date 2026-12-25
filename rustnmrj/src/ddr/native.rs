@@ -695,6 +695,26 @@ impl Timeline<'_> {
                     self.rf_gates[target],
                 );
             }
+            Event::WindowPulse {
+                before,
+                width,
+                after,
+                phase,
+            } => {
+                if self.channel == Some(0) {
+                    fifo.pending.push(0x0802_9029);
+                    fifo.phase(phase);
+                    fifo.delay(before);
+                    fifo.pending.push(0x0800_6006);
+                    fifo.delay(width);
+                    fifo.pending.push(0x0800_6000);
+                    fifo.delay(after);
+                } else {
+                    for ticks in [before, width, after] {
+                        fifo.delay(ticks);
+                    }
+                }
+            }
             Event::Pulse {
                 table: Some(ref table),
                 ..

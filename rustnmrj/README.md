@@ -305,6 +305,8 @@ in the new acquisition's parameter copy.
   R12 or SR4 F1 waveform, and spin echo before sampling.
   `xx` and `xmx` use the saved receiver recovery and windowed
   sampling settings with the native hardware loop.
+  `br24` and `mrev8` use their saved 24-pulse and eight-pulse
+  phase cycles with the same raw receiver timing.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

@@ -292,3 +292,5 @@ capacity reply and requires the host to retry the query before download.
   decoupling over six FIDs.
 - The XX and XmX fixtures compare the raw 5 MHz sampling windows,
   receiver recovery, pulse phase, and all six hardware loop records.
+- BR24 and MREV8 compare the longer cycles and independent
+  transmitter recovery intervals with the original controller output.

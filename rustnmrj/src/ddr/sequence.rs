@@ -159,6 +159,12 @@ pub(super) enum Event {
         table: Option<custom::TablePhase>,
         shape: Option<Playback>,
     },
+    WindowPulse {
+        before: u64,
+        width: u64,
+        after: u64,
+        phase: u32,
+    },
     FinePower(u32),
     DecFinePower(u32),
     CoarsePower {
@@ -487,6 +493,12 @@ impl Event {
                 before,
                 after,
                 ..
+            }
+            | Self::WindowPulse {
+                before,
+                width,
+                after,
+                ..
             } => width + before + after,
             Self::Spinlock {
                 waveform, cycles, ..
@@ -548,6 +560,7 @@ impl Event {
                 | Self::CarrierOffset { .. }
                 | Self::Pulse { table: Some(_), .. }
                 | Self::RotorSync { .. }
+                | Self::WindowPulse { .. }
                 | Self::VariableDelay { .. }
                 | Self::ExternalGate(_)
                 | Self::ReceiverGate { .. }

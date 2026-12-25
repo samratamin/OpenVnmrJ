@@ -2,7 +2,7 @@
 // Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
-// Solidspack XX and XmX windowed acquisition.
+// Solidspack windowed acquisition pulse trains.
 use super::{
     delay_ticks,
     sequence::{Element, Event, HardwareLoop},
@@ -23,16 +23,73 @@ const ZERO_PHASE: u32 = 53;
 const RAW_DWELL: f64 = 2e-7;
 
 pub(super) const PARAMETERS: &[&str] = &[
-    "aXprep", "pwXprep", "phXprep", "rof3", "aXxx", "pwXxx", "r1Xxx", "r2Xxx", "r3Xxx", "tauXxx",
-    "npaXxx", "aXxmx", "pwXxmx", "r1Xxmx", "r2Xxmx", "r3Xxmx", "tauXxmx", "npaXxmx",
+    "aXprep",
+    "pwXprep",
+    "phXprep",
+    "rof3",
+    "aXxx",
+    "pwXxx",
+    "r1Xxx",
+    "r2Xxx",
+    "r3Xxx",
+    "tauXxx",
+    "npaXxx",
+    "aXxmx",
+    "pwXxmx",
+    "r1Xxmx",
+    "r2Xxmx",
+    "r3Xxmx",
+    "tauXxmx",
+    "npaXxmx",
+    "aXbr24",
+    "pwXbr24",
+    "r1Xbr24",
+    "r2Xbr24",
+    "r3Xbr24",
+    "tauXbr24",
+    "npaXbr24",
+    "aXmrev8",
+    "pwXmrev8",
+    "r1Xmrev8",
+    "r2Xmrev8",
+    "r3Xmrev8",
+    "tauXmrev8",
+    "npaXmrev8",
 ];
 
 pub(super) fn supports(name: &str) -> bool {
-    matches!(name, "xx" | "xmx")
+    matches!(name, "xx" | "xmx" | "br24" | "mrev8")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Train {
+    Xx,
+    Xmx,
+    Br24,
+    Mrev8,
+}
+
+impl Train {
+    fn phases(self) -> &'static [u32] {
+        match self {
+            Self::Xx => &[0, 0],
+            Self::Xmx => &[0, 2],
+            Self::Br24 => &[
+                0, 1, 3, 2, 2, 1, 3, 0, 1, 0, 2, 3, 3, 0, 1, 0, 2, 3, 3, 0, 2, 1, 2, 1,
+            ],
+            Self::Mrev8 => &[0, 3, 1, 2, 2, 3, 1, 0],
+        }
+    }
+
+    fn paired(self) -> bool {
+        matches!(self, Self::Xx | Self::Xmx)
+    }
 }
 
 pub(super) struct Windowed {
-    alternate: bool,
+    train: Train,
+    gap: u64,
+    long_gap: u64,
     recycle: u64,
     initial_width: u64,
     initial_power: u32,
@@ -69,6 +126,18 @@ impl Windowed {
         let power =
             |key: &str| number(key, 0.01, 4095.0).map(|level| (level * (65535.0 / 4095.0)) as u32);
         let setting = |prefix| time(&format!("{prefix}X{name}"), 0.0, 1e-3);
+        let train = match name {
+            "xx" => Train::Xx,
+            "xmx" => Train::Xmx,
+            "br24" => Train::Br24,
+            _ => Train::Mrev8,
+        };
+        let pulses_per_loop = train.phases().len() as u32;
+        let periods_per_loop = if train.paired() {
+            2
+        } else {
+            pulses_per_loop * 3 / 2
+        };
         let initial_width = time("pwXprep", 0.05e-6, 100e-6)?;
         let phase = number("phXprep", -360.0, 360.0)?;
         let width = setting("pw")?;
@@ -83,24 +152,22 @@ impl Windowed {
             "400-MR windowed acquisition requires an even raw sample count and matching rof3 and r3 recovery"
         );
         let sample = samples * RAW_DWELL / 2.0;
-        let acquisition_delay =
-            period - width - before_pulse - after_pulse - pulse_recovery - sample;
+        let gap = period - width - before_pulse - if train.paired() { 0.0 } else { after_pulse };
+        let long_gap = gap + period;
+        let acquisition_delay = if train.paired() {
+            gap - after_pulse
+        } else {
+            long_gap
+        } - pulse_recovery
+            - sample;
         ensure!(
-            width >= 0.05e-6 && acquisition_delay >= 0.05e-6,
+            width >= 0.05e-6 && acquisition_delay >= 0.05e-6 && gap >= 0.05e-6,
             "400-MR windowed pulse and recovery timings do not fit in tau"
         );
         let points = number("np", 64.0, 8_388_608.0)?;
         let sweep = number("sw", 1_000.0, 50_000.0)?;
-        let count = (points / ((2.0 * period) * 2.0 * sweep)) as u32;
+        let count = (points / ((f64::from(periods_per_loop) * period) * 2.0 * sweep)) as u32;
         let recycle = number("d1", 0.0, 600.0)?;
-        let time = [
-            sample,
-            width,
-            before_pulse,
-            after_pulse,
-            recovery,
-            acquisition_delay,
-        ];
         let [
             sample,
             width,
@@ -108,21 +175,47 @@ impl Windowed {
             after_pulse,
             recovery,
             acquisition_delay,
-        ] = time.map(delay_ticks);
-        let cycle = 2 * time.into_iter().map(delay_ticks).sum::<u64>();
+            gap,
+            long_gap,
+        ] = [
+            sample,
+            width,
+            before_pulse,
+            after_pulse,
+            recovery,
+            acquisition_delay,
+            gap,
+            long_gap,
+        ]
+        .map(delay_ticks);
+        let cycle = if train.paired() {
+            2 * (sample + width + before_pulse + after_pulse + recovery + acquisition_delay)
+        } else {
+            let pulses = u64::from(pulses_per_loop);
+            sample
+                + recovery
+                + acquisition_delay
+                + pulses * (width + before_pulse + after_pulse)
+                + pulses / 2 * gap
+                + (pulses / 2 - 1) * long_gap
+        };
         let at = number("at", 1e-6, 0.82)?;
         ensure!(
             count > 0 && cycle * u64::from(count) == delay_ticks(at),
             "400-MR saved windowed cycles must fit the acquisition duration"
         );
-        let transmit = delay_ticks(initial_width) + 2 * u64::from(count) * width;
+        // The stock MREV8 duty check uses the BR24 count as a conservative bound.
+        let duty_pulses = if train.paired() { 2 } else { 24 };
+        let transmit = delay_ticks(initial_width) + duty_pulses * u64::from(count) * width;
         let total = delay_ticks(recycle + 9e-6) + delay_ticks(at) + before_pulse + after_pulse;
         ensure!(
             transmit <= total / 10,
             "400-MR windowed acquisition exceeds the original 10% RF duty limit"
         );
         Ok(Self {
-            alternate: name == "xmx",
+            train,
+            gap,
+            long_gap,
             recycle: delay_ticks(recycle),
             initial_width: delay_ticks(initial_width),
             initial_power: power("aXprep")?,
@@ -224,6 +317,11 @@ impl Windowed {
                 }),
                 shape: None,
             },
+            Event::Delay(if self.train.paired() {
+                0
+            } else {
+                self.after_pulse
+            }),
             fine_phase(ZERO_PHASE),
             blank(1, true),
             Event::PhaseCode(table(1, &[0; 4])),
@@ -231,11 +329,47 @@ impl Windowed {
             Event::FinePower(self.power),
         ];
 
+        if self.train == Train::Br24 {
+            events.push(blank(0, false));
+        }
         let mut body = Vec::new();
-        for first in [true, false] {
+        if self.train.paired() {
+            for pulse in 0..2 {
+                body.extend([
+                    blank(0, true),
+                    Event::Delay(self.after_pulse),
+                    Event::ReceiverGate {
+                        on: true,
+                        ticks: self.recovery,
+                    },
+                    Event::Delay(self.acquisition_delay),
+                    Event::Acquire(self.sample),
+                    Event::ReceiverGate {
+                        on: false,
+                        ticks: 0,
+                    },
+                    blank(0, false),
+                ]);
+                self.window_phase(&mut body, pulse == 0);
+                body.extend([
+                    phase(STEP_PHASE, None),
+                    Event::Delay(self.before_pulse),
+                    Event::TransmitGate {
+                        channel: 0,
+                        on: true,
+                    },
+                    Event::Delay(self.width),
+                    Event::TransmitGate {
+                        channel: 0,
+                        on: false,
+                    },
+                ]);
+            }
+        } else {
+            if self.train == Train::Mrev8 {
+                body.push(blank(0, true));
+            }
             body.extend([
-                blank(0, true),
-                Event::Delay(self.after_pulse),
                 Event::ReceiverGate {
                     on: true,
                     ticks: self.recovery,
@@ -246,40 +380,26 @@ impl Windowed {
                     on: false,
                     ticks: 0,
                 },
-                blank(0, false),
             ]);
-            if first {
-                let mut initialize = vec![0xacd0_0066, 31, INDEX, INDEX, INDEX];
-                initialize.extend(table(10, &[0, if self.alternate { 2 } else { 0 }]));
-                body.push(Event::PhaseCode(initialize));
+            for pulse in 0..self.train.phases().len() {
+                if pulse > 0 {
+                    body.push(Event::Delay(if pulse % 2 == 0 {
+                        self.long_gap
+                    } else {
+                        self.gap
+                    }));
+                }
+                self.window_phase(&mut body, pulse == 0);
+                body.push(Event::WindowPulse {
+                    width: self.width,
+                    before: self.before_pulse,
+                    after: self.after_pulse,
+                    phase: STEP_PHASE,
+                });
             }
-            body.extend([
-                Event::PhaseCode(vec![
-                    0xacd0_007f,
-                    10,
-                    INDEX,
-                    STEP_PHASE,
-                    0xacd0_0064,
-                    2,
-                    INDEX,
-                    0xacd0_0066,
-                    30,
-                    BASE_PHASE,
-                    STEP_PHASE,
-                    STEP_PHASE,
-                ]),
-                phase(STEP_PHASE, None),
-                Event::Delay(self.before_pulse),
-                Event::TransmitGate {
-                    channel: 0,
-                    on: true,
-                },
-                Event::Delay(self.width),
-                Event::TransmitGate {
-                    channel: 0,
-                    on: false,
-                },
-            ]);
+            if self.train == Train::Br24 {
+                body.push(blank(0, true));
+            }
         }
         events.push(Event::Loop(HardwareLoop {
             count: CYCLES,
@@ -288,6 +408,9 @@ impl Windowed {
             body_ticks: body.iter().map(Event::ticks).sum(),
             body,
         }));
+        if self.train == Train::Br24 {
+            events.push(blank(0, false));
+        }
         events.extend([Event::EndAcquisition, blank(0, false), blank(1, false)]);
         Element {
             events,
@@ -298,6 +421,29 @@ impl Windowed {
             ],
             solid: None,
         }
+    }
+
+    fn window_phase(&self, events: &mut Vec<Event>, first: bool) {
+        let mut words = Vec::new();
+        if first {
+            words.extend([0xacd0_0066, 31, INDEX, INDEX, INDEX]);
+            words.extend(table(10, self.train.phases()));
+        }
+        words.extend([
+            0xacd0_007f,
+            10,
+            INDEX,
+            STEP_PHASE,
+            0xacd0_0064,
+            2,
+            INDEX,
+            0xacd0_0066,
+            30,
+            BASE_PHASE,
+            STEP_PHASE,
+            STEP_PHASE,
+        ]);
+        events.push(Event::PhaseCode(words));
     }
 }
 
