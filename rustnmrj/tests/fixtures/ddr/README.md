@@ -44,6 +44,18 @@ The compatibility test for the legacy bundle inspection command uses
   `400mr-dqcosy-pfg.par` exercises stock gradient preparation and abort.
   `400mr-gcosy.par` exercises encoding and decoding gradients of opposite
   signs and the native 2D transform.
+- `400mr-cosy-sat-floor.par`, `400mr-cosy-sat-offset.par`,
+  `400mr-gcosy-wet.par`, `400mr-gcosy-sat-wet.par`,
+  `400mr-dd2-gcosy-sat-wet.par`, and `dd2-cosy-sat-wet.par` come from
+  the original stock `COSY.c` and `gCOSY.c` using the calibrated original
+  two-RF NVPSG profiles and installed `MRExcite.RF`. These three-FID
+  captures exercise the relaxation delay floor, restoration of a nonzero
+  carrier offset, odd TPPI phase, fractional WET attenuation, and WET
+  gradient recovery. Each fixture checks all six controller streams and
+  executes both completion and a firmware-confirmed abort in the
+  simulator. The compiler tests also reject missing WET shapes and RF1
+  heat that exceeds the site limit within a pulse, across scans or
+  across FIDs before opening the transfer.
 - `400mr-hostecho.par`, `400mr-hostshape.par`, and `400mr-hostloop.par`
   come from the source in `psglib` and applicable waveform in `shapelib`.
   The loop fixture covers scalar C declarations, a branch, and repeated

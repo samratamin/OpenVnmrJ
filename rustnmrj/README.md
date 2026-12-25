@@ -190,7 +190,11 @@ in the new acquisition's parameter copy.
 - `s2pul` supports the two-pulse H1 sequence with editable carrier, coarse
   power, sweep width, sample count, delay, recovery, and scan settings.
 - Stock H1 `COSY` and gradient-selected `gCOSY` support absolute-value
-  acquisition at `phase=1`. `DQCOSY`, `gDQCOSY`, and `NOESY` support paired `phase=1,2`
+  acquisition at `phase=1`. On the verified 400-MR, 400-MR DD2 and DD2
+  profiles this includes on- and off-carrier hard presaturation and the
+  RF1-only WET block with installed shapes. The RF1 preflight checks site
+  power limits, quantized attenuation, and a conservative thermal envelope
+  across scans and FIDs. `DQCOSY`, `gDQCOSY`, and `NOESY` support paired `phase=1,2`
   with `array='phase'`. NOESY uses the saved mixing delay, rectangular
   gradients, and the installed RF shape for zero-quantum filtering.
   Rectangular `sspul` preparation uses the z-gradient when `PFGflg='y'`.

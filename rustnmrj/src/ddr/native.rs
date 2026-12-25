@@ -250,6 +250,9 @@ impl Program {
         let scan = Scan::from_parameters(&params)?;
         let mut patterns = Patterns::default();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        if sequence.checks_cosy_thermal_load() {
+            super::power::check_cosy(&params, &site_globals, &startup, scan, &elements, &patterns)?;
+        }
         if sequence.allows_custom_adc() && params.is_active("rof3") {
             ensure!(
                 elements.iter().all(Element::uses_adc_windows),

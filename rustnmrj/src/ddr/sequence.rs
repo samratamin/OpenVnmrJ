@@ -308,12 +308,16 @@ pub(super) struct Cosy {
     increments: u32,
     start: f64,
     sweep: f64,
-    multiplier: f64,
+    width_seconds: f64,
+    second_width: u64,
     double_quantum: bool,
     phases: u32,
     preparation: Option<Preparation>,
     selection: Option<GradientSelection>,
     cpmg: Option<Cpmg>,
+    saturation: Option<Presaturation>,
+    wet: Option<Wet4>,
+    observe_power: f64,
 }
 
 struct Preparation {
@@ -784,6 +788,10 @@ impl Event {
 }
 
 impl Sequence {
+    pub fn checks_cosy_thermal_load(&self) -> bool {
+        matches!(self, Self::Cosy(cosy) if cosy.saturation.is_some() || cosy.wet.is_some())
+    }
+
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
@@ -1171,20 +1179,14 @@ impl Sequence {
                 }
             }
             Self::Cosy(cosy) => {
-                let pulse_seconds = params.number("pw").context("Missing COSY pulse width")? * 1e-6;
-                let second_width = delay_ticks(pulse_seconds * cosy.multiplier);
-                ensure!(
-                    (80..=8_000).contains(&second_width),
-                    "400-MR COSY second pulse must be 1–100 µs"
-                );
                 for increment in 0..cosy.increments {
                     for phase in 0..cosy.phases {
                         elements.push(cosy.element(
                             increment,
                             phase == 1,
                             scan,
-                            pulse_seconds,
-                            second_width,
+                            runtime,
+                            patterns,
                         )?);
                     }
                 }
@@ -2487,7 +2489,7 @@ impl Custom {
 
 impl Cosy {
     fn read(params: &Parameters, double_quantum: bool, gradient_selected: bool) -> Result<Self> {
-        for flag in ["prgflg", "satmode", "slpsat", "wet"] {
+        for flag in ["prgflg", "slpsat"] {
             ensure!(
                 params
                     .text(flag)
@@ -2495,6 +2497,36 @@ impl Cosy {
                 "Native 400-MR COSY requires {flag} to be off"
             );
         }
+        let saturation = Presaturation::read(params)?;
+        let wet = params
+            .text("wet")
+            .is_some_and(|wet| wet.starts_with(['y', 'Y']))
+            .then(|| Wet4::read(params))
+            .transpose()?;
+        ensure!(
+            !double_quantum || (saturation.is_none() && wet.is_none()),
+            "Native 400-MR DQCOSY does not yet support presaturation or WET"
+        );
+        if wet.is_some() {
+            ensure!(
+                params
+                    .text("c13wet")
+                    .is_none_or(|mode| mode.eq_ignore_ascii_case("n")),
+                "Native 400-MR COSY WET covers the observe channel only"
+            );
+            ensure!(
+                params
+                    .number("tpwrf")
+                    .zip(params.number("tpwrm"))
+                    .is_none_or(|(current, legacy)| current == legacy),
+                "Different tpwrf and tpwrm settings require a verified WET fine-power restore"
+            );
+        }
+        let cpmg = Cpmg::read(params)?;
+        ensure!(
+            cpmg.is_none() || (saturation.is_none() && wet.is_none()),
+            "Native 400-MR COSY preparation with CPMG requires calibrated loop power verification"
+        );
         let preparation = match params.text("sspul") {
             None | Some("n") => None,
             Some("y") if params.text("PFGflg") == Some("y") => Some(Preparation {
@@ -2556,20 +2588,31 @@ impl Cosy {
         } else {
             None
         };
+        let width_seconds = params.number("pw").context("Missing COSY pulse width")? * 1e-6;
+        let multiplier = if double_quantum {
+            1.0
+        } else {
+            bounded("cmult", 0.01, 10.0)?
+        };
+        let second_width = delay_ticks(width_seconds * multiplier);
+        ensure!(
+            (80..=8_000).contains(&second_width),
+            "400-MR COSY second pulse must be 1–100 µs"
+        );
         Ok(Self {
             increments: count as u32,
             start,
             sweep,
-            multiplier: if double_quantum {
-                1.0
-            } else {
-                bounded("cmult", 0.01, 10.0)?
-            },
+            width_seconds,
+            second_width,
             double_quantum,
             phases,
             preparation,
             selection,
-            cpmg: Cpmg::read(params)?,
+            cpmg,
+            saturation,
+            wet,
+            observe_power: params.number("tpwr").context("Missing 400-MR COSY tpwr")?,
         })
     }
 
@@ -2583,8 +2626,8 @@ impl Cosy {
         increment: u32,
         quadrature: bool,
         scan: Scan,
-        pw: f64,
-        second_width: u64,
+        runtime: &Path,
+        patterns: &mut Patterns,
     ) -> Result<Element> {
         let d2 = self.start + f64::from(increment) / self.sweep;
         let tppi = self.tppi(increment);
@@ -2603,7 +2646,15 @@ impl Cosy {
             events.push(pulse(scan.pw, scan.rof1, scan.rof1, PHASE_ZERO));
             events.extend(preparation.gradient.map(Event::Gradient));
         }
-        events.push(Event::Delay(scan.d1));
+        if let Some(saturation) = &self.saturation {
+            // COSY and gCOSY use v4 after TPPI has updated it.
+            saturation.append(&mut events, scan, self.observe_power, 33);
+        } else {
+            events.push(Event::Delay(scan.d1));
+        }
+        if let Some(wet) = &self.wet {
+            wet.append(&mut events, runtime, patterns, self.observe_power)?;
+        }
         let first_after = if self.cpmg.is_some() {
             0
         } else if self.double_quantum {
@@ -2618,7 +2669,7 @@ impl Cosy {
         if self.double_quantum {
             let recovery = delay_ticks(2e-6);
             let evolution = if d2 > 0.0 {
-                d2 - 4.0 * pw / std::f64::consts::PI - 4e-6
+                d2 - 4.0 * self.width_seconds / std::f64::consts::PI - 4e-6
             } else {
                 0.0
             };
@@ -2637,7 +2688,7 @@ impl Cosy {
                 events.extend(selection.encode.map(Event::Gradient));
                 events.push(Event::Delay(selection.settle));
             }
-            events.push(pulse(second_width, scan.rof1, scan.rof2, 31));
+            events.push(pulse(self.second_width, scan.rof1, scan.rof2, 31));
             if let Some(selection) = &self.selection {
                 events.extend(selection.decode.map(Event::Gradient));
                 events.push(Event::Delay(selection.settle));

@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, path::Path};
 mod native;
 #[path = "pattern.rs"]
 mod pattern;
+#[path = "power.rs"]
+mod power;
 #[path = "sequence.rs"]
 mod sequence;
 #[path = "solid_windows.rs"]

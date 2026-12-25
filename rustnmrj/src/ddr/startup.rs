@@ -703,6 +703,22 @@ impl Rf {
         Ok(AUX | 0x600 | attenuation_code(power, self.console_id))
     }
 
+    pub(super) fn upper_coarse_power(&self, power: f64) -> Result<f64> {
+        self.coarse_word(power)?;
+        let programmed = if self.uses_icat() {
+            63.0 - f64::from(icat_attenuation_index(power)) / 2.0
+        } else {
+            power.trunc()
+        };
+        let upper = power.max(programmed);
+        ensure!(
+            upper <= self.max_power,
+            "RF1 coarse power {power} programs {programmed} dB, above the site limit {}",
+            self.max_power
+        );
+        Ok(upper)
+    }
+
     fn initialize(&self, observe: bool, shared: bool, fifo: &mut Fifo) {
         fifo.code
             .extend([TEMPCOMP, self.temperature_compensation, DLOAD, 4, self.fine]);
@@ -781,11 +797,14 @@ fn minimum_power(console_id: ConsoleId) -> f64 {
 
 fn attenuation_code(power: f64, console_id: ConsoleId) -> u32 {
     if console_id.uses_icat() {
-        let index = (630 - (power * 10.0) as i32) / 5;
-        return u32::from(ICAT_ATTENUATION[index as usize]);
+        return u32::from(ICAT_ATTENUATION[icat_attenuation_index(power) as usize]);
     }
     let code = vardds_attenuator(power);
     code & 0xff
+}
+
+fn icat_attenuation_index(power: f64) -> i32 {
+    (630 - (power * 10.0) as i32) / 5
 }
 
 fn vardds_attenuator(power: f64) -> u32 {

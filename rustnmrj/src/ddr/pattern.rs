@@ -41,9 +41,22 @@ struct NamedPattern {
 struct RfPattern {
     words: Vec<u32>,
     states: u32,
+    peak_power_fraction_squared: Option<f64>,
 }
 
 impl Patterns {
+    pub fn rf_peak_power_fraction_squared(
+        &self,
+        channel: usize,
+        playback: Playback,
+    ) -> Result<f64> {
+        self.0[channel]
+            .iter()
+            .find(|entry| entry.id == playback.id)
+            .and_then(|entry| entry.pattern.peak_power_fraction_squared)
+            .context("Missing RF waveform power calibration")
+    }
+
     pub fn playback(
         &mut self,
         channel: usize,
@@ -166,7 +179,11 @@ impl Patterns {
                     name,
                     id: next_id,
                     optimized_decoupling,
-                    pattern: RfPattern { words, states },
+                    pattern: RfPattern {
+                        words,
+                        states,
+                        peak_power_fraction_squared: None,
+                    },
                 });
                 next_id
             },
@@ -434,7 +451,11 @@ impl RfPattern {
                 .context("400-MR DEC waveform exceeds the state limit")?;
         }
         ensure!(states > 0, "400-MR DEC waveform {name} has no states");
-        Ok(Self { words, states })
+        Ok(Self {
+            words,
+            states,
+            peak_power_fraction_squared: None,
+        })
     }
 
     fn load(runtime: &Path, name: &str) -> Result<Self> {
@@ -446,7 +467,9 @@ impl RfPattern {
         let mut words = Vec::new();
         let mut states = 0;
         let mut scale = 1023.0;
+        let mut peak_amplitude_fraction = 0.0_f64;
         let mut last_amplitude = None;
+        let mut latched_amplitude_fraction = 0.0_f64;
         let mut last_phase = None;
         for (index, line) in text.lines().enumerate() {
             let row = line.split('#').next().unwrap_or_default().trim();
@@ -479,13 +502,20 @@ impl RfPattern {
                 where_()
             );
             let repeats = repeats as u32;
+            let amplitude_fraction = amplitude / scale;
             let amplitude_changed = last_amplitude != Some(amplitude);
             let phase_latch = !amplitude_changed || last_phase != Some(phase);
             if amplitude_changed {
                 let bits = ((amplitude * 4095.0 / scale).min(4095.0) * (65535.0 / 4095.0)) as u32;
                 words.push(AMPLITUDE | bits | if phase_latch { 0 } else { LATCH });
                 last_amplitude = Some(amplitude);
+                latched_amplitude_fraction = f64::from(bits) / 65535.0;
             }
+            // A scale header changes the nominal fraction without updating the
+            // waveform's latched amplitude if the next raw amplitude is equal.
+            peak_amplitude_fraction = peak_amplitude_fraction
+                .max(amplitude_fraction)
+                .max(latched_amplitude_fraction);
             if phase_latch {
                 let bits = ((phase.rem_euclid(360.0) * 65536.0 / 360.0 + 0.5) as u32) & 0xffff;
                 words.push(LATCH | PHASE | bits);
@@ -497,6 +527,30 @@ impl RfPattern {
             states += repeats;
         }
         ensure!(states > 0, "400-MR RF waveform {name} has no states");
-        Ok(Self { words, states })
+        Ok(Self {
+            words,
+            states,
+            peak_power_fraction_squared: Some(peak_amplitude_fraction.powi(2)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rf_thermal_fraction_bounds_scale_changes_and_bursts() {
+        let waveform = RfPattern::parse_rf(
+            Path::new("scale.RF"),
+            "scale",
+            "0 4092 0\n0 1023 2\n0 1023 0\n90 1023 100\n180 0 2\n",
+        )
+        .unwrap();
+        assert_eq!(waveform.states, 104);
+        assert_eq!(waveform.peak_power_fraction_squared, Some(1.0));
+        let low =
+            RfPattern::parse_rf(Path::new("low.RF"), "low", "0 511.5 100\n90 0 100\n").unwrap();
+        assert_eq!(low.peak_power_fraction_squared, Some(0.25));
     }
 }

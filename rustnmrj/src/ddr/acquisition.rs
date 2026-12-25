@@ -1903,6 +1903,73 @@ mod tests {
     }
 
     #[test]
+    fn native_cosy_checks_rf1_thermal_accumulation_and_wet_assets() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let globals = fixtures.join("global");
+        let source = fixtures.join("400mr-cosy-sat-floor.par/procpar");
+        for (d1, saturation, nt) in [(1.1, 1.0, 1.0), (0.15, 0.12, 2.0), (0.15, 0.12, 1.0)] {
+            let edits = BTreeMap::from([
+                ("d1".into(), d1),
+                ("satdly".into(), saturation),
+                ("satpwr".into(), 63.0),
+                ("nt".into(), nt),
+            ]);
+            let error = Program::from_mr_site(&source, &fixtures, &globals, &edits, None)
+                .err()
+                .expect("Reject unsafe RF energy before opening DDS");
+            assert!(
+                format!("{error:#}").contains("RF1 thermal energy"),
+                "{error:#}"
+            );
+        }
+        let saved = tempfile::tempdir().unwrap();
+        let site_globals = saved.path().join("global");
+        let mut calibration = fs::read(&globals).unwrap();
+        calibration.extend_from_slice(b"\nmaxattench1 1 1 63 -37 .1 1 1 0 1 64\n1 55.2\n0\n");
+        fs::write(&site_globals, calibration).unwrap();
+        let error = Program::from_dds_site(
+            &fixtures.join("400mr-dd2-gcosy-sat-wet.par/procpar"),
+            &fixtures,
+            &site_globals,
+            &BTreeMap::from([("tpwr".into(), 55.1)]),
+            None,
+            ConsoleId::MrDd2,
+            &BTreeMap::new(),
+        )
+        .err()
+        .expect("Reject an upward iCAT step past the site's configured limit");
+        assert!(
+            format!("{error:#}").contains("programs 55.5 dB"),
+            "{error:#}"
+        );
+
+        let original = fs::read(fixtures.join("400mr-gcosy-wet.par/procpar")).unwrap();
+        let procpar = saved.path().join("procpar");
+        let parameters = crate::fid::apply_scalar_overrides(
+            original,
+            &BTreeMap::new(),
+            Some(("wetshape", "RustNmrjNoSuchWetShape")),
+        )
+        .unwrap();
+        fs::write(&procpar, parameters).unwrap();
+        let error = Program::from_mr_site(&procpar, &fixtures, &globals, &BTreeMap::new(), None)
+            .err()
+            .expect("Reject absent WET waveform before opening DDS");
+        assert!(format!("{error:#}").contains("RustNmrjNoSuchWetShape"));
+
+        Program::from_dds_site(
+            &fixtures.join("400mr-dd2-cosy.par/procpar"),
+            &fixtures,
+            &globals,
+            &BTreeMap::from([("tpwr".into(), -20.0)]),
+            None,
+            ConsoleId::MrDd2,
+            &BTreeMap::new(),
+        )
+        .expect("The existing low-power iCAT COSY profile still compiles");
+    }
+
+    #[test]
     fn ddr_download_and_float_fids_over_rtps() {
         let fixtures = [
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
@@ -2314,6 +2381,17 @@ mod tests {
             ]
         });
         let profiles = [
+            (ConsoleId::Mr, "400-MR", "400mr-cosy-sat-floor.par", 3),
+            (ConsoleId::Mr, "400-MR", "400mr-cosy-sat-offset.par", 3),
+            (ConsoleId::Mr, "400-MR", "400mr-gcosy-wet.par", 3),
+            (ConsoleId::Mr, "400-MR", "400mr-gcosy-sat-wet.par", 3),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-gcosy-sat-wet.par",
+                3,
+            ),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-cosy-sat-wet.par", 3),
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-s2pul.par", 1),
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-cosy.par", 5),
             (ConsoleId::Vnmrs, "VNMRS", "vnmrs-onepul.par", 1),

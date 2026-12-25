@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
+use super::{
+    CLOCK, Element, Event, Patterns, Scan,
+    startup::{Rf, Startup},
+};
+use crate::fid::Parameters;
+use anyhow::{Context, Result, bail, ensure};
+
+struct Alarm {
+    calibration: f64,
+    limit: f64,
+    time_constant: f64,
+}
+
+pub(super) fn check_cosy(
+    params: &Parameters,
+    globals: &Parameters,
+    startup: &Startup,
+    scan: Scan,
+    elements: &[Element],
+    patterns: &Patterns,
+) -> Result<()> {
+    // Defaults and power reference follow nvpsg/Console.cpp and RFController.cpp.
+    let calibrated = |name, default| -> Result<f64> {
+        if globals.values(name).is_none() {
+            return Ok(default);
+        }
+        let value = globals
+            .number(name)
+            .with_context(|| format!("Invalid RF1 thermal parameter {name}"))?;
+        ensure!(value > 0.0, "RF1 thermal parameter {name} must be positive");
+        Ok(value)
+    };
+    let alarm = Alarm {
+        calibration: calibrated("rf1pcal", 2.0)?,
+        limit: calibrated("rf1elimit", 15.0)?,
+        time_constant: calibrated("rf1ptc", 10.0)?,
+    };
+    let base_coarse = params.number("tpwr").context("Missing RF1 coarse power")?;
+    let base_fine = params
+        .number("tpwrf")
+        .or_else(|| params.number("tpwrm"))
+        .unwrap_or(4095.0)
+        / 4095.0;
+    let rf = &startup.channels[0];
+    let initial_power = (rf.upper_coarse_power(base_coarse)?, base_fine);
+    let mut energy = 0.0;
+    let receiver = (startup.receiver.acquire + startup.receiver.alfa) as f64 / CLOCK;
+    for (index, element) in elements.iter().enumerate() {
+        let relaxation = element.events.iter().map(Event::seconds).sum::<f64>() + receiver;
+        let observed = |energy| {
+            alarm
+                .scan_energy(
+                    energy,
+                    &element.events,
+                    receiver,
+                    initial_power,
+                    rf,
+                    patterns,
+                )
+                .with_context(|| format!("Check RF1 heat in COSY FID {}", index + 1))
+        };
+        let first_scan = observed(energy)?;
+        if scan.nt == 1 {
+            energy = first_scan;
+        } else {
+            // Each scan is affine in its entering energy. The first and last
+            // scans therefore bound every intermediate pulse, including when
+            // the thermal steady state is lower than the preceding FID.
+            let exponent = -relaxation / alarm.time_constant;
+            let source = first_scan - energy * exponent.exp();
+            let previous = f64::from(scan.nt - 1) * exponent;
+            let last_start =
+                energy * previous.exp() + source * previous.exp_m1() / exponent.exp_m1();
+            energy = observed(last_start)?;
+        }
+    }
+    Ok(())
+}
+
+impl Alarm {
+    fn cool(&self, energy: f64, seconds: f64) -> f64 {
+        energy * (-seconds / self.time_constant).exp()
+    }
+
+    fn scan_energy(
+        &self,
+        mut energy: f64,
+        events: &[Event],
+        receiver: f64,
+        (mut coarse, mut fine): (f64, f64),
+        rf: &Rf,
+        patterns: &Patterns,
+    ) -> Result<f64> {
+        for event in events {
+            match event {
+                Event::CoarsePower { channel: 0, power } => {
+                    energy = self.cool(energy, event.seconds());
+                    coarse = rf.upper_coarse_power(*power)?;
+                }
+                Event::FinePower(word) => {
+                    // Bound the unrounded request by the upper edge of the
+                    // DAC word that was prepared for the firmware.
+                    fine = f64::from((word + 1).min(65535)) / 65535.0;
+                }
+                Event::Pulse {
+                    channel: 0,
+                    width,
+                    before,
+                    after,
+                    shape,
+                    ..
+                } => {
+                    energy = self.cool(energy, *before as f64 / CLOCK);
+                    let seconds = *width as f64 / CLOCK;
+                    // Use the waveform peak so bursts cannot be hidden by its
+                    // average, even with a fast configured thermal time constant.
+                    let peak_square = shape.map_or(Ok(1.0), |wave| {
+                        patterns.rf_peak_power_fraction_squared(0, wave)
+                    })?;
+                    let power = self.calibration
+                        * 10.0_f64.powf((coarse - 47.0) / 10.0)
+                        * fine.powi(2)
+                        * peak_square;
+                    let integral = if self.time_constant < 1000.0 {
+                        -self.time_constant * (-seconds / self.time_constant).exp_m1()
+                    } else {
+                        seconds
+                    };
+                    energy = self.cool(energy, seconds) + power * integral;
+                    ensure!(
+                        energy <= self.limit,
+                        "RF1 thermal energy {energy:.4} exceeds the site limit {:.4}",
+                        self.limit
+                    );
+                    energy = self.cool(energy, *after as f64 / CLOCK);
+                }
+                Event::Delay(_) | Event::Gradient(_) | Event::CarrierOffset { channel: 0, .. } => {
+                    energy = self.cool(energy, event.seconds());
+                }
+                _ => bail!("COSY preparation requires thermal verification for all RF events"),
+            }
+        }
+        Ok(self.cool(energy, receiver))
+    }
+}
