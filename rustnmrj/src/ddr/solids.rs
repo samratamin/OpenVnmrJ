@@ -574,7 +574,7 @@ impl IndirectAssets {
                 .filter(|name| {
                     matches!(
                         *name,
-                        "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d"
+                        "pisema2d" | "pisematest1" | "pisematest2" | "sammy2d" | "sammymstlk2d"
                     )
                 })
                 .map(|name| pisema::Settings::read(params, name).map(Arc::new))
@@ -859,7 +859,18 @@ impl Onepul {
         } else {
             None
         };
-        let contact = if cross_polarization {
+        let contact = if sequence == Some("sammymstlk2d") {
+            let duration = seconds("tHX", 0.2e-6, 0.05)?;
+            let proton_width = seconds("pwH90", 0.05e-6, 100e-6)?;
+            tx += duration + proton_width;
+            Some(Contact {
+                proton_width: delay_ticks(proton_width),
+                excitation_power: power("aH90")?,
+                proton_power: power("aHhx")?,
+                ticks: delay_ticks(duration / 3.0),
+                ramp: None,
+            })
+        } else if cross_polarization {
             let shape = params.text("shHX").context("Missing 400-MR shHX")?;
             let observe_ramp = match params.text("chHX") {
                 Some("fr") => false,
@@ -960,8 +971,13 @@ impl Onepul {
                 } else {
                     delay_ticks(seconds("pwHtilt", 0.05e-6, 100e-6)?)
                 };
-                tx += maximum + (settings.tilt_count() * tilt) as f64 / super::CLOCK;
-                pisema = Some(pisema::Pisema::new(settings, delay_ticks(evolution), tilt));
+                tx += settings.duty_time(maximum, tilt);
+                pisema = Some(pisema::Pisema::new(
+                    settings,
+                    delay_ticks(evolution),
+                    tilt,
+                    increment == 0 && !quadrature,
+                ));
             } else if let Some(settings) = super_settings {
                 let experiment = super2d::Super::new(settings, evolution, quadrature);
                 let active = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
@@ -1369,7 +1385,10 @@ impl Onepul {
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.toss5.as_ref().map_or(0, toss5::Toss5::ticks)
-            + self.pisema.as_ref().map_or(0, pisema::Pisema::ticks)
+            + self
+                .pisema
+                .as_ref()
+                .map_or(0, |spinlocks| spinlocks.ticks(self))
             + self
                 .idref
                 .as_ref()
@@ -1378,7 +1397,12 @@ impl Onepul {
                 .quadrupolar
                 .as_ref()
                 .map_or(0, qmas::Quadrupolar::ticks)
-            + self.receiver_delay
+            + self
+                .pisema
+                .as_ref()
+                .map_or(self.receiver_delay, |spinlocks| {
+                    spinlocks.receiver_ticks(self)
+                })
             + self.acquisition_delay) as f64
             / super::CLOCK
     }
@@ -1758,7 +1782,7 @@ impl Onepul {
         }
         if let Some(contact) = &self.contact {
             if let Some(pisema) = &self.pisema {
-                pisema.emit(self, contact, &mut fifo, node, receive)?;
+                pisema.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(super2d) = &self.super2d {
                 super2d.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(rfdr) = &self.rfdr {

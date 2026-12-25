@@ -333,3 +333,6 @@ capacity reply and requires the host to retry the query before download.
   observe and proton tilt timing and the original cross-polarization order.
 - SAMMY compares simultaneous magic-sandwich RF waveforms with both
   zero and signed offsets, repeated elements, and the original proton gates.
+- SAMMY MOIST covers the three-step transfer, optional prelock with
+  compensation, zero-delay replay on later array elements, and signed
+  carrier changes or programmed-decoupling interlocks during readout.

@@ -324,6 +324,10 @@ in the new acquisition's parameter copy.
   phase tables and optional CW gating on the opposite channel.
   `sammy2d` preserves the paired magic-sandwich spinlocks, including
   phase offsets, proton gate windows, and the saved repeat counts.
+  `sammymstlk2d` also preserves three-step MOIST transfer, optional proton
+  prelock and compensation, and acquisition carrier restoration. Later
+  elements retain the original compiler’s zero-duration SAMMY interval
+  when it reuses a generated waveform.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.
