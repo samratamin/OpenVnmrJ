@@ -582,6 +582,9 @@ impl Sequence {
                 | "rotorsynctest",
             ) => Ok(Self::Onepul),
             Some(name) if solids::is_gradient_experiment(name) => Ok(Self::Onepul),
+            Some(name) if solids::is_carbon_transfer(name) => {
+                Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
+            }
             Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
                 None,

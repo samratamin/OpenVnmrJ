@@ -76,6 +76,13 @@ mod saturation;
 mod toss;
 #[path = "solids/toss5.rs"]
 mod toss5;
+#[path = "solids/transfers.rs"]
+mod transfers;
+
+pub(super) fn is_carbon_transfer(name: &str) -> bool {
+    transfers::NAMES.contains(&name)
+}
+
 #[path = "solids/wise.rs"]
 mod wise;
 use ramp::Ramp;
@@ -204,6 +211,16 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aHmix",
     "tXmix",
     "tHmix",
+    "taua",
+    "taub",
+    "tZF",
+    "ipap",
+    "aHmixspinal",
+    "pwHmixspinal",
+    "phHmixspinal",
+    "aHmixtppm",
+    "pwHmixtppm",
+    "phHmixtppm",
     "aXtppm",
     "pwXtppm",
     "phXtppm",
@@ -258,6 +275,7 @@ pub(super) struct Onepul {
     lg_tilt: Option<u64>,
     lg_evolution: Option<lgcp::Evolution>,
     gradient: Option<gradients::Experiment>,
+    transfer: Option<transfers::Transfer>,
 }
 
 enum AcquisitionDecoupling {
@@ -467,12 +485,14 @@ impl Onepul {
         let d1 = bounded("d1", 0.0, 600.0)?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
         let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
+        let transfer_name = sequence.filter(|name| is_carbon_transfer(name));
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
         } else if quadrupolar_sequence
             || cpmg_sequence
             || sequence == Some("spsmall")
             || gradient_name.is_some()
+            || transfer_name.is_some()
         {
             qmas::decoupling(params)?
         } else if sequence == Some("tancpxfslg") {
@@ -482,32 +502,33 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = matches!(
-            sequence,
-            Some(
-                "tancpx"
-                    | "tancpxcpm"
-                    | "cpcpmg1d"
-                    | "tancpechocpmg1d"
-                    | "tancpxecho"
-                    | "lgcp"
-                    | "tancpxhahnecho"
-                    | "wisetancp2d"
-                    | "wiselgcp2d"
-                    | "hetcortancp2d"
-                    | "hetcorlgcp2d"
-                    | "cpinad2d"
-                    | "tancpxt1"
-                    | "tancpht1"
-                    | "tancpxt1rho"
-                    | "tancpht1rho"
-                    | "tancpxfslg"
-                    | "tancpxflip"
-                    | "tancpxedit"
-                    | "tancpxtoss"
-                    | "tancpxtoss5"
-            )
-        );
+        let cross_polarization = transfer_name.is_some()
+            || matches!(
+                sequence,
+                Some(
+                    "tancpx"
+                        | "tancpxcpm"
+                        | "cpcpmg1d"
+                        | "tancpechocpmg1d"
+                        | "tancpxecho"
+                        | "lgcp"
+                        | "tancpxhahnecho"
+                        | "wisetancp2d"
+                        | "wiselgcp2d"
+                        | "hetcortancp2d"
+                        | "hetcorlgcp2d"
+                        | "cpinad2d"
+                        | "tancpxt1"
+                        | "tancpht1"
+                        | "tancpxt1rho"
+                        | "tancpht1rho"
+                        | "tancpxfslg"
+                        | "tancpxflip"
+                        | "tancpxedit"
+                        | "tancpxtoss"
+                        | "tancpxtoss5"
+                )
+            );
         let contact_trigger = sequence == Some("tancpxhahnecho");
         let quadrupole_echo = sequence == Some("ssecho1d");
         let (observe_power, observe_width) = if cross_polarization {
@@ -676,10 +697,22 @@ impl Onepul {
         let mut hetcor = None;
         let mut inad = None;
         let mut lg_evolution = None;
+        let mut transfer = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(fslg) = fslg {
+            if let Some(name) = transfer_name {
+                let (experiment, active) = transfers::Transfer::read(
+                    params,
+                    name,
+                    evolution,
+                    maximum,
+                    quadrature,
+                    &decoupling,
+                )?;
+                tx += active;
+                transfer = Some(experiment);
+            } else if let Some(fslg) = fslg {
                 let tilt = seconds("pwHtilt", 0.05e-6, 100e-6)?;
                 let (evolution, refocused) = if sequence == Some("hetcorlgcp2d") {
                     let carbon = seconds("pwX90", 0.05e-6, 50e-6)?;
@@ -962,6 +995,7 @@ impl Onepul {
             lg_tilt,
             lg_evolution,
             gradient,
+            transfer,
         })
     }
 
@@ -1001,6 +1035,7 @@ impl Onepul {
         (self.d1
             + trigger_time
             + self.observe_width
+            + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1074,6 +1109,13 @@ impl Onepul {
     }
 
     pub fn pattern(&self) -> Option<Record> {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| !transfer.uses_acquisition_pattern())
+        {
+            return None;
+        }
         let id = self.decoupler_pattern_id();
         match &self.decoupling {
             AcquisitionDecoupling::PhaseModulated(decoupler) => Some(decoupler.record(id)),
@@ -1119,6 +1161,20 @@ impl Onepul {
             records.push(ramp.record(self.contact_pattern_id()));
         }
         if node == "rf2"
+            && let Some(transfer) = &self.transfer
+        {
+            records.extend(
+                transfer.mix_pattern(
+                    self.contact_pattern_id()
+                        + u32::from(
+                            self.contact
+                                .as_ref()
+                                .is_some_and(|contact| contact.ramp.is_some()),
+                        ),
+                ),
+            );
+        }
+        if node == "rf2"
             && let Some(inad) = &self.inad
         {
             records.push(inad.decoupling.record(self.decoupler_pattern_id() - 1));
@@ -1146,7 +1202,11 @@ impl Onepul {
             + u32::from(
                 self.hetcor.is_some()
                     || self.inad.is_some()
-                    || self.wise.as_ref().is_some_and(wise::Wise::has_program),
+                    || self.wise.as_ref().is_some_and(wise::Wise::has_program)
+                    || self
+                        .transfer
+                        .as_ref()
+                        .is_some_and(transfers::Transfer::reserves_mix_pattern),
             )
     }
 
@@ -1156,7 +1216,8 @@ impl Onepul {
                 && self.diagnostic.is_none()
                 && self.lg_tilt.is_none()
                 && self.lg_evolution.is_none()
-                && self.gradient.is_none(),
+                && self.gradient.is_none()
+                && self.transfer.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1319,7 +1380,26 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(tilt) = self.lg_tilt {
+            if let Some(transfer) = &self.transfer {
+                let phase = transfer.prepare(self, &mut fifo, node, contact);
+                self.contact_window(&mut fifo, node, contact, phase);
+                transfer.emit(self, &mut fifo, node);
+                match node {
+                    "rf1" => self.observe_acquire(&mut fifo),
+                    "rf2" => fifo.pending.push(0x0802_8028),
+                    "lock1" => {}
+                    "ddr1" => {
+                        fifo.delay(self.receiver_delay);
+                        fifo.flush();
+                        receive(&mut fifo)?;
+                    }
+                    _ => {
+                        fifo.delay(self.receiver_delay);
+                        fifo.delay(self.acquisition_delay);
+                        fifo.delay(self.acquisition);
+                    }
+                }
+            } else if let Some(tilt) = self.lg_tilt {
                 lgcp::emit(self, contact, tilt, &mut fifo, node, receive)?;
             } else if let Some(toss) = &self.toss5 {
                 toss.prepare(self, &mut fifo, node, contact);
@@ -1497,14 +1577,13 @@ impl Onepul {
         self.finish_contact(fifo, node, contact, [1, 2], receive)
     }
 
-    fn finish_contact(
+    fn contact_window(
         &self,
         fifo: &mut Fifo,
         node: &str,
         contact: &Contact,
         [observe_table, proton_table]: [u32; 2],
-        receive: impl FnOnce(&mut Fifo) -> Result<()>,
-    ) -> Result<()> {
+    ) {
         match node {
             "rf1" => {
                 if self.contact_trigger {
@@ -1529,6 +1608,17 @@ impl Onepul {
             "lock1" => {}
             _ => fifo.delay(contact.ticks),
         }
+    }
+
+    fn finish_contact(
+        &self,
+        fifo: &mut Fifo,
+        node: &str,
+        contact: &Contact,
+        [observe_table, proton_table]: [u32; 2],
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<()> {
+        self.contact_window(fifo, node, contact, [observe_table, proton_table]);
         if let Some(inad) = &self.inad {
             inad.play(self, fifo, node, self.decoupler_pattern_id() - 1);
         }

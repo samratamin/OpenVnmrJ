@@ -258,3 +258,8 @@ capacity reply and requires the host to retry the query before download.
 - The four `400mr-hostdseq` cases use the saved TPPM, SPINAL, CW, and off
   settings through the custom C PSG API and explicitly open and close the
   receiver. Controller records, FID collection, and abort are compared.
+- The CP-RAD cases compare rotor-quantized mixing, ramped contact, and a
+  zero first evolution delay. The three J-MAS cases verify both IPAP
+  settings, constant-time refocusing, and the change from mixing to
+  acquisition decoupling. Each case collects and processes six FIDs, and
+  the abort cases retain the first complete FID.

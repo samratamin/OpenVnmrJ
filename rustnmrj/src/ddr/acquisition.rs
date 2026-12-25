@@ -109,6 +109,11 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-tancp2drad.par", 6),
+    ("400mr-tancp2drad-ramp.par", 6),
+    ("400mr-jmascaco2d.par", 6),
+    ("400mr-jmascacoipap2d.par", 6),
+    ("400mr-jmascacoipap2d-ap.par", 6),
     ("400mr-grad_rec.par", 1),
     ("400mr-grad_rec-off.par", 1),
     ("400mr-grad_profile.par", 1),

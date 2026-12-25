@@ -274,6 +274,10 @@ in the new acquisition's parameter copy.
   wideline evolution, States phase pairing, the saved proton mixing delay
   and carbon CP readout with TPPM or SPINAL. `wiselgcp2d` adds the saved
   carbon decoupling during F1 and the proton tilt before the offset contact.
+  `tancp2drad` uses the saved rotor rate to quantize the RAD mixing
+  interval. `jmascaco2d` and `jmascacoipap2d` use the saved constant-time
+  refocusing and the two decoupling settings, including the anti-phase
+  variant that carries mixing decoupling into acquisition.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

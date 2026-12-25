@@ -1296,6 +1296,25 @@ mod tests {
             ),
             ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
             ("400mr-lgcp.par", "pwHtilt", 101.0, "solids pwHtilt"),
+            ("400mr-tancp2drad.par", "srate", 400.0, "srate=400"),
+            (
+                "400mr-jmascaco2d.par",
+                "taua",
+                10.0,
+                "ni exceeds the saved first refocusing delay",
+            ),
+            (
+                "400mr-jmascaco2d.par",
+                "aHmixspinal",
+                4096.0,
+                "aHmixspinal=4096",
+            ),
+            (
+                "400mr-jmascacoipap2d-ap.par",
+                "aHmixtppm",
+                0.0,
+                "matching mixing and acquisition gate modes",
+            ),
             (
                 "400mr-grad_profile.par",
                 "sw",
