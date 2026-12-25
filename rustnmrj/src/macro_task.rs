@@ -354,6 +354,14 @@ impl App {
                     Vec::new()
                 }));
             }
+            "rtv" => {
+                return crate::archive::read_values(
+                    self.current_procpar().as_deref(),
+                    args,
+                    wanted,
+                )
+                .map(Some);
+            }
             "select" => {
                 let index = one()?.real()?;
                 let view = self.loaded.as_ref().context("Open an experiment first")?;

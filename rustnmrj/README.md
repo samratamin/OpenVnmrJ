@@ -59,6 +59,10 @@ Use the usual spelling for the native commands currently available:
 - `svp('path')` or **File → Save Parameters As…** saves the current settings
   and experiment text to a reusable `.par`. Open it with `rtp('path')`.
   The same overwrite options apply, and RustNMRJ macros can request the saved path.
+- `rtv('path','name'):$value` reads a saved parameter without opening or
+  changing the current experiment. Append a one-based index after a parameter
+  name to read an array element. Use `rtv('path','noabort','name'):$value`
+  to leave the return variable untouched when the archive or value is missing.
 - `df` displays the FID.
 - `ft` processes the selected trace. `wft` supports exponential
   and Gaussian weighting and reports weighting functions that are still

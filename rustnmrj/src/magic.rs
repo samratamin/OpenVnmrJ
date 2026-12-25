@@ -551,7 +551,8 @@ impl<H: Host> Machine<'_, H> {
                     None => self.macro_call(name, &values)?,
                 };
                 ensure!(
-                    returns.len() <= output.len(),
+                    returns.len() <= output.len()
+                        || (name == "rtv" && output.is_empty() && returns.len() == 1),
                     "{name} produced {} values for {} destinations",
                     output.len(),
                     returns.len()
@@ -792,13 +793,42 @@ mod tests {
             self.parameters.insert(name.to_owned(), value);
             Ok(())
         }
-        fn call(&mut self, name: &str, args: &[Value], _: usize) -> Result<Option<Vec<Value>>> {
+        fn call(
+            &mut self,
+            name: &str,
+            args: &[Value],
+            wanted: usize,
+        ) -> Result<Option<Vec<Value>>> {
+            if name == "rtv" {
+                return crate::archive::read_values(None, args, wanted).map(Some);
+            }
             if name != "echo" {
                 return Ok(None);
             }
             self.outputs.extend(args.iter().map(Value::display));
             Ok(Some(Vec::new()))
         }
+    }
+
+    #[test]
+    fn rtv_noabort_keeps_a_macro_variable_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("reference.par");
+        fs::create_dir(&archive).unwrap();
+        fs::write(
+            archive.join("procpar"),
+            "phase 7 1 8 0 1 3 1 0 1 64\n2 1 2\n0\n",
+        )
+        .unwrap();
+        let mut host = TestHost::default();
+        let command = format!(
+            "$phase=10 rtv('{0}','phase',2):$phase \
+             rtv('{0}','noabort','missing'):$phase echo($phase) \
+             rtv('{0}/missing.par','noabort','phase'):$phase echo($phase)",
+            archive.display()
+        );
+        run(&command, &[], &mut host).unwrap();
+        assert_eq!(host.outputs, ["2", "2"]);
     }
 
     #[test]

@@ -187,6 +187,95 @@ pub(crate) fn destination(path: &Path, kind: Kind) -> Result<PathBuf> {
     Ok(parent.join(basename))
 }
 
+pub(crate) fn read_values(
+    current: Option<&Path>,
+    arguments: &[Value],
+    wanted: usize,
+) -> Result<Vec<Value>> {
+    let Some((name, mut keys)) = arguments.split_first() else {
+        anyhow::bail!("Use rtv('archive','parameter'):$value");
+    };
+    ensure!(!keys.is_empty(), "Provide a parameter name to rtv");
+    ensure!(
+        wanted != 0,
+        "Use rtv return variables to read saved parameters"
+    );
+    let noabort = wanted == 1 && matches!(&keys[0], Value::Text(option) if option == "noabort");
+    if noabort {
+        keys = &keys[1..];
+        ensure!(
+            matches!(keys, [Value::Text(_)] | [Value::Text(_), Value::Real(_)]),
+            "Specify one parameter and an optional index with rtv's noabort option"
+        );
+    }
+    let name = name.text()?;
+    ensure!(!name.is_empty(), "Provide a VNMR parameter archive path");
+    let path = Path::new(name);
+    let local_path = current
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|_| path.is_relative())
+        .map(|directory| directory.join(path));
+    let candidates = std::iter::once(path.to_path_buf())
+        .chain(local_path)
+        .flat_map(|path| {
+            let suffixed = ["par", "fid", "vfs"]
+                .into_iter()
+                .filter(|_| path.extension().is_none())
+                .map(|extension| path.with_extension(extension))
+                .collect::<Vec<_>>();
+            std::iter::once(path).chain(suffixed)
+        });
+    let mut archive = None;
+    for candidate in candidates {
+        if candidate.try_exists()? {
+            archive = Some(candidate);
+            break;
+        }
+    }
+    let Some(archive) = archive else {
+        ensure!(noabort, "VNMR archive {} does not exist", path.display());
+        return Ok(Vec::new());
+    };
+    let procpar = if archive.is_dir() {
+        archive.join("procpar")
+    } else {
+        archive
+    };
+    let params = crate::fid::Parameters::open(&procpar)?;
+    let mut values = Vec::with_capacity(wanted);
+    while !keys.is_empty() && values.len() < wanted {
+        let key = keys[0].text()?;
+        keys = &keys[1..];
+        let index = if let Some(Value::Real(index)) = keys.first() {
+            ensure!(index.is_finite(), "Use a finite rtv parameter index");
+            let index = (*index as usize).max(1);
+            keys = &keys[1..];
+            index
+        } else {
+            1
+        };
+        let Some(items) = params.values(key) else {
+            ensure!(noabort, "No {key} in {}", procpar.display());
+            return Ok(Vec::new());
+        };
+        let value = items
+            .get(index - 1)
+            .with_context(|| format!("No {key}[{index}] in {}", procpar.display()))?;
+        let value = if params.is_string(key) {
+            Value::Text(value.clone())
+        } else {
+            let value: f64 = value
+                .parse()
+                .with_context(|| format!("Invalid numeric parameter {key}"))?;
+            ensure!(value.is_finite(), "Non-finite saved parameter {key}");
+            Value::Real(value)
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+
 fn copy_file(source: &Path, destination: &Path) -> Result<()> {
     fs::copy(source, destination).with_context(|| format!("Copy {}", source.display()))?;
     File::open(destination)?.sync_all()?;
@@ -387,6 +476,49 @@ mod tests {
                     &active
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn rtv_reads_typed_and_indexed_values_from_saved_parameters() {
+        let root = tempfile::tempdir().unwrap();
+        let data = source(root.path());
+        let current = data.directory.join("procpar");
+        let text = |value: &str| Value::Text(value.to_owned());
+        let values = read_values(
+            Some(&current),
+            &[
+                text("experiment"),
+                text("phase"),
+                Value::Real(2.0),
+                text("proc1"),
+            ],
+            2,
+        )
+        .unwrap();
+        assert_eq!(values, [Value::Real(2.0), text("ft")]);
+        let values = read_values(
+            None,
+            &[
+                text(current.to_str().unwrap()),
+                text("noabort"),
+                text("absent"),
+            ],
+            1,
+        )
+        .unwrap();
+        assert!(values.is_empty());
+        assert!(
+            read_values(
+                None,
+                &[
+                    text(current.to_str().unwrap()),
+                    text("phase"),
+                    Value::Real(7.0)
+                ],
+                1,
+            )
+            .is_err()
         );
     }
 
