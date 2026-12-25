@@ -2865,64 +2865,69 @@ mod tests {
                 )
                 .unwrap()
             });
-            let simulator = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
-            let qos = reliable();
-            let listener = simulator.status_listener();
-            let pub_ = simulator.create_publisher(&qos).unwrap();
-            let sub = simulator.create_subscriber(&qos).unwrap();
-            let key_topic = |name: String, ty: &str| {
-                simulator
-                    .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
-                    .unwrap()
-            };
-            let mut downloads: Vec<Reader<CodeDownload>> = nodes
-                .iter()
-                .map(|node| {
-                    sub.create_datareader_cdr(
-                        &key_topic(format!("h/{node}/dwnld/strm"), "Codes_Downld"),
+            let (done, stop) = mpsc::channel();
+            let (start_peer, wait_for_start) = mpsc::channel();
+            let delayed_peer = profile.is_some() && fixture_name.contains("-host");
+            let peer = thread::spawn(move || {
+                wait_for_start.recv_timeout(scenario_timeout).unwrap();
+                let simulator = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
+                let qos = reliable();
+                let listener = simulator.status_listener();
+                let pub_ = simulator.create_publisher(&qos).unwrap();
+                let sub = simulator.create_subscriber(&qos).unwrap();
+                let key_topic = |name: String, ty: &str| {
+                    simulator
+                        .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
+                        .unwrap()
+                };
+                let mut downloads: Vec<Reader<CodeDownload>> = nodes
+                    .iter()
+                    .map(|node| {
+                        sub.create_datareader_cdr(
+                            &key_topic(format!("h/{node}/dwnld/strm"), "Codes_Downld"),
+                            None,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let replies = pub_
+                    .create_datawriter_cdr(
+                        &key_topic("cntlr/dwnld/reply".into(), "Codes_Downld"),
                         None,
                     )
-                    .unwrap()
-                })
-                .collect();
-            let replies = pub_
-                .create_datawriter_cdr(&key_topic("cntlr/dwnld/reply".into(), "Codes_Downld"), None)
-                .unwrap();
-            let data = pub_
-                .create_datawriter_cdr(&key_topic("upload/strm".into(), "Data_Upload"), None)
-                .unwrap();
-            let mut uplink = sub
-                .create_datareader_cdr::<DataUpload>(
-                    &key_topic("h/ddr1/upload/reply".into(), "Data_Upload"),
-                    None,
-                )
-                .unwrap();
-            let command_topic = simulator
-                .create_topic(
-                    "h/master/cmdstrm".into(),
-                    "Monitor_Cmd".into(),
-                    &qos,
-                    TopicKind::NoKey,
-                )
-                .unwrap();
-            let status_qos = super::super::best_effort();
-            let status_topic = simulator
-                .create_topic(
-                    "master/h/constat".into(),
-                    "Console_Stat".into(),
-                    &status_qos,
-                    TopicKind::NoKey,
-                )
-                .unwrap();
-            let mut commands = sub
-                .create_datareader_no_key_cdr::<MonitorCommand>(&command_topic, None)
-                .unwrap();
-            let statuses = pub_
-                .create_datawriter_no_key_cdr::<wire::ConsoleStatus>(&status_topic, None)
-                .unwrap();
-            let (done, stop) = mpsc::channel();
-            let peer = thread::spawn(move || {
-                let _simulator = simulator;
+                    .unwrap();
+                let data = pub_
+                    .create_datawriter_cdr(&key_topic("upload/strm".into(), "Data_Upload"), None)
+                    .unwrap();
+                let mut uplink = sub
+                    .create_datareader_cdr::<DataUpload>(
+                        &key_topic("h/ddr1/upload/reply".into(), "Data_Upload"),
+                        None,
+                    )
+                    .unwrap();
+                let command_topic = simulator
+                    .create_topic(
+                        "h/master/cmdstrm".into(),
+                        "Monitor_Cmd".into(),
+                        &qos,
+                        TopicKind::NoKey,
+                    )
+                    .unwrap();
+                let status_qos = super::super::best_effort();
+                let status_topic = simulator
+                    .create_topic(
+                        "master/h/constat".into(),
+                        "Console_Stat".into(),
+                        &status_qos,
+                        TopicKind::NoKey,
+                    )
+                    .unwrap();
+                let mut commands = sub
+                    .create_datareader_no_key_cdr::<MonitorCommand>(&command_topic, None)
+                    .unwrap();
+                let statuses = pub_
+                    .create_datawriter_no_key_cdr::<wire::ConsoleStatus>(&status_topic, None)
+                    .unwrap();
                 let mut complete = BTreeSet::new();
                 let mut recipients = BTreeSet::new();
                 let mut chunks = BTreeMap::<(String, String), Vec<u8>>::new();
@@ -3190,6 +3195,9 @@ mod tests {
                     request_abort.store(true, Ordering::Release);
                 }
             };
+            if !delayed_peer {
+                start_peer.send(()).unwrap();
+            }
             let result = if let Some(program) = &custom {
                 Acquisition {
                     program,
@@ -3288,6 +3296,11 @@ mod tests {
                     match job.progress.recv_timeout(scenario_timeout).unwrap() {
                         Event::Complete(result) => break result,
                         Event::Progress(text) => {
+                            if delayed_peer && text.starts_with("Discovering ") {
+                                // Start the loopback peer after the external build. On a
+                                // workstation the console has independent RTPS sockets.
+                                start_peer.send(()).unwrap();
+                            }
                             if should_abort(&text) {
                                 assert!(job.abort());
                             }
