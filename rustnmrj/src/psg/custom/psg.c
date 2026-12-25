@@ -741,12 +741,23 @@ static int mpseq_channel(const MPSEQ *seq)
     return 0;
 }
 
+static const char *mpseq_waveform(const MPSEQ *seq, char *name)
+{
+    if (!seq->plain)
+        return seq->seqName;
+    strcpy(name, seq->seqName);
+    strcpy(name + strlen(name), ".plain");
+    return name;
+}
+
 MPSEQ update_mpseq(MPSEQ seq, int supercycle, double phase, double remainder, int record)
 {
     if (record < 0 || record > 255)
         psg_abort("400-MR multipulse record index is outside 0–255");
     double info[3];
-    psg_coherent_train_info(seq.seqName, seq.nelem, supercycle, phase, remainder, info);
+    char waveform[24];
+    psg_coherent_train_info(mpseq_waveform(&seq, waveform), seq.nelem, supercycle,
+                            phase, remainder, info);
     seq.t = info[0];
     seq.telem = seq.nelem > 0 ? seq.t / seq.nelem : 0.0;
     seq.phAccum = info[1];
@@ -761,7 +772,7 @@ MPSEQ update_mpseq(MPSEQ seq, int supercycle, double phase, double remainder, in
 }
 
 static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, double phase,
-                         double remainder, int record, int calculate)
+                         double remainder, int record, int calculate, int plain)
 {
     int length = (int)strlen(suffix);
     if (strlen(name) != (unsigned)(length + 1) ||
@@ -785,6 +796,7 @@ static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, do
     MPSEQ seq = {0};
     strcpy(seq.seqName, name);
     seq.nelem = (int)count;
+    seq.plain = plain;
     seq.n90 = !strcmp(suffix, "sam") ? 8 : 16;
     seq.a = getval(amplitude);
     seq.nRec = record;
@@ -805,37 +817,49 @@ static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, do
 MPSEQ getlg(const char *name, int supercycle, double phase, double remainder,
             int record, int calculate)
 {
-    return read_mpseq(name, "lg", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "lg", supercycle, phase, remainder, record, calculate, 0);
 }
 
 MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate)
 {
-    return read_mpseq(name, "pul", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "pul", supercycle, phase, remainder, record, calculate, 0);
 }
 
 MPSEQ getfslg(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate)
 {
-    return read_mpseq(name, "fslg", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "fslg", supercycle, phase, remainder, record, calculate, 0);
+}
+
+MPSEQ getpmlg(const char *name, int supercycle, double phase, double remainder,
+              int record, int calculate)
+{
+    return read_mpseq(name, "pmlg", supercycle, phase, remainder, record, calculate, 1);
+}
+
+MPSEQ getdumbo(const char *name, int supercycle, double phase, double remainder,
+               int record, int calculate)
+{
+    return read_mpseq(name, "dumbo", supercycle, phase, remainder, record, calculate, 1);
 }
 
 MPSEQ getpmlgxmx(const char *name, int supercycle, double phase, double remainder,
                  int record, int calculate)
 {
-    return read_mpseq(name, "pmlg", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "pmlg", supercycle, phase, remainder, record, calculate, 0);
 }
 
 MPSEQ getdumboxmx(const char *name, int supercycle, double phase, double remainder,
                  int record, int calculate)
 {
-    return read_mpseq(name, "dumbo", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "dumbo", supercycle, phase, remainder, record, calculate, 0);
 }
 
 MPSEQ getsamn(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate)
 {
-    return read_mpseq(name, "sam", supercycle, phase, remainder, record, calculate);
+    return read_mpseq(name, "sam", supercycle, phase, remainder, record, calculate, 0);
 }
 
 void _mpseqon(MPSEQ seq, codeint phase)
@@ -856,9 +880,11 @@ void _mpseqon(MPSEQ seq, codeint phase)
         psg_homonuclear_start(channel, seq.homonuclear, seq.nRec);
     else if (!seq.calc)
         psg_abort("400-MR multipulse waveform must be calculated before playback");
-    else if (seq.t > 0.0)
-        psg_coherent_train_start(channel, seq.seqName, seq.nRec, seq.nelem,
+    else if (seq.t > 0.0) {
+        char waveform[24];
+        psg_coherent_train_start(channel, mpseq_waveform(&seq, waveform), seq.nRec, seq.nelem,
                                  seq.initial_supercycle, seq.initial_phase, seq.initial_remainder);
+    }
 }
 
 void _mpseqoff(MPSEQ seq)

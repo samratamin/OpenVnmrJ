@@ -223,6 +223,8 @@ in the new acquisition's parameter copy.
   phase-coherent multipulse trains for either calibrated RF channel.
   `getlg` and `getpul` generate the original phase-coherent Lee–Goldburg
   and single-pulse waveform modules.
+  `getpmlg` and `getdumbo` preserve the original single-supercycle
+  variants and the plain DUMBO timing grid.
   `update_mpseq` preserves the requested repeat count, phase, and supercycle.
   `getpulse` and `update_shape` generate constant-amplitude offset pulses
   and carry phase between waveform segments.

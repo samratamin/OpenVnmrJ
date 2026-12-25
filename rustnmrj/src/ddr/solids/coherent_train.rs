@@ -54,7 +54,8 @@ impl Wave {
 
 impl Train {
     pub(in crate::ddr) fn named(params: &Parameters, name: &str) -> Result<Self> {
-        let (method, axis) = match name {
+        let plain = name.strip_suffix(".plain");
+        let (method, axis) = match plain.unwrap_or(name) {
             "lgH" => (Method::LeeGoldburg, "H"),
             "lgX" => (Method::LeeGoldburg, "X"),
             "pulH" => (Method::SinglePulse, "H"),
@@ -69,7 +70,11 @@ impl Train {
             "samX" => (Method::Sam, "X"),
             _ => anyhow::bail!("Unsupported 400-MR multipulse waveform {name}"),
         };
-        Self::read(params, method, axis)
+        ensure!(
+            plain.is_none() || matches!(method, Method::Pmlg | Method::Dumbo),
+            "The plain 400-MR waveform variant is only used for PMLG and DUMBO"
+        );
+        Self::read_mode(params, method, axis, plain.is_some())
     }
 
     pub(in crate::ddr) fn supercycle(&self) -> u32 {
@@ -77,6 +82,10 @@ impl Train {
     }
 
     pub(super) fn read(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
+        Self::read_mode(params, method, axis, false)
+    }
+
+    fn read_mode(params: &Parameters, method: Method, axis: &str, plain: bool) -> Result<Self> {
         let suffix = match method {
             Method::LeeGoldburg => "lg",
             Method::SinglePulse => "pul",
@@ -135,7 +144,7 @@ impl Train {
             }
             Method::Pmlg => {
                 nominal_cycle *= 2.0;
-                supercycle = 2;
+                supercycle = if plain { 1 } else { 2 };
                 let count = number("q", -128.0, 128.0)?;
                 ensure!(
                     count != 0.0 && count.fract() == 0.0,
@@ -168,10 +177,14 @@ impl Train {
                 )
             }
             Method::Dumbo => {
-                supercycle = 2;
+                supercycle = if plain { 1 } else { 2 };
                 let phase = number("ph", -360.0, 360.0)?;
                 let length = multipulse::DUMBO.len();
-                let width = length as f64 * f64::from(states(width / length as f64)) * STEP;
+                let width = if plain {
+                    f64::from(states(width)) * STEP
+                } else {
+                    length as f64 * f64::from(states(width / length as f64)) * STEP
+                };
                 Shape::Phase(
                     multipulse::DUMBO
                         .iter()

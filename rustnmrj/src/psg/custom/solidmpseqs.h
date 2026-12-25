@@ -15,7 +15,7 @@ typedef struct {
     double telem;
     int nelem;
     int n90;
-    int calc, nRec, iSuper, initial_supercycle, homonuclear;
+    int calc, nRec, iSuper, initial_supercycle, homonuclear, plain;
     double phAccum, phInt, initial_phase, initial_remainder;
 } MPSEQ;
 
@@ -25,6 +25,10 @@ MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate);
 MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
              double remainder, int record, int calculate);
+MPSEQ getpmlg(const char *name, int supercycle, double phase, double remainder,
+              int record, int calculate);
+MPSEQ getdumbo(const char *name, int supercycle, double phase, double remainder,
+               int record, int calculate);
 MPSEQ getpmlgxmx(const char *name, int supercycle, double phase, double remainder,
                  int record, int calculate);
 MPSEQ getdumboxmx(const char *name, int supercycle, double phase, double remainder,

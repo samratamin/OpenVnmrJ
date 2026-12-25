@@ -1816,7 +1816,21 @@ mod tests {
                         "400mr-hostoffsetmodules-static.par",
                     ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostplaintrains.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostplaintrains-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostplaintrains.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostplaintrains-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostineptdec.par"),
                     (
@@ -1957,6 +1971,8 @@ mod tests {
                             | "400mr-hosthmqc.par"
                             | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
+                            | "400mr-hostplaintrains.par"
+                            | "400mr-hostplaintrains-static.par"
                             | "400mr-hostmpseq-static.par"
                             | "400mr-hostoffset.par"
                             | "400mr-hostoffsetmodules.par"
@@ -2029,6 +2045,8 @@ mod tests {
                     | "400mr-hosthmqc-states.par"
                     | "400mr-hostinept-refocused.par"
                     | "400mr-hostmpseq.par"
+                    | "400mr-hostplaintrains.par"
+                    | "400mr-hostplaintrains-static.par"
                     | "400mr-hostmpseq-static.par"
                     | "400mr-hostoffset.par"
                     | "400mr-hostoffsetmodules.par"
