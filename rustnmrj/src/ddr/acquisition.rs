@@ -197,6 +197,7 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-pboxonepul.par", 1),
     ("400mr-pboxonepul-off.par", 1),
     ("400mr-pboxonepul-cw.par", 1),
+    ("400mr-pboxonepul-array.par", 3),
     ("400mr-br24q.par", 1),
     ("400mr-mrev8q.par", 1),
     ("400mr-swwhh4.par", 1),

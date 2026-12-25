@@ -496,7 +496,7 @@ compiles the native input offline for the two-channel VARDDS and single
 DDR receiver 400-MR configuration. This profile has original NVPSG
 reference fixtures for 142 of the 162 stock Solidspack sequence names.
 `pboxonepul` follows the original two-transmitter path and generates its
-r-SNOB waveforms from saved settings. Its original third-channel branch
+r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
 needs an RF3 profile.
 The remaining 20 sequences require RF3. Three also support acquisition
 on two receivers (`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`).

@@ -51,7 +51,7 @@ pub(super) enum Sequence {
     Gdqc(Gdqc),
     JResolved(JResolved),
     Onepul,
-    PboxOnepul(solids::PboxOnepul),
+    PboxOnepul(Vec<solids::PboxOnepul>),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery {
         delays: Vec<f64>,
@@ -612,7 +612,7 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
-            Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read(params)?)),
+            Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read_elements(params)?)),
             Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
             Some("COSY" | "cosy") => Ok(Self::Cosy(Cosy::read(params, false, false)?)),
@@ -809,6 +809,7 @@ impl Sequence {
             Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
+            Self::PboxOnepul(elements) => elements.len() as u32,
             _ => 1,
         };
         increments * self.phases()
@@ -832,7 +833,10 @@ impl Sequence {
     }
 
     pub fn sets_indirect_counter(&self) -> bool {
-        !matches!(self, Self::SolidRecovery { uses_d2: false, .. })
+        !matches!(
+            self,
+            Self::SolidRecovery { uses_d2: false, .. } | Self::PboxOnepul(_)
+        )
     }
 
     pub fn solid_indirect_timing(&self) -> Option<[f64; 2]> {
@@ -910,7 +914,11 @@ impl Sequence {
     ) -> Result<Vec<Element>> {
         let mut elements = Vec::with_capacity(self.count() as usize);
         match self {
-            Self::PboxOnepul(test) => elements.push(test.element(params, scan, patterns)?),
+            Self::PboxOnepul(pulses) => {
+                for pulse in pulses {
+                    elements.push(pulse.element(params, scan, patterns)?);
+                }
+            }
             Self::S2pul => {
                 let mut events = vec![Event::Delay(scan.d1)];
                 if scan.p1 > 0 {

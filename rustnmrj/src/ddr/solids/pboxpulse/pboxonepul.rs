@@ -15,12 +15,47 @@ use super::super::{CTSS, PHASE_TABLE, RT_TABLE, TASSIGN};
 
 pub(in super::super::super) struct PboxOnepul {
     shapes: [Rsnob; 2],
+    shape_indices: [usize; 2],
     third_width: f64,
     padding: [u64; 2],
 }
 
 impl PboxOnepul {
-    pub(in super::super::super) fn read(params: &Parameters) -> Result<Self> {
+    pub(in super::super::super) fn read_elements(params: &Parameters) -> Result<Vec<Self>> {
+        let array = params.text("array").unwrap_or_default().trim();
+        if array.is_empty() {
+            return Ok(vec![Self::read(params, [0; 2])?]);
+        }
+        let (channel, field) = (1..=3)
+            .find_map(|index| {
+                ["a", "db", "pw", "of", "ph"].into_iter().find_map(|field| {
+                    (array == format!("{field}Asft{index}")).then_some((index - 1, field))
+                })
+            })
+            .context("400-MR pboxonepul accepts one saved numeric Asft parameter array")?;
+        let values = params
+            .values(array)
+            .context("Missing saved Pbox pulse array")?;
+        ensure!(
+            (2..=8192).contains(&values.len()) && params.number("ni").unwrap_or_default() <= 1.0,
+            "400-MR pboxonepul pulse arrays need 2–8192 values in one dimension"
+        );
+        let mut selected = params.clone();
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let mut shape_indices = [0; 2];
+                if channel < 2 && matches!(field, "pw" | "of" | "ph") {
+                    shape_indices[channel] = index;
+                }
+                selected.set(array, value.clone());
+                Self::read(&selected, shape_indices)
+            })
+            .collect()
+    }
+
+    fn read(params: &Parameters, shape_indices: [usize; 2]) -> Result<Self> {
         ensure!(
             ["obs", "dec", "dec2"]
                 .into_iter()
@@ -48,6 +83,7 @@ impl PboxOnepul {
             [half_gap - 2.5e-6, half_gap + 2.5e-6].map(|seconds| delay_ticks(seconds.max(0.0)));
         Ok(Self {
             shapes,
+            shape_indices,
             third_width: Rsnob::read_group(params, "Asft3")?.nominal,
             padding,
         })
@@ -230,9 +266,9 @@ impl PboxOnepul {
 
     fn playback(&self, patterns: &mut Patterns, channel: usize) -> Result<Playback> {
         let shape = &self.shapes[channel];
-        let name = ["Asft10_0", "Asft20_0"][channel];
+        let name = format!("Asft{}0_{}", channel + 1, self.shape_indices[channel]);
         let text = rsnob(shape.width, shape.offset, shape.phase);
-        patterns.generated_playback(channel, name, &text, shape.nominal)
+        patterns.generated_playback(channel, &name, &text, shape.nominal)
     }
 
     fn set_power_pair(&self, events: &mut Vec<Event>) {
