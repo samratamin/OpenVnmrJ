@@ -40,6 +40,8 @@ mod hetcor;
 mod lgcp;
 #[path = "solids/masapt.rs"]
 mod masapt;
+#[path = "solids/moist.rs"]
+mod moist;
 #[path = "solids/pisema.rs"]
 mod pisema;
 pub(super) use hetcor::Fslg;
@@ -423,6 +425,7 @@ pub(super) struct Onepul {
     super2d: Option<super2d::Super>,
     pisema: Option<pisema::Pisema>,
     masapt: Option<masapt::MasApt>,
+    moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
     presto: Option<presto::Presto>,
 }
@@ -691,6 +694,9 @@ impl Onepul {
             .transpose()?;
         let rfdr_name = sequence.filter(|name| is_rfdr(name));
         let interrupted = sequence == Some("tancpxidref");
+        let moist = (sequence == Some("moistlkcp"))
+            .then(|| moist::Moist::read(params))
+            .transpose()?;
         let masapt = (sequence == Some("masapt1d"))
             .then(|| masapt::MasApt::read(params))
             .transpose()?;
@@ -716,6 +722,7 @@ impl Onepul {
             || interrupted
             || optional_dec2
             || lg_fm.is_some()
+            || moist.is_some()
             || masapt.is_some()
         {
             qmas::decoupling(params)?
@@ -728,7 +735,8 @@ impl Onepul {
         } else {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
-        let cross_polarization = masapt.is_some()
+        let cross_polarization = moist.is_some()
+            || masapt.is_some()
             || transfer_name.is_some()
             || uses_recoupling
             || super_settings.is_some()
@@ -878,10 +886,13 @@ impl Onepul {
         } else {
             None
         };
-        let contact = if sequence == Some("sammymstlk2d") {
+        let contact = if matches!(sequence, Some("sammymstlk2d" | "moistlkcp")) {
             let duration = seconds("tHX", 0.2e-6, 0.05)?;
             let proton_width = seconds("pwH90", 0.05e-6, 100e-6)?;
             tx += duration + proton_width;
+            if let Some(experiment) = &moist {
+                tx += experiment.prelock_ticks() as f64 / super::CLOCK;
+            }
             Some(Contact {
                 proton_width: delay_ticks(proton_width),
                 excitation_power: power("aH90")?,
@@ -1312,6 +1323,7 @@ impl Onepul {
             super2d,
             pisema,
             masapt,
+            moist,
             rfdr,
             presto,
         })
@@ -1364,6 +1376,10 @@ impl Onepul {
             + self.rfdr.as_ref().map_or(0, rfdr::Rfdr::ticks)
             + self.presto.as_ref().map_or(0, presto::Presto::ticks)
             + self.masapt.as_ref().map_or(0, masapt::MasApt::ticks)
+            + self
+                .moist
+                .as_ref()
+                .map_or(0, |experiment| experiment.extra_ticks(self))
             + self.lg_fm.as_ref().map_or(0, lgcp::FmContact::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
@@ -1421,12 +1437,16 @@ impl Onepul {
                 .quadrupolar
                 .as_ref()
                 .map_or(0, qmas::Quadrupolar::ticks)
-            + self
-                .pisema
-                .as_ref()
-                .map_or(self.receiver_delay, |spinlocks| {
-                    spinlocks.receiver_ticks(self)
-                })
+            + self.moist.as_ref().map_or_else(
+                || {
+                    self.pisema
+                        .as_ref()
+                        .map_or(self.receiver_delay, |spinlocks| {
+                            spinlocks.receiver_ticks(self)
+                        })
+                },
+                |experiment| experiment.sampling_delay(self),
+            )
             + self.acquisition_delay) as f64
             / super::CLOCK
     }
@@ -1821,7 +1841,9 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(pisema) = &self.pisema {
+            if let Some(experiment) = &self.moist {
+                experiment.standalone(self, contact, &mut fifo, node, startup, receive)?;
+            } else if let Some(pisema) = &self.pisema {
                 pisema.emit(self, contact, &mut fifo, node, startup, receive)?;
             } else if let Some(masapt) = &self.masapt {
                 masapt.emit(self, contact, &mut fifo, node, receive)?;

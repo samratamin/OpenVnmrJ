@@ -346,3 +346,7 @@ capacity reply and requires the host to retry the query before download.
   one because the unmodified `getsfmpulse` produces an empty waveform.
   Three settings cover signed modulation, programmed or CW decoupling,
   and a zero-tilt acquisition with readout decoupling disabled.
+- Standalone MOIST CP uses an isolated reference with `_dseqoff(dec)`
+  inserted before carrier restoration. The original lacks this stop.
+  The tests compare TPPM and CW readout, the linked transfer phases,
+  optional prelock, and the finite decoupling window.

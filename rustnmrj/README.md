@@ -338,6 +338,9 @@ in the new acquisition's parameter copy.
   `lgfmcp1d` uses the saved sinusoidal FM and Lee–Goldburg spinlocks
   with an optional proton tilt. The native compiler initializes the
   SFM waveform element that the original source leaves unset.
+  `moistlkcp` uses the same three-stage transfer and optional proton
+  prelock as the SAMMY variant. It explicitly ends readout decoupling
+  before restoring the saved carrier and final RF gate state.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.
