@@ -1,4 +1,7 @@
-use crate::{magic::Value, two_d::Options};
+use crate::{
+    magic::Value,
+    two_d::{MasReference, Options},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
@@ -17,6 +20,7 @@ pub enum Command {
     Full,
     Contour,
     TwoD(Options),
+    MasReference(MasReference),
     Rotate(f64),
     FoldJ,
     Query(String),
@@ -38,6 +42,11 @@ pub fn parse(line: &str) -> Result<Command> {
         "foldj" | "foldj()" => Ok(Command::FoldJ),
         "rotate" | "rotate()" => rotation(None),
         "dconi" => Ok(Command::Contour),
+        "mqf1shear" => Ok(Command::MasReference(MasReference::Mqmas(3))),
+        "mqf1shear5" => Ok(Command::MasReference(MasReference::Mqmas(5))),
+        "mqf1shear7" => Ok(Command::MasReference(MasReference::Mqmas(7))),
+        "mqf1shear9" => Ok(Command::MasReference(MasReference::Mqmas(9))),
+        "stf1ref" => Ok(Command::MasReference(MasReference::Stmas)),
         "ft2d" | "wft2d" | "ft2da" | "wft2da" => two_d(line, &[]),
         _ => {
             if let Some(angle) = line
@@ -141,12 +150,11 @@ pub(crate) fn two_d(name: &str, arguments: &[Value]) -> Result<Command> {
             }
         }
     }
-    if !coefficients.is_empty() {
-        options.coefficients = Some(
-            coefficients
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Expected eight coefficients for phase=1,2"))?,
-        );
+    match coefficients.as_slice() {
+        [] => {}
+        &[rr, ri, ir, ii] => options.whole_echo_coefficients = Some([rr, ri, ir, ii]),
+        &[a, b, c, d, e, f, g, h] => options.coefficients = Some([a, b, c, d, e, f, g, h]),
+        _ => bail!("Expected four whole-echo or eight paired 2D coefficients"),
     }
     Ok(Command::TwoD(options))
 }

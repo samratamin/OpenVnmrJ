@@ -25,6 +25,15 @@ pub(super) use hetcor::Fslg;
 mod inad;
 #[path = "solids/inversion.rs"]
 mod inversion;
+#[path = "solids/qmas.rs"]
+mod qmas;
+pub(super) use qmas::Sweeps as QuadrupolarSweeps;
+pub(super) fn is_quadrupolar(name: &str) -> bool {
+    qmas::supports(name)
+}
+pub(super) fn whole_echo(name: &str) -> bool {
+    qmas::supports_whole_echo(name)
+}
 #[path = "solids/ramp.rs"]
 mod ramp;
 #[path = "solids/relaxation.rs"]
@@ -50,6 +59,52 @@ const PHASE_TABLE: u32 = 74;
 const CTSS: u32 = 9;
 const TICKS_2US: u64 = 160;
 const DEC_STATES: u32 = 64;
+
+pub(super) const QUADRUPOLAR_PARAMETERS: &[&str] = &[
+    "aXmqmas",
+    "pw1Xmqmas",
+    "pw2Xmqmas",
+    "aXstmas",
+    "pw1Xstmas",
+    "pw2Xstmas",
+    "aXechsel",
+    "dbXechsel",
+    "pwXechsel",
+    "tXechsel",
+    "aXzfsel",
+    "dbXzfsel",
+    "pwXzfsel",
+    "tXzfsel",
+    "ival",
+    "mval",
+    "pwXdfs",
+    "pwXdfsp",
+    "aXdfs",
+    "aXdfsp",
+    "ofXdfs",
+    "ofXdfsp",
+    "of1Xdfs",
+    "of1Xdfsp",
+    "of2Xdfs",
+    "of2Xdfsp",
+    "nXfam1",
+    "nXfam2",
+    "pwXfam1",
+    "pw1Xfam2",
+    "pw2Xfam2",
+    "pw3Xfam2",
+    "pw4Xfam2",
+    "aXfam1",
+    "aXfam2",
+    "aHspinal2",
+    "pwHspinal2",
+    "phHspinal2",
+    "alpHspinal2",
+    "aHwaltz",
+    "pwHwaltz",
+    "aHparis",
+    "pwHparis",
+];
 
 pub(super) const PARAMETERS: &[&str] = &[
     "decmode",
@@ -140,6 +195,7 @@ pub(super) struct Onepul {
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
+    quadrupolar: Option<qmas::Quadrupolar>,
 }
 
 enum AcquisitionDecoupling {
@@ -268,7 +324,7 @@ fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
 
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
-        Self::read_for_scan(params, None, None, None)
+        Self::read_for_scan(params, None, None, None, None)
     }
 
     pub fn read_indirect(
@@ -278,17 +334,19 @@ impl Onepul {
         increment: u32,
         quadrature: bool,
         fslg: Option<Arc<Fslg>>,
+        sweeps: Option<Arc<QuadrupolarSweeps>>,
     ) -> Result<Self> {
         Self::read_for_scan(
             params,
             Some((evolution, maximum, increment, quadrature)),
             None,
             fslg,
+            sweeps,
         )
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay), None)
+        Self::read_for_scan(params, None, Some(delay), None, None)
     }
 
     fn read_for_scan(
@@ -296,14 +354,22 @@ impl Onepul {
         indirect: Option<(f64, f64, u32, bool)>,
         relaxation: Option<f64>,
         fslg: Option<Arc<Fslg>>,
+        sweeps: Option<Arc<QuadrupolarSweeps>>,
     ) -> Result<Self> {
+        let sequence = params.text("seqfil");
+        let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
         ensure!(
-            params.text("tn") == Some("C13")
+            (params.text("tn") == Some("C13")
+                || quadrupolar_sequence
+                    && params
+                        .text("tn")
+                        .and_then(super::startup::quadrupolar_frequency)
+                        .is_some())
                 && params.text("dn") == Some("H1")
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
                 && !params.is_active("rof3"),
-            "400-MR solids requires carbon observe, proton decoupling, and standard receiver gating"
+            "400-MR solids requires a supported observe nucleus, proton decoupling, and standard receiver gating"
         );
         let bounded = |name, min, max| -> Result<f64> {
             let number = params
@@ -326,8 +392,9 @@ impl Onepul {
             }
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
-        let sequence = params.text("seqfil");
-        let decoupling = if sequence == Some("tancpxfslg") {
+        let decoupling = if quadrupolar_sequence {
+            qmas::decoupling(params)?
+        } else if sequence == Some("tancpxfslg") {
             AcquisitionDecoupling::Fslg(Fslg::read(params)?)
         } else if matches!(sequence, Some("onepulcpm" | "tancpxcpm")) {
             AcquisitionDecoupling::Cpm(cpm::Cpm::read(params)?)
@@ -360,6 +427,8 @@ impl Onepul {
         let quadrupole_echo = sequence == Some("ssecho1d");
         let (observe_power, observe_width) = if cross_polarization {
             (power("aXhx")?, 0.0)
+        } else if quadrupolar_sequence {
+            (0, 0.0)
         } else {
             (power("aX90")?, microseconds("pwX90", 0.05, 100.0)?)
         };
@@ -375,6 +444,24 @@ impl Onepul {
         } else {
             tx += sampling;
         }
+        let quadrupolar = if quadrupolar_sequence {
+            let (evolution, maximum, _, quadrature) =
+                indirect.context("Missing quadrupolar indirect plan")?;
+            let enabled = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
+            let (quad, active, idle) = qmas::Quadrupolar::read(
+                params,
+                evolution,
+                maximum,
+                quadrature,
+                enabled,
+                sweeps.context("Missing quadrupolar pulse waveforms")?,
+            )?;
+            tx += active;
+            off += idle;
+            Some(quad)
+        } else {
+            None
+        };
         let echo = if matches!(
             sequence,
             Some("hahnecho1d" | "ssecho1d" | "tancpxecho" | "tancpxhahnecho")
@@ -475,7 +562,9 @@ impl Onepul {
         let mut wise = None;
         let mut hetcor = None;
         let mut inad = None;
-        if let Some((evolution, maximum, increment, quadrature)) = indirect {
+        if let Some((evolution, maximum, increment, quadrature)) =
+            indirect.filter(|_| !quadrupolar_sequence)
+        {
             if let Some(fslg) = fslg {
                 let tilt = seconds("pwHtilt", 0.05e-6, 100e-6)?;
                 let (evolution, refocused) = if sequence == Some("hetcorlgcp2d") {
@@ -698,6 +787,7 @@ impl Onepul {
             contact_trigger,
             depth,
             quadrupole_echo,
+            quadrupolar,
         })
     }
 
@@ -747,6 +837,10 @@ impl Onepul {
             + self.depth.as_ref().map_or(0, |depth| 2 * depth.width)
             + self.toss.as_ref().map_or(0, toss::Toss::ticks)
             + self.toss5.as_ref().map_or(0, toss5::Toss5::ticks)
+            + self
+                .quadrupolar
+                .as_ref()
+                .map_or(0, qmas::Quadrupolar::ticks)
             + self.receiver_delay
             + self.acquisition_delay) as f64
             / super::CLOCK
@@ -757,6 +851,11 @@ impl Onepul {
             .as_ref()
             .map(inad::Inad::initial_phase)
             .into_iter()
+            .chain(
+                self.quadrupolar
+                    .as_ref()
+                    .and_then(qmas::Quadrupolar::initial_phase),
+            )
             .collect()
     }
 
@@ -770,6 +869,11 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf1"
+            && let Some(quadrupolar) = &self.quadrupolar
+        {
+            quadrupolar.records(qmas::first_sweep(self), records);
+        }
         if node == "rf1"
             && let Some(inversion::Inversion {
                 preparation: inversion::Preparation::Saturation(saturation),
@@ -836,30 +940,46 @@ impl Onepul {
                 "Unexpected carbon lock scan instructions"
             );
         }
-        self.emit(node, |fifo| self.receive(fifo, reference))
+        self.emit(node, None, |fifo| self.receive(fifo, reference))
     }
 
     pub(super) fn native_instructions(
         &self,
         node: &str,
-        receiver: &super::startup::Receiver,
+        startup: &super::startup::Startup,
         index: u32,
     ) -> Result<Vec<u32>> {
+        let receiver = &startup.receiver;
         ensure!(
             self.acquisition == receiver.acquire,
             "400-MR solids receiver timing disagrees with at"
         );
-        self.emit(node, |fifo| {
+        self.emit(node, Some(&startup.channels[0]), |fifo| {
             receiver.sample(fifo, index, self.acquisition_delay, true);
             Ok(())
         })
     }
 
-    fn emit(&self, node: &str, receive: impl FnOnce(&mut Fifo) -> Result<()>) -> Result<Vec<u32>> {
+    fn emit(
+        &self,
+        node: &str,
+        observe: Option<&super::startup::Rf>,
+        receive: impl FnOnce(&mut Fifo) -> Result<()>,
+    ) -> Result<Vec<u32>> {
         let mut fifo = Fifo::default();
         if node == "rf1" {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(quadrupolar) = &self.quadrupolar {
+            quadrupolar.emit(
+                self,
+                &mut fifo,
+                node,
+                observe.context("Use --inspect-mr-site for 400-MR quadrupolar acquisition")?,
+                receive,
+            )?;
+            return Ok(fifo.code);
         }
         if let Some(spin) = &self.spin {
             spin.prepare(self, &mut fifo, node);

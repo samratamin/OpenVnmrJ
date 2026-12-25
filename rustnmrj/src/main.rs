@@ -920,14 +920,18 @@ impl App {
         self.data_task.is_some() || self.two_d_task.is_some()
     }
 
+    fn apply_recipe(&self, params: &mut fid::Parameters) {
+        for (name, value) in &self.recipe {
+            params.set(name, value.display());
+        }
+    }
+
     fn process_2d(&mut self, options: two_d::Options) -> anyhow::Result<String> {
         use anyhow::Context;
         let view = self.loaded.as_ref().context("Open a 2D experiment first")?;
         let path = view.dataset.data_path.clone();
         let mut parameters = view.dataset.params.clone();
-        for (name, value) in &self.recipe {
-            parameters.set(name, value.display());
-        }
+        self.apply_recipe(&mut parameters);
         if let Some(lb) = self.line_broadening {
             parameters.set("lb", lb.to_string());
         }
@@ -1190,6 +1194,25 @@ impl App {
                     format!("There is no parameter named {name} in this experiment")
                 })?;
                 Ok(format!("{name} = {value}"))
+            }
+            Command::MasReference(reference) => {
+                let mut params = self
+                    .current_parameters()
+                    .context("Open an experiment first")?
+                    .clone();
+                self.apply_recipe(&mut params);
+                let changes = reference.parameters(&params)?;
+                let message = changes
+                    .iter()
+                    .find(|(name, _)| *name == "daslp")
+                    .map(|(_, value)| format!("daslp = {value:.6}"))
+                    .unwrap_or_default();
+                self.recipe.extend(
+                    changes
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), magic::Value::Real(value))),
+                );
+                Ok(message)
             }
             Command::Set { parameter, value } => {
                 ensure!(self.loaded.is_some(), "Open an experiment first");

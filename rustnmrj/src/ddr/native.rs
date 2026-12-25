@@ -48,28 +48,41 @@ impl Program {
             }
             changes.insert("tHrrret".to_owned(), reported);
         }
+        let alias = match params.text("seqfil") {
+            Some("mqmas3qdfsspltse2d" | "mqmas3qdfs2spltse2d") => params.number("pwXdfs"),
+            Some("mqmas3qfamspltse2d" | "mqmas3qfam2spltse2d") => params.number("pwXfam1"),
+            _ => None,
+        };
+        if let Some(width) = alias.filter(|_| params.values("pw2Xmqmas").is_some()) {
+            changes.insert("pw2Xmqmas".to_owned(), width);
+        }
         if !changes.is_empty() {
             bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
         }
         let sequence = Sequence::open(&params, runtime)?;
+        let quadrupolar = sequence.is_quadrupolar(&params);
         let startup = Startup::read(
             &params,
             runtime,
             globals,
             sequence.allows_status_decoupling(),
+            quadrupolar,
         )?;
         let nucleus = params
             .text("tn")
             .context("Missing 400-MR observe nucleus")?;
         ensure!(
-            (sequence.is_solid() && nucleus == "C13" && startup.is_shared_rf())
+            (sequence.is_solid()
+                && (nucleus == "C13"
+                    || quadrupolar && super::startup::quadrupolar_frequency(nucleus).is_some())
+                && startup.is_shared_rf())
                 || (!sequence.is_solid() && nucleus == "H1"),
-            "Use H1 observe for liquid/custom sequences or C13 observe with H1 decoupling for stock solids"
+            "400-MR observe and decoupler nuclei do not match the supported RF profile for this sequence"
         );
         let count = sequence.count();
         let phases = sequence.phases();
-        if count > 1 {
+        if count > 1 || quadrupolar {
             let array = [
                 ("arraydim", f64::from(count)),
                 ("acqcycles", f64::from(count)),
@@ -291,7 +304,7 @@ fn scan_words(
     let mut final_gate = rf.map(|(_, gate)| gate);
     if let Some(solid) = &element.solid {
         fifo.code
-            .extend(solid.native_instructions(node, &startup.receiver, number)?);
+            .extend(solid.native_instructions(node, startup, number)?);
     } else {
         fifo.code.extend_from_slice(&element.phase_code);
         let (acquiring_with_rf, pulse_gate) =

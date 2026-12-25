@@ -204,3 +204,10 @@ capacity reply and requires the host to retry the query before download.
   and repolarization intervals, phase assignments, and RF power.
 - `400mr-tancpxtoss5.par` verifies the five-pulse rotor-period timing,
   fine cogwheel phases, and proton decoupling from the original sequence.
+- The MQMAS and STMAS fixtures compare all 21 stock sequence names
+  using saved quadrupolar nuclei, including DFS waveforms, FAM loop timing,
+  zero filters, selective echoes, and split delays. Additional fixtures
+  cover whole echoes, single increments, repeated conversion loops, carrier
+  offsets, and all proton decoupling modes.
+- `400mr-hostparam.par` verifies custom C PSG optional lookup, CURRENT
+  activation, and numeric array reads against the original compiler.

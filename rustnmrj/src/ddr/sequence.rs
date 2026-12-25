@@ -62,8 +62,22 @@ pub(super) struct Indirect {
 
 impl Indirect {
     fn saved(params: &Parameters, paired_only: bool) -> Result<Self> {
+        Self::read(params, paired_only, false, 2.0)
+    }
+
+    fn read_quadrupolar(params: &Parameters, whole_echo: bool) -> Result<Self> {
+        Self::read(params, false, whole_echo, 1.0)
+    }
+
+    fn read(
+        params: &Parameters,
+        paired_only: bool,
+        whole_echo: bool,
+        minimum: f64,
+    ) -> Result<Self> {
         let phases = match (params.text("array"), params.values("phase")) {
             (Some("phase"), Some(phase)) if phase == ["1", "2"] => 2,
+            (None | Some(""), Some(phase)) if whole_echo && phase == ["0"] => 1,
             (None | Some(""), Some(phase)) if !paired_only && phase == ["1"] => 1,
             (None | Some(""), None) if !paired_only => 1,
             _ => anyhow::bail!(
@@ -80,7 +94,7 @@ impl Indirect {
         let start = params.number("d2").context("Missing 400-MR d2")?;
         let sweep = params.number("sw1").context("Missing 400-MR sw1")?;
         ensure!(
-            (2.0..=8192.0).contains(&increments)
+            (minimum..=8192.0).contains(&increments)
                 && increments.fract() == 0.0
                 && (1.0..=100_000.0).contains(&sweep)
                 && (0.0..=600.0).contains(&start)
@@ -556,6 +570,10 @@ impl Sequence {
                 | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
                 | "onepulhrr",
             ) => Ok(Self::Onepul),
+            Some(name) if solids::is_quadrupolar(name) => Ok(Self::SolidIndirect(
+                Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
+                None,
+            )),
             Some("exsy2d" | "wisetancp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
@@ -655,6 +673,11 @@ impl Sequence {
         )
     }
 
+    pub fn is_quadrupolar(&self, params: &Parameters) -> bool {
+        matches!(self, Self::SolidIndirect(..))
+            && params.text("seqfil").is_some_and(solids::is_quadrupolar)
+    }
+
     pub fn is_solid(&self) -> bool {
         matches!(
             self,
@@ -731,6 +754,8 @@ impl Sequence {
     pub fn allows_parameter(&self, name: &str) -> bool {
         name == "seqfil"
             || self.is_solid() && solids::PARAMETERS.contains(&name)
+            || matches!(self, Self::SolidIndirect(..))
+                && solids::QUADRUPOLAR_PARAMETERS.contains(&name)
             || matches!(self, Self::Cosy(_))
                 && matches!(
                     name,
@@ -844,6 +869,10 @@ impl Sequence {
                 }
             }
             Self::SolidIndirect(plan, fslg) => {
+                let sweeps = self
+                    .is_quadrupolar(params)
+                    .then(|| solids::QuadrupolarSweeps::read(params))
+                    .transpose()?;
                 let maximum = plan.delay(plan.increments - 1);
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
@@ -855,6 +884,7 @@ impl Sequence {
                             index,
                             phase == 2,
                             fslg.clone(),
+                            sweeps.clone(),
                         )?;
                         elements.push(Element {
                             events: Vec::new(),
@@ -873,11 +903,12 @@ impl Sequence {
                         current.set("d2", d2.to_string());
                         for phase in 1..=plan.phases {
                             current.set("phase", phase.to_string());
-                            elements.push(source.element(&current, scan, runtime, patterns)?);
+                            elements
+                                .push(source.element(&current, params, scan, runtime, patterns)?);
                         }
                     }
                 } else {
-                    elements.push(source.element(params, scan, runtime, patterns)?);
+                    elements.push(source.element(params, params, scan, runtime, patterns)?);
                 }
             }
             Self::Heteronuclear(correlation) => {
@@ -994,12 +1025,14 @@ impl Custom {
     fn element(
         &self,
         params: &Parameters,
+        saved: &Parameters,
         scan: Scan,
         runtime: &Path,
         patterns: &mut Patterns,
     ) -> Result<Element> {
-        let input = self.program.events(
+        let input = self.program.events_from_saved(
             params,
+            saved,
             params.number("d1").context("Missing d1")?,
             params.number("d2").context("Missing d2")?,
             [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],

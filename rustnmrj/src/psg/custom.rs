@@ -249,9 +249,22 @@ impl Program {
         d2: f64,
         rof: [f64; 2],
     ) -> Result<Vec<Event>> {
+        self.events_from_saved(params, params, d1, d2, rof)
+    }
+
+    pub fn events_from_saved(
+        &self,
+        params: &Parameters,
+        saved: &Parameters,
+        d1: f64,
+        d2: f64,
+        rof: [f64; 2],
+    ) -> Result<Vec<Event>> {
         let statements = match &self.0 {
             Source::Native(statements) => statements,
-            Source::C(program, runtime) => return program.events(params, d1, d2, rof, runtime),
+            Source::C(program, runtime) => {
+                return program.events(params, saved, d1, d2, rof, runtime);
+            }
         };
         let mut context = Evaluate {
             params,

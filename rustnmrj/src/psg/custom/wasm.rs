@@ -180,6 +180,7 @@ impl Program {
     pub fn events(
         &self,
         params: &Parameters,
+        saved: &Parameters,
         d1: f64,
         d2: f64,
         rof: [f64; 2],
@@ -190,6 +191,7 @@ impl Program {
             engine,
             State {
                 params,
+                saved,
                 runtime,
                 d1,
                 d2,
@@ -218,6 +220,8 @@ impl Program {
         let mut linker = Linker::new(engine);
         linker.func_wrap("psg", "number", number)?;
         linker.func_wrap("psg", "text", string)?;
+        linker.func_wrap("psg", "parameter_active", parameter_active)?;
+        linker.func_wrap("psg", "parameter_array", parameter_array)?;
         linker.func_wrap("psg", "pbox_header", pbox_header)?;
         linker.func_wrap("psg", "status", status)?;
         linker.func_wrap("psg", "receiver_gate", receiver_gate)?;
@@ -291,6 +295,7 @@ struct ActiveLoop {
 
 struct State<'a> {
     params: &'a Parameters,
+    saved: &'a Parameters,
     runtime: &'a Path,
     d1: f64,
     d2: f64,
@@ -657,6 +662,64 @@ fn string(mut caller: Caller<'_, State<'_>>, name: i32, destination: i32) -> Res
     memory
         .write(&mut caller, destination as u32 as usize, &result)
         .map_err(|error| Error::new(error.to_string()))
+}
+
+fn parameter_active(caller: Caller<'_, State<'_>>, name: i32, tree: i32) -> Result<i32, Error> {
+    if tree != 1 {
+        return Err(Error::new(
+            "400-MR custom PSG var_active supports the CURRENT tree",
+        ));
+    }
+    let name = read_string(&caller, name)?;
+    let params = caller.data().params;
+    let Some(value) = params.text(&name) else {
+        return Ok(-1);
+    };
+    let active = if params.is_string(&name) {
+        !value.starts_with("unused") && !value.starts_with("Unused")
+    } else {
+        params.is_active(&name)
+    };
+    Ok(i32::from(active))
+}
+
+fn parameter_array(
+    mut caller: Caller<'_, State<'_>>,
+    name: i32,
+    destination: i32,
+    bytes: i32,
+) -> Result<i32, Error> {
+    let name = read_string(&caller, name)?;
+    let params = caller.data().saved;
+    let values = params
+        .values(&name)
+        .filter(|_| !params.is_string(&name))
+        .ok_or_else(|| Error::new(format!("PSG getarray requires a real parameter: {name}")))?;
+    let capacity = usize::try_from(bytes).unwrap_or_default() / size_of::<f64>();
+    if values.len() > capacity || values.len() > 8192 {
+        return Err(Error::new(format!(
+            "PSG getarray destination is too small for {name}"
+        )));
+    }
+    let mut result = Vec::with_capacity(values.len() * size_of::<f64>());
+    let scale = if params.is_pulse(&name) { 1e-6 } else { 1.0 };
+    for value in values {
+        let parsed = value
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| Error::new(format!("Invalid numeric PSG array element in {name}")))?;
+        result.extend((parsed * scale).to_le_bytes());
+    }
+    let count = values.len() as i32;
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(|| Error::new("C PSG memory is missing"))?;
+    memory
+        .write(&mut caller, destination as u32 as usize, &result)
+        .map_err(|error| Error::new(error.to_string()))?;
+    Ok(count)
 }
 
 fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {
@@ -1243,7 +1306,7 @@ void pulsesequence(void)
         let program = Program::compile(&source, contents).unwrap();
         let parameters = Parameters::load_bytes(b"").unwrap();
         let error = program
-            .events(&parameters, 0.0, 0.0, [0.0, 0.0], work.path())
+            .events(&parameters, &parameters, 0.0, 0.0, [0.0, 0.0], work.path())
             .err()
             .expect("unbounded execution must fail");
         assert!(format!("{error:#}").contains("fuel"), "{error:#}");

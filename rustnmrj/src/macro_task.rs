@@ -268,7 +268,8 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
-            "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1" => {
+            "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1"
+            | "daslp" | "scalesw1" | "rfl1" | "rfp1" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite processing value"

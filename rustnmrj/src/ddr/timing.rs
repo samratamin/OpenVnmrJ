@@ -51,8 +51,17 @@ const DDR_DATA_BYTES: u32 = 0x0400_0000;
 const DATA_DOUBLE: u32 = 2;
 const DATA_PACK: u32 = 4;
 
+pub(crate) fn quadrupolar_sequence(name: &str) -> bool {
+    solids::is_quadrupolar(name)
+}
+
+pub(crate) fn quadrupolar_whole_echo(name: &str) -> bool {
+    solids::whole_echo(name)
+}
+
 pub(crate) fn editable_parameter(name: &str) -> bool {
     crate::psg::editable_parameter(name)
+        || solids::QUADRUPOLAR_PARAMETERS.contains(&name)
         || matches!(
             name,
             "sfrq"
@@ -902,6 +911,7 @@ mod tests {
             "psglib/hostpairtab.c",
             "psglib/hostgates.c",
             "psglib/hostpbox.c",
+            "psglib/hostparam.c",
             "shapelib/MRSaved.RF",
             "shapelib/MRCarbon.RF",
             "shapelib/MRSavedDec.DEC",
@@ -1024,6 +1034,7 @@ mod tests {
                     "400mr-hostpairtab.par",
                     "400mr-hostgates.par",
                     "400mr-hostpbox.par",
+                    "400mr-hostparam.par",
                     "400mr-hosttabmath.par",
                     "400mr-hostbranch.par",
                     "400mr-hostphases.par",
@@ -1044,7 +1055,10 @@ mod tests {
                     "400mr-hostwinacq.par",
                 ]
             });
-        for case in fixtures.into_iter().chain(with_c) {
+        let quadrupolar = super::super::QUADRUPOLAR_FIXTURES
+            .iter()
+            .map(|&(case, _)| case);
+        for case in quadrupolar.chain(fixtures).chain(with_c) {
             let folder = fixture(case);
             let source = tempfile::tempdir().unwrap();
             let procpar = source.path().join("procpar");
@@ -1117,6 +1131,25 @@ mod tests {
                 "solids ofHX",
             ),
             ("400mr-gdqcosy.par", "gstab2", -0.1, "gDQCOSY gstab2"),
+            ("400mr-mqmas3q2d.par", "sfrq", 100.4, "sfrq=100.4"),
+            (
+                "400mr-mqmas3qspltse2d.par",
+                "dbXechsel",
+                64.0,
+                "dbXechsel is outside",
+            ),
+            (
+                "400mr-mqmas3qfam2spltse2d.par",
+                "nXfam2",
+                1.5,
+                "whole number of conversion cycles",
+            ),
+            (
+                "400mr-stmas2d-waltz.par",
+                "d1",
+                0.01,
+                "above the original 10% limit",
+            ),
             ("400mr-gdqcosy-wetc13.par", "dpwrwet", 64.0, "WET dpwrwet"),
             ("400mr-onepulhrr.par", "aHrr", 4096.0, "solids aHrr"),
             ("400mr-onepult1rho.par", "aXlock", 4096.0, "solids aXlock"),

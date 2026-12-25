@@ -5,6 +5,8 @@
 HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double *values);
 HOST("number") double psg_number(const char *name, int required);
 HOST("text") void psg_text(const char *name, char *result);
+HOST("parameter_active") int psg_parameter_active(const char *name, int tree);
+HOST("parameter_array") int psg_parameter_array(const char *name, double *values, int bytes);
 HOST("table") void psg_table(codeint table, int count, const int *values);
 HOST("load_table") int psg_load_table(const char *name);
 HOST("table_math") void psg_table_math(int op, codeint table, int value, int modulus, int from_table);
@@ -49,6 +51,13 @@ double satdly, satfrq, satpwr;
 char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name) { return psg_number(name, 1); }
+double getvalnwarn(const char *name) { return psg_number(name, 0); }
+void getstrnwarn(const char *name, char *result) { psg_text(name, result); }
+int var_active(const char *name, int tree) { return psg_parameter_active(name, tree); }
+int S_getarray(const char *name, double *values, int bytes)
+{
+    return psg_parameter_array(name, values, bytes);
+}
 void getstr(const char *name, char *result) { psg_text(name, result); }
 
 int getflag(const char *name)

@@ -27,7 +27,7 @@ use wire::{CodeDownload, DataUpload, MonitorCommand, crc32};
 #[path = "timing.rs"]
 mod timing;
 
-pub(crate) use timing::editable_parameter;
+pub(crate) use timing::{editable_parameter, quadrupolar_sequence, quadrupolar_whole_echo};
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
 type Writer<T> = rustdds::with_key::DataWriter<T, CDRSerializerAdapter<T, byteorder::LittleEndian>>;
@@ -101,6 +101,42 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
         .unwrap();
     words[start + 3] = 3_u32.to_be_bytes();
 }
+
+#[cfg(test)]
+const QUADRUPOLAR_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-mqmas3q2d-cw.par", 6),
+    ("400mr-mqmas3q2d-paris.par", 6),
+    ("400mr-mqmas3q2d.par", 6),
+    ("400mr-mqmas3qdfs2d.par", 6),
+    ("400mr-mqmas3qdfs2spltse2d-offset.par", 6),
+    ("400mr-mqmas3qdfs2spltse2d.par", 6),
+    ("400mr-mqmas3qdfsspltse2d.par", 6),
+    ("400mr-mqmas3qdfszf2d.par", 6),
+    ("400mr-mqmas3qfam2spltse2d-count.par", 6),
+    ("400mr-mqmas3qfam2spltse2d.par", 6),
+    ("400mr-mqmas3qfamspltse2d-count.par", 6),
+    ("400mr-mqmas3qfamspltse2d.par", 6),
+    ("400mr-mqmas3qse2d.par", 6),
+    ("400mr-mqmas3qspltse2d-spinal2.par", 6),
+    ("400mr-mqmas3qspltse2d-whole.par", 3),
+    ("400mr-mqmas3qspltse2d.par", 6),
+    ("400mr-mqmas3qzf2d.par", 6),
+    ("400mr-mqmas5qzf2d.par", 6),
+    ("400mr-mqmas7qzf2d.par", 6),
+    ("400mr-mqmas9qzf2d.par", 6),
+    ("400mr-stmas2d-off.par", 6),
+    ("400mr-stmas2d-one.par", 1),
+    ("400mr-stmas2d-waltz.par", 6),
+    ("400mr-stmas2d.par", 6),
+    ("400mr-stmasdqfse2d.par", 6),
+    ("400mr-stmasdqfspltse2d.par", 6),
+    ("400mr-stmasse2d1.par", 6),
+    ("400mr-stmasse2d2.par", 6),
+    ("400mr-stmasspltse2d1-whole.par", 3),
+    ("400mr-stmasspltse2d1.par", 6),
+    ("400mr-stmasspltse2d2.par", 6),
+    ("400mr-stmaszf2d.par", 6),
+];
 
 #[cfg(test)]
 fn fixture_globals(case: &str, original: &Path, work: &Path) -> PathBuf {
@@ -1394,6 +1430,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostgates.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostgates.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostpbox.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostparam.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostparam.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpbox.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
@@ -1427,39 +1465,52 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostwinacq.par"),
                 ]
             });
-        for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
+        let quadrupolar = QUADRUPOLAR_FIXTURES.iter().flat_map(|&(case, _)| {
+            [
+                (0, ConsoleFamily::Mr, false, case),
+                (0, ConsoleFamily::Mr, true, case),
+            ]
+        });
+        for (domain, family, abort, fixture_name) in
+            fixtures.into_iter().chain(quadrupolar).chain(with_c)
+        {
+            let quad_elements = QUADRUPOLAR_FIXTURES
+                .iter()
+                .find_map(|&(name, count)| (name == fixture_name).then_some(count));
             eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let abort_before_fid = abort
-                && matches!(
-                    fixture_name,
-                    "400mr-hostrotor.par"
-                        | "400mr-tancpxtoss.par"
-                        | "400mr-hostphases.par"
-                        | "400mr-hoststep.par"
-                        | "400mr-hostretune.par"
-                        | "400mr-hostsimshape.par"
-                        | "400mr-onepulhrr.par"
-                        | "400mr-hostptable.par"
-                        | "400mr-tancpxfslg-fr.par"
-                        | "400mr-tancpxfslg-to.par"
-                        | "400mr-tancpxflip.par"
-                        | "400mr-hostloadtable.par"
-                        | "400mr-hostpairtab.par"
-                        | "400mr-onepulcpm-0.par"
-                        | "400mr-onepulcpm-1.par"
-                        | "400mr-onepulcpm-2.par"
-                        | "400mr-onepulcpm-offset.par"
-                        | "400mr-tancpxcpm-0.par"
-                        | "400mr-tancpxcpm-1.par"
-                        | "400mr-tancpxcpm-2.par"
-                        | "400mr-tancpxedit-tppm.par"
-                        | "400mr-tancpxedit-spinal.par"
-                        | "400mr-tancpxtoss5.par"
-                        | "400mr-hostgates.par"
-                        | "400mr-hostpbox.par"
-                );
+                && (quad_elements == Some(1)
+                    || matches!(
+                        fixture_name,
+                        "400mr-hostrotor.par"
+                            | "400mr-tancpxtoss.par"
+                            | "400mr-hostphases.par"
+                            | "400mr-hoststep.par"
+                            | "400mr-hostretune.par"
+                            | "400mr-hostsimshape.par"
+                            | "400mr-onepulhrr.par"
+                            | "400mr-hostptable.par"
+                            | "400mr-tancpxfslg-fr.par"
+                            | "400mr-tancpxfslg-to.par"
+                            | "400mr-tancpxflip.par"
+                            | "400mr-hostloadtable.par"
+                            | "400mr-hostpairtab.par"
+                            | "400mr-onepulcpm-0.par"
+                            | "400mr-onepulcpm-1.par"
+                            | "400mr-onepulcpm-2.par"
+                            | "400mr-onepulcpm-offset.par"
+                            | "400mr-tancpxcpm-0.par"
+                            | "400mr-tancpxcpm-1.par"
+                            | "400mr-tancpxcpm-2.par"
+                            | "400mr-tancpxedit-tppm.par"
+                            | "400mr-tancpxedit-spinal.par"
+                            | "400mr-tancpxtoss5.par"
+                            | "400mr-hostgates.par"
+                            | "400mr-hostpbox.par"
+                            | "400mr-hostparam.par"
+                    ));
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
@@ -1487,6 +1538,7 @@ mod tests {
                     | "400mr-hostwinacq.par"
                     | "400mr-hostgates.par"
                     | "400mr-hostpbox.par"
+                    | "400mr-hostparam.par"
             );
             let family_id = if family == ConsoleFamily::Mr { 1 } else { 0 };
             let synthetic = tempfile::tempdir().unwrap();
@@ -1558,7 +1610,7 @@ mod tests {
                     | "400mr-tancpxt1rho.par"
                     | "400mr-tancpht1rho.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
-                    _ => (1024, 1),
+                    _ => (1024, quad_elements.unwrap_or(1) as i32),
                 };
                 (
                     original.as_path(),

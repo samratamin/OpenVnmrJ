@@ -247,7 +247,9 @@ in the new acquisition's parameter copy.
   applies the saved status transition and then waits for the requested delay.
   `Pbox_psg.h` loads saved RF and DEC waveform headers through `getRsh`
   and `getDsh`, with Pbox shaped-pulse and DEC playback helpers using
-  the saved waveforms and calibration.
+  the saved waveforms and calibration. Custom sequences can also read
+  optional parameters, CURRENT activation flags, and saved numeric arrays
+  through `getvalnwarn`, `getstrnwarn`, `var_active`, and `getarray`.
 - Stock carbon `onepul`, `onepuldpth`, `hahnecho1d`, `ssecho1d`,
   `tancpx`, `tancpxecho`, and `tancpxhahnecho` support proton TPPM and
   SPINAL. The cross-polarization sequences
@@ -282,6 +284,14 @@ in the new acquisition's parameter copy.
   `onepultoss` and `tancpxtoss` use the saved MAS rate and
   TOSS4 phase cycle for sideband suppression. `tancpxtoss5` uses five
   pulses timed to the saved MAS rate and the original cogwheel phase cycle.
+  The 3Q, 5Q, 7Q, and 9Q MQMAS and STMAS pulse programs use the saved
+  quadrupolar nucleus, RF calibration, phase tables, and F1 timing. These
+  include DFS, FAM, zero-filter, and single and split spin-echo variants.
+  RF2 supports CW, TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS when selected
+  by the saved `Hseq`. Use `wft2da` for paired quadrature or
+  `wft2d(1,0,0,1)` with a saved `phase=0` whole echo. The `mqf1shear`,
+  `mqf1shear5`, `mqf1shear7`, `mqf1shear9`, and `stf1ref` commands
+  update the processing settings for spectral shearing and referencing.
   The compiler checks RF amplitude and the 10% duty-cycle limit, including
   the TOSS decoupling window and the EXSY proton mixing interval when that
   RF gate is on.

@@ -5,6 +5,9 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rustfft::{FftPlanner, num_complex::Complex32};
 
+mod mas;
+pub(crate) use mas::MasReference;
+
 const MAX_POINTS: usize = 8 * 1024 * 1024;
 const VNMR_FT_SCALE: f32 = 5.0e-7;
 // Historical decimal constant from src/vnmr/weight.c.
@@ -17,6 +20,7 @@ pub(crate) struct Options {
     pub weighted: bool,
     pub positive: Option<bool>,
     pub coefficients: Option<[f32; 8]>,
+    pub whole_echo_coefficients: Option<[f32; 4]>,
     pub archive_coefficients: bool,
 }
 
@@ -35,6 +39,7 @@ pub(crate) struct FrequencyAxis {
     reference: f64,
     sweep: f64,
     divisor: f64,
+    display_scale: f64,
 }
 
 impl FrequencyAxis {
@@ -49,6 +54,18 @@ impl FrequencyAxis {
             .filter(|value| *value > 0.0)
             .with_context(|| format!("2D processing requires positive {sw}"))?;
         let reference = params.number(rfl).zip(params.number(rfp));
+        let quadrupolar = indirect
+            && params
+                .text("seqfil")
+                .is_some_and(crate::ddr::quadrupolar_sequence);
+        let display_scale = if quadrupolar && params.is_active("scalesw1") {
+            params
+                .number("scalesw1")
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
         let component = params
             .text("axis")
             .and_then(|axis| axis.chars().nth(usize::from(indirect)));
@@ -58,7 +75,8 @@ impl FrequencyAxis {
             // An explicit indirect reference is required unless it shares the observe frequency.
             .or_else(|| {
                 if indirect
-                    && (params.text("refsource1") == Some("sfrq")
+                    && (quadrupolar
+                        || params.text("refsource1") == Some("sfrq")
                         || matches!(
                             params.text("seqfil"),
                             Some(
@@ -86,6 +104,7 @@ impl FrequencyAxis {
             count,
             reference: reference.map_or(sweep / 2.0, |(left, point)| left - point),
             sweep,
+            display_scale,
             divisor: if reference.is_some() && component.is_none_or(|axis| axis != 'h') {
                 reference_frequency.unwrap_or(1.0)
             } else {
@@ -95,7 +114,8 @@ impl FrequencyAxis {
     }
 
     pub fn at(&self, index: f64) -> f64 {
-        (self.sweep - index * self.sweep / self.count as f64 - self.reference) / self.divisor
+        (self.sweep - index * self.sweep / self.count as f64 - self.reference) * self.display_scale
+            / self.divisor
     }
 
     pub fn unit(&self) -> &'static str {
@@ -122,6 +142,12 @@ pub(crate) fn transform(
     let phase = params.values("phase");
     let array = params.text("array").unwrap_or_default().trim();
     let paired = array == "phase" && phase.is_some_and(|values| values == ["1", "2"]);
+    let whole_echo = array.is_empty()
+        && phase.is_some_and(|values| values == ["0"])
+        && params
+            .text("seqfil")
+            .is_some_and(crate::ddr::quadrupolar_whole_echo);
+
     let magnitude = matches!(
         params.text("seqfil"),
         Some(
@@ -139,10 +165,11 @@ pub(crate) fn transform(
     ) && array.is_empty()
         && phase.is_none_or(|values| values == ["1"]);
     ensure!(
-        paired || magnitude,
-        "2D processing requires paired quadrature traces or a supported absolute-value sequence"
+        paired || magnitude || whole_echo,
+        "2D processing needs paired quadrature, whole-echo, or supported absolute-value traces"
     );
     let phases = if paired { 2 } else { 1 };
+    let hypercomplex = paired || whole_echo;
     ensure!(
         dataset.header.traces_per_block == 1
             && usize::try_from(dataset.header.trace_count()).ok() == increments.checked_mul(phases),
@@ -190,8 +217,39 @@ pub(crate) fn transform(
         },
     )?;
     let weight1 = weights(params, "1", f1_extent, f1.sweep, options.weighted, 0.5)?;
+    ensure!(
+        whole_echo || options.whole_echo_coefficients.is_none(),
+        "Four coefficients require a saved phase=0 whole-echo acquisition"
+    );
+    let whole_echo_coefficients = options
+        .whole_echo_coefficients
+        .unwrap_or([1.0, 0.0, 0.0, 1.0]);
+    ensure!(
+        whole_echo_coefficients
+            .iter()
+            .any(|&coefficient| coefficient != 0.0),
+        "Invalid whole-echo processing coefficients"
+    );
+    let shear = if params.is_active("daslp") {
+        params
+            .number("daslp")
+            .filter(|slope| slope.is_finite())
+            .context("Invalid DAS shear slope")?
+    } else {
+        0.0
+    };
     let (coefficients, positive) = if paired {
         coefficients(params, options)?
+    } else if whole_echo {
+        ensure!(
+            options.coefficients.is_none(),
+            "Eight coefficients require paired phase=1,2 quadrature"
+        );
+        let [rr, ri, ir, ii] = whole_echo_coefficients;
+        (
+            [rr, ri, 0.0, 0.0, ir, ii, 0.0, 0.0],
+            options.positive.unwrap_or(false),
+        )
     } else {
         ensure!(
             options.coefficients.is_none(),
@@ -239,11 +297,21 @@ pub(crate) fn transform(
     for x in 0..n2 {
         for (t1, row) in rows.chunks_exact(n2).enumerate() {
             let [a, b] = row[x];
-            if paired {
+            if hypercomplex {
                 real[t1] = Complex32::new(a.re, b.re);
                 imag[t1] = Complex32::new(a.im, b.im);
             } else {
                 real[t1] = a;
+            }
+            if shear != 0.0 {
+                // VNMR rotates the F1 interferogram about the middle F2 bin
+                // before transforming F1 (ft2d.c, rotate4_center/rotate2_center).
+                let increment = if whole_echo { t1 / 2 } else { t1 };
+                let lp = -shear * increment as f64 * n2 as f64 / (n2 - 1) as f64;
+                let angle = -lp * (0.5 - x as f64 / (n2 - 1) as f64);
+                let phase = Complex32::from_polar(1.0, angle.to_radians() as f32);
+                real[t1] *= phase;
+                imag[t1] *= phase;
             }
         }
         real[increments..].fill(Complex32::default());
@@ -252,7 +320,7 @@ pub(crate) fn transform(
             prediction
                 .extend(&mut real)
                 .with_context(|| format!("F1 prediction at F2 point {x}, real channel"))?;
-            if paired {
+            if hypercomplex {
                 prediction
                     .extend(&mut imag)
                     .with_context(|| format!("F1 prediction at F2 point {x}, imaginary channel"))?;
@@ -267,11 +335,11 @@ pub(crate) fn transform(
             }
         }
         fft1.process_with_scratch(&mut real, &mut scratch1);
-        if paired {
+        if hypercomplex {
             fft1.process_with_scratch(&mut imag, &mut scratch1);
         }
         for y in (n1 / 2..n1).chain(0..n1 / 2) {
-            if paired {
+            if hypercomplex {
                 points.push([
                     Complex32::new(real[y].re, imag[y].re),
                     Complex32::new(real[y].im, imag[y].im),
@@ -515,12 +583,53 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn quadrupolar_processing_matches_original_vnmr() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quadrupolar");
+        for (case, paired) in [("mqmas-shear", true), ("stmas-whole", false)] {
+            let dataset = Dataset::open(&fixture.join(format!("{case}.fid"))).unwrap();
+            let options = Options {
+                weighted: true,
+                positive: Some(paired),
+                ..Options::default()
+            };
+            let spectrum = transform(&dataset, &dataset.params, &options).unwrap();
+            let reference = std::fs::read(fixture.join(format!("{case}.dat"))).unwrap();
+            let n1 = spectrum.f1.count;
+            let n2 = spectrum.f2.count;
+            let stored = reference[88..].as_chunks::<16>().0;
+            assert_eq!(stored.len(), n1 * n2, "{case} grid {n1}x{n2}");
+            let mut total = 0.0;
+            let mut error = 0.0;
+            for (index, bytes) in stored.iter().enumerate() {
+                let [a, b] = spectrum.points[(index % n2) * n1 + index / n2];
+                for (expected, actual) in bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_be_bytes(*w))
+                    .zip([a.re, a.im, b.re, b.im])
+                {
+                    total += f64::from(expected).powi(2);
+                    error += f64::from(expected - actual).powi(2);
+                }
+            }
+            eprintln!("{case}: relative error {}", (error / total).sqrt());
+            assert!(
+                (error / total).sqrt() < 1e-5,
+                "{case}: {}",
+                (error / total).sqrt()
+            );
+        }
+    }
+
+    #[test]
     fn j_resolved_rotate_and_fold_follow_the_vnmr_grid() {
         let axis = FrequencyAxis {
             count: 4,
             reference: 0.0,
             sweep: 2000.0,
             divisor: 1.0,
+            display_scale: 1.0,
         };
         let mut spectrum = Spectrum {
             f1: axis.clone(),

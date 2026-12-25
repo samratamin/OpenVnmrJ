@@ -26,6 +26,15 @@ extern double satdly, satfrq, satpwr;
 extern char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name);
+double getvalnwarn(const char *name);
+void getstrnwarn(const char *name, char result[MAXSTR]);
+#ifndef CURRENT
+#define CURRENT 1
+#endif
+int var_active(const char *name, int tree);
+#define isactive(name) var_active((name), CURRENT)
+int S_getarray(const char *name, double *values, int bytes);
+#define getarray(name, values) S_getarray((name), (values), sizeof(values))
 void getstr(const char *name, char result[MAXSTR]);
 int getflag(const char *name);
 void settable(codeint table, int count, const int *values);

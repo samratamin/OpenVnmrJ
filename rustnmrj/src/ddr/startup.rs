@@ -48,6 +48,7 @@ impl Startup {
         runtime: &Path,
         site_globals: &Path,
         status_decoupling: bool,
+        quadrupolar: bool,
     ) -> Result<Self> {
         let system = Parameters::open(&runtime.join("conpar")).context("Read the 400-MR conpar")?;
         let globals = Parameters::open(site_globals).context("Read the 400-MR VNMR globals")?;
@@ -141,7 +142,8 @@ impl Startup {
         let observe = params.text("tn").context("Missing observe nucleus tn")?;
         let decouple = params.text("dn").context("Missing decoupler nucleus dn")?;
         ensure!(
-            matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1")),
+            matches!((observe, decouple), ("H1", "H1" | "C13") | ("C13", "H1"))
+                || quadrupolar && decouple == "H1" && quadrupolar_frequency(observe).is_some(),
             "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
         );
         let channels = [
@@ -547,6 +549,8 @@ impl Rf {
                 .is_some_and(|frequency| (98.0..=103.0).contains(&frequency));
         let (low, high) = if nucleus == "H1" && !parked {
             (395.0, 405.0)
+        } else if let Some(nominal) = quadrupolar_frequency(nucleus) {
+            (nominal * 0.9875, nominal * 1.0125)
         } else {
             (98.0, 103.0)
         };
@@ -711,6 +715,40 @@ fn attenuator(power: f64) -> u32 {
         (loss, 0)
     };
     !(pad | ((loss as u8 & 63).reverse_bits() >> 1)) as u32
+}
+
+// Nominal low-band 400 MHz frequencies from common/nuctables/nuctab4e.
+pub(super) fn quadrupolar_frequency(nucleus: &str) -> Option<f64> {
+    Some(match nucleus {
+        "B11" => 128.317,
+        "O17" => 54.2187,
+        "Na23" => 105.8,
+        "Al27" => 104.214,
+        "Sc45" => 97.1526,
+        "V51" => 105.1154,
+        "Mn55" => 99.1436,
+        "Co59" => 94.446,
+        "Cu63" => 106.0071,
+        "Cu65" => 113.558,
+        "Ga69" => 96.0011,
+        "Ga71" => 121.9646,
+        "As75" => 68.4963,
+        "Br79" => 100.208,
+        "Br81" => 107.984,
+        "Rb85" => 38.6124,
+        "Rb87" => 130.859,
+        "Nb93" => 97.7564,
+        "In113" => 87.4366,
+        "In115" => 87.6245,
+        "Sb121" => 95.7072,
+        "Sb123" => 51.827,
+        "I127" => 80.0196,
+        "Cs133" => 52.4627,
+        "Ba135" => 39.7279,
+        "Ba137" => 44.44,
+        "La139" => 56.4991,
+        _ => return None,
+    })
 }
 
 fn tuning(mhz: f64) -> Result<[u32; TUNING_WORDS]> {
