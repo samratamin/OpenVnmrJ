@@ -125,6 +125,7 @@ impl Startup {
                     | "jmasnca2d"
                     | "jmasnco2d"
                     | "fsredor"
+                    | "pboxonepul"
             )
         ) || params
             .text("seqfil")

@@ -14,9 +14,9 @@ use anyhow::{Context, Result, ensure};
 use super::super::{CTSS, PHASE_TABLE, RT_TABLE, TASSIGN};
 
 pub(in super::super::super) struct PboxOnepul {
-    shapes: [Rsnob; 2],
-    shape_indices: [usize; 2],
-    third_width: f64,
+    shapes: [Rsnob; 3],
+    shape_indices: [usize; 3],
+    third_rf: bool,
     padding: [u64; 2],
 }
 
@@ -24,7 +24,7 @@ impl PboxOnepul {
     pub(in super::super::super) fn read_elements(params: &Parameters) -> Result<Vec<Self>> {
         let array = params.text("array").unwrap_or_default().trim();
         if array.is_empty() {
-            return Ok(vec![Self::read(params, [0; 2])?]);
+            return Ok(vec![Self::read(params, [0; 3])?]);
         }
         let (channel, field) = (1..=3)
             .find_map(|index| {
@@ -45,8 +45,8 @@ impl PboxOnepul {
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                let mut shape_indices = [0; 2];
-                if channel < 2 && matches!(field, "pw" | "of" | "ph") {
+                let mut shape_indices = [0; 3];
+                if matches!(field, "pw" | "of" | "ph") {
                     shape_indices[channel] = index;
                 }
                 selected.set(array, value.clone());
@@ -55,7 +55,7 @@ impl PboxOnepul {
             .collect()
     }
 
-    fn read(params: &Parameters, shape_indices: [usize; 2]) -> Result<Self> {
+    fn read(params: &Parameters, shape_indices: [usize; 3]) -> Result<Self> {
         ensure!(
             ["obs", "dec", "dec2"]
                 .into_iter()
@@ -68,6 +68,7 @@ impl PboxOnepul {
         let shapes = [
             Rsnob::read_group(params, "Asft1")?,
             Rsnob::read_group(params, "Asft2")?,
+            Rsnob::read_group(params, "Asft3")?,
         ];
         let rate = saved_rate(params)?;
         let rotor = (CLOCK / rate + 0.5).floor() / CLOCK;
@@ -84,7 +85,7 @@ impl PboxOnepul {
         Ok(Self {
             shapes,
             shape_indices,
-            third_width: Rsnob::read_group(params, "Asft3")?.nominal,
+            third_rf: params.text("rfchannel") == Some("123"),
             padding,
         })
     }
@@ -126,7 +127,7 @@ impl PboxOnepul {
             "400-MR pboxonepul uses RF2 for proton decoupling"
         );
         let fine = number(&format!("aH{mode}"), 0.0, 4095.0)?;
-        let duty = duty_pulse + self.shapes[0].nominal + self.shapes[1].nominal + self.third_width;
+        let duty = duty_pulse + self.shapes.iter().map(|shape| shape.nominal).sum::<f64>();
         let sampling = acquire + recovery + acquisition_delay;
         let on = duty + if fine > 0.0 { sampling } else { 0.0 };
         let total = duty + sampling + scan.d1 as f64 / CLOCK + 4e-6;
@@ -136,6 +137,10 @@ impl PboxOnepul {
         );
 
         let [first, second] = [self.playback(patterns, 0)?, self.playback(patterns, 1)?];
+        let third = self
+            .third_rf
+            .then(|| self.playback(patterns, 2))
+            .transpose()?;
         let mut phase_code = table(4, false);
         phase_code.extend([TASSIGN, 4, CTSS, PHASE_OPH]);
         let mut events = vec![
@@ -150,6 +155,11 @@ impl PboxOnepul {
             Event::FinePower(power(number("aX90", 0.01, 4095.0)?)),
             amplifier(0, false),
             amplifier(1, false),
+        ];
+        if self.third_rf {
+            events.push(amplifier(2, false));
+        }
+        events.extend([
             Event::Delay(scan.d1),
             Event::SpareLine {
                 channel: 0,
@@ -165,7 +175,7 @@ impl PboxOnepul {
             Event::Delay(160),
             observe_pulse(pulse, 0, None),
             Event::Delay(1600),
-        ];
+        ]);
         events.extend([
             amplifier(0, true),
             Event::CoarsePower {
@@ -176,7 +186,7 @@ impl PboxOnepul {
             Event::PhaseCode(table(1, true)),
             phase(0, 1),
         ]);
-        self.before_shape(&mut events, false);
+        self.before_shape(&mut events, 1);
         events.push(observe_pulse(first.ticks, 1, Some(first)));
         events.extend([
             Event::Delay(self.padding[1]),
@@ -184,28 +194,44 @@ impl PboxOnepul {
             Event::Delay(1600),
         ]);
 
-        // NVPSG repeats the RF1/RF2 pair when its three-channel test is used
-        // with two transmitters. RF3 contributes its nominal width to the
-        // legacy duty estimate but has no playback or power commands here.
+        // NVPSG repeats the RF1/RF2 pair on a two-transmitter console.
         for pass in 0..2 {
-            events.extend([amplifier(0, true), amplifier(1, true)]);
-            self.set_power_pair(&mut events);
+            let triplet = (pass == 1).then_some(third.as_ref()).flatten();
+            let channels = if triplet.is_some() { 3 } else { 2 };
+            for channel in 0..channels {
+                events.push(amplifier(channel, true));
+            }
+            self.set_group_power(&mut events, channels);
             events.push(phase(0, 1));
             if pass == 0 {
                 events.push(Event::PhaseCode(table(2, true)));
             }
             events.push(phase(1, 2));
-            self.before_shape(&mut events, true);
-            let mut pair =
-                ShapedPair::read([Some(first), Some(second)], [PHASE_TABLE; 2], 0.0, 0.0)?
-                    .context("Missing 400-MR Pbox pair")?;
-            pair.tables = [Some(lookup(1)), Some(lookup(2))];
-            events.push(Event::ShapedPair(pair));
-            events.extend([
-                amplifier(0, false),
-                amplifier(1, false),
-                Event::Delay(self.padding[1]),
-            ]);
+            if let Some(third) = triplet {
+                events.push(Event::PhaseCode(table(3, true)));
+                events.push(phase(2, 3));
+                self.before_shape(&mut events, 3);
+                let mut group = ShapedPair::read(
+                    [Some(first), Some(second), Some(*third)],
+                    [PHASE_TABLE; 3],
+                    0.0,
+                    0.0,
+                )?
+                .context("Missing 400-MR Pbox triplet")?;
+                group.tables = [Some(lookup(1)), Some(lookup(2)), Some(lookup(3))];
+                events.push(Event::ShapedTriplet(group));
+            } else {
+                self.before_shape(&mut events, 2);
+                let mut pair =
+                    ShapedPair::read([Some(first), Some(second)], [PHASE_TABLE; 2], 0.0, 0.0)?
+                        .context("Missing 400-MR Pbox pair")?;
+                pair.tables = [Some(lookup(1)), Some(lookup(2))];
+                events.push(Event::ShapedPair(pair));
+            }
+            for channel in 0..channels {
+                events.push(amplifier(channel, false));
+            }
+            events.push(Event::Delay(self.padding[1]));
             if pass == 0 {
                 events.extend([Event::Delay(1600), Event::Delay(1600)]);
             }
@@ -236,8 +262,11 @@ impl PboxOnepul {
                 programmed = true;
             }
         }
+        events.push(amplifier(0, true));
+        if self.third_rf {
+            events.push(amplifier(2, true));
+        }
         events.extend([
-            amplifier(0, true),
             Event::Delay(delay_ticks(recovery)),
             Event::StartAcquisition(delay_ticks(acquisition_delay)),
             Event::Acquire(delay_ticks(acquire)),
@@ -256,6 +285,9 @@ impl PboxOnepul {
             ]);
         }
         events.extend([amplifier(0, false), amplifier(1, false)]);
+        if self.third_rf {
+            events.push(amplifier(2, false));
+        }
         Ok(Element {
             events,
             phase_code,
@@ -271,8 +303,8 @@ impl PboxOnepul {
         patterns.generated_playback(channel, &name, &text, shape.nominal)
     }
 
-    fn set_power_pair(&self, events: &mut Vec<Event>) {
-        for channel in 0..2 {
+    fn set_group_power(&self, events: &mut Vec<Event>, channels: usize) {
+        for channel in 0..channels {
             events.push(Event::CoarsePower {
                 channel,
                 power: self.shapes[channel].coarse,
@@ -282,12 +314,15 @@ impl PboxOnepul {
             Event::FinePower(power(self.shapes[0].fine)),
             Event::DecFinePower(power(self.shapes[1].fine)),
         ]);
+        if channels == 3 {
+            events.push(Event::ThirdFinePower(power(self.shapes[2].fine)));
+        }
     }
 
-    fn before_shape(&self, events: &mut Vec<Event>, simultaneous: bool) {
-        events.extend([Event::Delay(240), amplifier(0, false)]);
-        if simultaneous {
-            events.push(amplifier(1, false));
+    fn before_shape(&self, events: &mut Vec<Event>, channels: usize) {
+        events.push(Event::Delay(240));
+        for channel in 0..channels {
+            events.push(amplifier(channel, false));
         }
         events.extend([Event::Delay(self.padding[0]), Event::Delay(160)]);
     }

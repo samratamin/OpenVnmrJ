@@ -390,12 +390,14 @@ pub(super) enum Event {
         icat_step: u32,
     },
     DecFinePower(u32),
+    ThirdFinePower(u32),
     CoarsePower {
         channel: usize,
         power: f64,
     },
     PulsePair(PulsePair),
     ShapedPair(ShapedPair),
+    ShapedTriplet(ShapedPair<3>),
     Gradient(Gradient),
     GradientLevel(u32),
     ProgramStart {
@@ -491,26 +493,26 @@ pub(super) struct HardwareLoop {
     pub body: Vec<Event>,
 }
 
-pub(super) struct ShapedPair {
-    pub shapes: [Option<Playback>; 2],
-    pub phases: [u32; 2],
-    pub tables: [Option<custom::TablePhase>; 2],
-    pub padding: [u64; 2],
+pub(super) struct ShapedPair<const CHANNELS: usize = 2> {
+    pub shapes: [Option<Playback>; CHANNELS],
+    pub phases: [u32; CHANNELS],
+    pub tables: [Option<custom::TablePhase>; CHANNELS],
+    pub padding: [u64; CHANNELS],
     pub recovery: [u64; 2],
     pub total: u64,
 }
 
-impl ShapedPair {
+impl<const CHANNELS: usize> ShapedPair<CHANNELS> {
     pub(super) fn read(
-        shapes: [Option<Playback>; 2],
-        phases: [u32; 2],
+        shapes: [Option<Playback>; CHANNELS],
+        phases: [u32; CHANNELS],
         before: f64,
         after: f64,
     ) -> Result<Option<Self>> {
         let widths = shapes
             .each_ref()
             .map(|shape| shape.as_ref().map_or(0, |shape| shape.ticks));
-        let longest = widths[0].max(widths[1]);
+        let longest = widths.iter().copied().max().unwrap_or(0);
         if longest == 0 {
             return Ok(None);
         }
@@ -532,7 +534,7 @@ impl ShapedPair {
         Ok(Some(Self {
             shapes,
             phases,
-            tables: [None, None],
+            tables: std::array::from_fn(|_| None),
             padding,
             recovery,
             total: recovery[0] + longest + recovery[1],
@@ -645,6 +647,13 @@ impl Element {
             ) || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
                 || matches!(event, Event::ShapedPair(pair) if pair.shapes[1].is_some())
         })
+    }
+
+    pub(super) fn uses_third_transmitter(&self) -> bool {
+        Event::any(
+            &self.events,
+            &|event| matches!(event, Event::ShapedTriplet(group) if group.shapes[2].is_some()),
+        )
     }
 
     pub fn needs_rf2(&self) -> bool {
@@ -763,11 +772,13 @@ impl Event {
             Self::FinePower(_)
             | Self::VariableFinePower { .. }
             | Self::DecFinePower(_)
+            | Self::ThirdFinePower(_)
             | Self::PhaseCode(_)
             | Self::GradientLevel(_) => 0,
             Self::CoarsePower { .. } => 4,
             Self::PulsePair(ref pair) => pair.total,
             Self::ShapedPair(ref pair) => pair.total,
+            Self::ShapedTriplet(ref group) => group.total,
             Self::Gradient(gradient) => gradient.ticks,
         }
     }
@@ -781,6 +792,7 @@ impl Event {
             Self::Pulse { table, .. } => std::slice::from_ref(table),
             Self::PulsePair(pair) => &pair.tables,
             Self::ShapedPair(pair) => &pair.tables,
+            Self::ShapedTriplet(group) => &group.tables,
             _ => &[],
         }
     }
@@ -814,9 +826,11 @@ impl Event {
                 | Self::TransmitGate { .. }
                 | Self::Pulse { channel: 1, .. }
                 | Self::DecFinePower(_)
+                | Self::ThirdFinePower(_)
                 | Self::CoarsePower { .. }
                 | Self::PulsePair(_)
                 | Self::ShapedPair(_)
+                | Self::ShapedTriplet(_)
                 | Self::GradientLevel(_)
                 | Self::PhaseCode(_)
         )

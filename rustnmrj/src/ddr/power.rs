@@ -225,3 +225,94 @@ pub(super) fn check_three_channel_solids(
     }
     Ok(())
 }
+
+// The three-RF Pbox sequence uses the generic timeline. Bound each physical
+// channel at its largest commanded power for the total emitted RF duration.
+pub(super) fn check_pbox_rf3(
+    params: &Parameters,
+    globals: &Parameters,
+    startup: &Startup,
+    scan: Scan,
+    elements: &[Element],
+) -> Result<()> {
+    for (channel, name) in startup.coarse_parameters().into_iter().enumerate() {
+        let number = channel + 1;
+        let alarm = Alarm::from_site(globals, &startup.system, &format!("rf{number}"))?;
+        let initial_coarse = params
+            .number(name)
+            .with_context(|| format!("Missing RF{number} {name}"))?;
+        let mut energy = 0.0;
+        for (index, element) in elements.iter().enumerate() {
+            let mut coarse = initial_coarse;
+            let mut fine = 0;
+            let mut ticks = 0;
+            let mut transmitting = false;
+            for event in &element.events {
+                if transmitting {
+                    ticks += event.ticks();
+                }
+                match *event {
+                    Event::CoarsePower {
+                        channel: target,
+                        power,
+                    } if target == channel => {
+                        coarse = coarse.max(power);
+                    }
+                    Event::FinePower(word) if channel == 0 => fine = fine.max(word),
+                    Event::DecFinePower(word) if channel == 1 => fine = fine.max(word),
+                    Event::ThirdFinePower(word) if channel == 2 => fine = fine.max(word),
+                    Event::Pulse {
+                        channel: target,
+                        width,
+                        ..
+                    } if target == channel => ticks += width,
+                    Event::ShapedPair(ref pair) => {
+                        ticks += pair
+                            .shapes
+                            .get(channel)
+                            .and_then(Option::as_ref)
+                            .map_or(0, |shape| shape.ticks);
+                    }
+                    Event::ShapedTriplet(ref group) => {
+                        ticks += group.shapes[channel]
+                            .as_ref()
+                            .map_or(0, |shape| shape.ticks);
+                    }
+                    Event::TransmitGate {
+                        channel: target,
+                        on,
+                    } if target == channel => {
+                        transmitting = on;
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(
+                !transmitting,
+                "400-MR Pbox RF{number} remains on after readout"
+            );
+            if ticks == 0 {
+                energy = alarm.cool(energy, scan.d1 as f64 / CLOCK * f64::from(scan.nt));
+                continue;
+            }
+            let seconds = ticks as f64 / CLOCK;
+            let duty_cycle = -(scan.d1 as f64 / CLOCK + seconds) / alarm.time_constant;
+            let repeat = duty_cycle * f64::from(scan.nt);
+            let full_power = alarm.calibration
+                * 10.0_f64
+                    .powf((startup.channels[channel].upper_coarse_power(coarse)? - 47.0) / 10.0);
+            let amplitude = f64::from((fine + 1).min(65535)) / 65535.0;
+            let heat = full_power * amplitude.powi(2) * alarm.pulse_integral(seconds);
+            let first = energy * duty_cycle.exp() + heat;
+            energy = energy * repeat.exp() + heat * repeat.exp_m1() / duty_cycle.exp_m1();
+            let peak = first.max(energy);
+            ensure!(
+                first.is_finite() && energy.is_finite() && peak <= alarm.limit,
+                "RF{number} thermal energy {peak:.4} exceeds the site limit {:.4} in pboxonepul FID {}",
+                alarm.limit,
+                index + 1
+            );
+        }
+    }
+    Ok(())
+}

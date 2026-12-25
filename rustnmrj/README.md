@@ -639,9 +639,11 @@ Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_
 or `--inspect-ddr-site` to compile offline. The commands default to console
 IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
 The 400-MR VARDDS compiler has original NVPSG reference fixtures for all 162 stock Solidspack sequence names across the tested VARDDS configurations.
-`pboxonepul` follows the original two-transmitter path and generates its
-r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
-needs an RF3 profile.
+`pboxonepul` generates its r-SNOB waveforms from saved settings on the
+two-transmitter profile and the `123` three-transmitter VARDDS site with one
+DDR receiver. The three-transmitter comparison covers unequal waveform
+durations, signed RF3 offsets, a saved RF3 offset array and RF2 TPPM, CW or
+inactive readout. Each transmitter is checked against its site RF limits.
 The stock 400-MR has two RF transmitters and a separate lock channel. See the
 [Agilent 400-MR specifications](https://www.agilent.com/library/applications/0199933800b.pdf#page=30)
 and [Agilent 400-MR DD2 data sheet](https://www.manuallib.com/download/pdf11/AGILENT-400-MR-DD2-MAGNETIC-RESONANCE-SYSTEM-DATA-SHEET.PDF#page=2).

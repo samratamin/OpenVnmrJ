@@ -450,6 +450,9 @@ impl Program {
                 &elements,
             )?;
         }
+        if startup.channels.len() == 3 && params.text("seqfil") == Some("pboxonepul") {
+            super::power::check_pbox_rf3(&params, &site_globals, &startup, scan, &elements)?;
+        }
         if sequence.allows_custom_adc() && params.is_active("rof3") {
             ensure!(
                 elements.iter().all(Element::uses_adc_windows),
@@ -538,6 +541,7 @@ impl Program {
                     .solid
                     .as_ref()
                     .is_some_and(Onepul::uses_third_transmitter)
+                    || element.uses_third_transmitter()
                 {
                     active |= 8;
                 }
@@ -1020,6 +1024,30 @@ impl Timeline<'_> {
         Ok(())
     }
 
+    fn aligned_shapes<const CHANNELS: usize>(
+        &self,
+        fifo: &mut Fifo,
+        group: &super::sequence::ShapedPair<CHANNELS>,
+    ) {
+        let active = self
+            .channel
+            .filter(|&channel| group.shapes.get(channel).is_some_and(Option::is_some));
+        emit_aligned_pair(fifo, active, &group.tables, group.total, |fifo, channel| {
+            let shape = group.shapes[channel].as_ref().unwrap();
+            fifo.delay(group.padding[channel]);
+            emit_rf_pulse(
+                fifo,
+                group.phases[channel],
+                [group.recovery[0], shape.ticks, group.recovery[1]],
+                Some(shape),
+                group.tables[channel].as_ref(),
+                self.rf_gates[channel],
+            );
+            fifo.pending.push(0x1800_ffff);
+            fifo.delay(group.padding[channel]);
+        });
+    }
+
     fn emit_timed(&mut self, fifo: &mut Fifo, event: &Event) -> Result<()> {
         match *event {
             Event::StartAcquisition(ticks) if self.channel == Some(0) => {
@@ -1061,6 +1089,9 @@ impl Timeline<'_> {
             Event::DecFinePower(bits) if self.channel == Some(1) => {
                 fifo.pending.push(0x1c00_0000 | bits)
             }
+            Event::ThirdFinePower(bits) if self.channel == Some(2) => {
+                fifo.pending.push(0x1c00_0000 | bits)
+            }
             Event::ReceiverGate { on, ticks } => {
                 match self.node {
                     "rf1" if on => {
@@ -1086,8 +1117,8 @@ impl Timeline<'_> {
                 let gate = match (channel, blank) {
                     (0, true) => 0x0802_f000,
                     (0, false) => 0x0802_9029,
-                    (1, true) => 0x0802_e000,
-                    (1, false) => 0x0802_8028,
+                    (1 | 2, true) => 0x0802_e000,
+                    (1 | 2, false) => 0x0802_8028,
                     _ => unreachable!(),
                 };
                 fifo.pending.push(gate);
@@ -1173,27 +1204,12 @@ impl Timeline<'_> {
                 }
                 fifo.delay(event.ticks());
             }
-            Event::ShapedPair(ref pair) => {
+            Event::ShapedPair(ref pair) => self.aligned_shapes(fifo, pair),
+            Event::ShapedTriplet(ref group) => self.aligned_shapes(fifo, group),
+            Event::PulsePair(ref pair) => {
                 let active = self
                     .channel
-                    .filter(|&channel| pair.shapes[channel].is_some());
-                emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
-                    let shape = pair.shapes[channel].as_ref().unwrap();
-                    fifo.delay(pair.padding[channel]);
-                    emit_rf_pulse(
-                        fifo,
-                        pair.phases[channel],
-                        [pair.recovery[0], shape.ticks, pair.recovery[1]],
-                        Some(shape),
-                        pair.tables[channel].as_ref(),
-                        self.rf_gates[channel],
-                    );
-                    fifo.pending.push(0x1800_ffff);
-                    fifo.delay(pair.padding[channel]);
-                });
-            }
-            Event::PulsePair(ref pair) => {
-                let active = self.channel.filter(|&channel| pair.widths[channel] > 0);
+                    .filter(|&channel| pair.widths.get(channel).is_some_and(|&width| width > 0));
                 emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
                     emit_rf_pulse(
                         fifo,
@@ -1226,31 +1242,24 @@ impl Timeline<'_> {
 fn emit_aligned_pair(
     fifo: &mut Fifo,
     active: Option<usize>,
-    tables: &[Option<crate::psg::custom::TablePhase>; 2],
+    tables: &[Option<crate::psg::custom::TablePhase>],
     total: u64,
     play: impl FnOnce(&mut Fifo, usize),
 ) {
-    let definition = |fifo: &mut Fifo, channel: usize| {
-        if let Some(table) = &tables[channel]
-            && !table.definition.is_empty()
-        {
-            emit_phase_code(fifo, &table.definition);
+    let definitions = |fifo: &mut Fifo, tables: &[Option<crate::psg::custom::TablePhase>]| {
+        for table in tables.iter().flatten() {
+            if !table.definition.is_empty() {
+                emit_phase_code(fifo, &table.definition);
+            }
         }
     };
-    match active {
-        Some(0) => {
-            play(fifo, 0);
-            definition(fifo, 1);
-        }
-        Some(1) => {
-            definition(fifo, 0);
-            play(fifo, 1);
-        }
-        _ => {
-            definition(fifo, 0);
-            definition(fifo, 1);
-            fifo.delay(total);
-        }
+    if let Some(channel) = active {
+        definitions(fifo, &tables[..channel]);
+        play(fifo, channel);
+        definitions(fifo, &tables[channel + 1..]);
+    } else {
+        definitions(fifo, tables);
+        fifo.delay(total);
     }
 }
 

@@ -525,3 +525,11 @@ The five `400mr-rf3-dcptan-*.par` captures compare the stock constant HY
 and YX contacts, including RF2 CW during YX transfer, TPPM or SPINAL
 acquisition, disabled acquisition decoupling and zero RF1 fine power.
 Each case runs through the simulator for completion and acknowledged abort.
+
+### Three-transmitter Pbox records
+
+The three `400mr-rf3-pboxonepul*.par` captures use the synthetic `123`
+VARDDS site with one DDR receiver. The fixtures cover three r-SNOB pulses,
+an RF3 pulse longer than both other pulses, signed per-channel offsets and
+a saved two-element RF3 offset array. Readout covers TPPM, CW and inactive
+RF2. Controller records include the RF3 waveform and matched pulse centers.

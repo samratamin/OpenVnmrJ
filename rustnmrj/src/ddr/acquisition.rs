@@ -182,6 +182,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-dual-hetcorxyr-single.par", 2),
     ("400mr-dual-hetcorxyr-off.par", 2),
     ("400mr-dual-hetcorxyr-tilt-offset.par", 8),
+    ("400mr-rf3-pboxonepul.par", 1),
+    ("400mr-rf3-pboxonepul-longest.par", 1),
+    ("400mr-rf3-pboxonepul-array.par", 2),
     ("400mr-rf3-passive.par", 1),
     ("400mr-rf3-trapdorycpx-cw.par", 2),
     ("400mr-rf3-trapdorycpx-tppm.par", 1),
@@ -2640,6 +2643,59 @@ mod tests {
                 &fixtures.join("sites/400mr-dual"),
             );
         }
+    }
+
+    #[test]
+    fn third_pbox_shaped_pulse_matches_original_rf_and_timing() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in [
+            "400mr-rf3-pboxonepul.par",
+            "400mr-rf3-pboxonepul-longest.par",
+            "400mr-rf3-pboxonepul-array.par",
+        ] {
+            eprintln!("Original RF3 Pbox {case}");
+            compare_native_dds_records(&fixtures, case, &site);
+        }
+    }
+
+    #[test]
+    fn third_pbox_preflight_enforces_rf3_shape_power_and_site_heat() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let path = fixtures.join("400mr-rf3-pboxonepul-longest.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        let globals = fixtures.join("global");
+        let mut limited = fs::read(&globals).unwrap();
+        limited.extend_from_slice(
+            b"
+rf3elimit 1 1 100 0 0 2 1 0 1 64
+1 0.00000001
+0
+",
+        );
+        let limit = root.path().join("global");
+        fs::write(&limit, limited).unwrap();
+        let error = Program::from_mr_site(&path, &site, &limit, &BTreeMap::new(), None)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
+        let edits = BTreeMap::from([("aAsft3".to_owned(), 5000.0)]);
+        let error = Program::from_mr_site(&path, &site, &globals, &edits, None)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("aAsft3"), "{error:#}");
+
+        let mut limited = fs::read(&globals).unwrap();
+        limited.extend_from_slice(b"\nmaxattench3 1 1 63 -37 0.1 1 1 0 1 64\n1 40\n0\n");
+        fs::write(&limit, limited).unwrap();
+        let error = Program::from_mr_site(&path, &site, &limit, &BTreeMap::new(), None)
+            .err()
+            .expect("RF3 shape attenuation must be bounded by its own site limit");
+        assert!(format!("{error:#}").contains("outside"), "{error:#}");
     }
 
     #[test]
