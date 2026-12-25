@@ -1801,7 +1801,15 @@ mod tests {
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosthmqc.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hosthmqc-states.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostinept.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hosthmqc.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hosthmqc-states.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostcpmg.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostcpmg-off.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostcpmg-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostinept-refocused.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostinept-refocused.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq-static.par"),
@@ -1904,7 +1912,10 @@ mod tests {
                             | "400mr-hostretune.par"
                             | "400mr-hostoffsetdelay.par"
                             | "400mr-hostfslg.par"
+                            | "400mr-hostcpmg.par"
+                            | "400mr-hostcpmg-off.par"
                             | "400mr-hostinept.par"
+                            | "400mr-hosthmqc.par"
                             | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
                             | "400mr-hostmpseq-static.par"
@@ -1966,7 +1977,11 @@ mod tests {
                     | "400mr-hostretune.par"
                     | "400mr-hostoffsetdelay.par"
                     | "400mr-hostfslg.par"
+                    | "400mr-hostcpmg.par"
+                    | "400mr-hostcpmg-off.par"
                     | "400mr-hostinept.par"
+                    | "400mr-hosthmqc.par"
+                    | "400mr-hosthmqc-states.par"
                     | "400mr-hostinept-refocused.par"
                     | "400mr-hostmpseq.par"
                     | "400mr-hostmpseq-static.par"
@@ -2072,6 +2087,7 @@ mod tests {
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostelements.par"
+                    | "400mr-hosthmqc-states.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par"
                     | "400mr-homo2dj.par"

@@ -1120,6 +1120,7 @@ struct ExplicitAcquisition {
     closed: bool,
     receiver_off: bool,
     between_windows: bool,
+    adc_clock: bool,
     points: u32,
     ticks: u64,
 }
@@ -1143,6 +1144,10 @@ impl ExplicitAcquisition {
             !self.receiver_off,
             "Use rcvron before collecting another 400-MR acquisition window"
         );
+        ensure!(
+            !self.adc_clock,
+            "400-MR acquisition cannot mix CPMG and sweep-width windows"
+        );
         self.between_windows = false;
         let sw = params.number("sw").context("Missing 400-MR sweep width")?;
         let expected = params.number("np").context("Missing 400-MR sample count")?;
@@ -1160,6 +1165,32 @@ impl ExplicitAcquisition {
         Ok(Event::Acquire(ticks))
     }
 
+    fn adc_segment(&mut self, params: &Parameters, clocks: u32) -> Result<Event> {
+        ensure!(
+            !self.receiver_off,
+            "Use rcvron before collecting another 400-MR CPMG window"
+        );
+        ensure!(
+            self.points == 0,
+            "400-MR acquisition cannot mix CPMG and sweep-width windows"
+        );
+        self.between_windows = false;
+        self.adc_clock = true;
+        let ticks = u64::from(clocks) * 16;
+        self.ticks += ticks;
+        self.check_adc_duration(params)?;
+        Ok(Event::Acquire(ticks))
+    }
+
+    fn check_adc_duration(&self, params: &Parameters) -> Result<()> {
+        let available = delay_ticks(params.number("at").context("Missing 400-MR at")?);
+        ensure!(
+            self.ticks <= available,
+            "400-MR CPMG receiver windows exceed the configured acquisition time"
+        );
+        Ok(())
+    }
+
     fn repeat(&mut self, before: Self, count: u32, params: &Parameters) -> Result<()> {
         ensure!(
             self.receiver_off == before.receiver_off
@@ -1174,6 +1205,9 @@ impl ExplicitAcquisition {
         );
         self.points = points as u32;
         self.ticks = (self.ticks - before.ticks) * u64::from(count) + before.ticks;
+        if self.adc_clock {
+            self.check_adc_duration(params)?;
+        }
         Ok(())
     }
 
@@ -1183,11 +1217,19 @@ impl ExplicitAcquisition {
             !self.between_windows,
             "400-MR explicit acquisition segments must be contiguous to endacq after the last window"
         );
-        ensure!(
-            params.number("np") == Some(f64::from(self.points))
-                && params.number("at").map(delay_ticks) == Some(self.ticks),
-            "400-MR explicit acquisition must collect all saved points in the configured acquisition time"
-        );
+        if self.adc_clock {
+            ensure!(
+                self.ticks != 0,
+                "400-MR CPMG acquisition needs a receiver window"
+            );
+            self.check_adc_duration(params)?;
+        } else {
+            ensure!(
+                params.number("np") == Some(f64::from(self.points))
+                    && params.number("at").map(delay_ticks) == Some(self.ticks),
+                "400-MR explicit acquisition must collect all saved points in the configured acquisition time"
+            );
+        }
         self.active = false;
         self.closed = true;
         Ok(Event::EndAcquisition)
@@ -1261,19 +1303,27 @@ impl Custom {
                         event,
                         custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition
+                            | custom::Event::AdcWindow { .. }
                             | custom::Event::Delay(_)
                             | custom::Event::ReceiverGate(_)
                             | custom::Event::LoopBegin { .. }
                             | custom::Event::LoopEnd
-                    ) || acquisition.receiver_off
+                    ) || (acquisition.receiver_off || acquisition.ticks == 0)
                         && matches!(
                             event,
-                            custom::Event::Pulse { channel: 0, .. }
+                            custom::Event::PhaseCode(_)
                                 | custom::Event::SetPhase { channel: 0, .. }
                                 | custom::Event::ObserveFinePower(_)
                                 | custom::Event::VariableFinePower { channel: 0, .. }
-                                | custom::Event::CoarsePower { channel: 0, .. }
-                        ),
+                        )
+                        || acquisition.receiver_off
+                            && matches!(
+                                event,
+                                custom::Event::Pulse { channel: 0, .. }
+                                    | custom::Event::TransmitGate { channel: 0, .. }
+                                    | custom::Event::AmplifierBlank { channel: 0, .. }
+                                    | custom::Event::CoarsePower { channel: 0, .. }
+                            ),
                     "400-MR explicit acquisition requires rcvroff before RF1 operations between receiver windows"
                 );
             }
@@ -1296,6 +1346,7 @@ impl Custom {
                             | custom::Event::StartAcquisition(_)
                             | custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition
+                            | custom::Event::AdcWindow { .. }
                     ),
                     "400-MR real-time conditionals cannot change status, gate the receiver, wait for triggers or start/stop programmable decoupling"
                 );
@@ -1464,7 +1515,7 @@ impl Custom {
                     );
                     let acquiring = if acquisition.active {
                         ensure!(
-                            acquisition.points > 0
+                            acquisition.ticks > 0
                                 && repetitions[0] == repetitions[1]
                                 && repetitions[0] > 0,
                             "400-MR receiver loops need one prior sample window and a fixed positive count"
@@ -1597,6 +1648,20 @@ impl Custom {
                         events.push(acquisition.start(delay)?);
                     }
                     events.push(acquisition.segment(params, points, dwell)?);
+                }
+                custom::Event::AdcWindow { clocks, tail } => {
+                    ensure!(
+                        acquisition.active
+                            && !programmed[0]
+                            && !transmit[0]
+                            && (loops.is_empty()
+                                || loops
+                                    .last()
+                                    .is_some_and(|frame| frame.acquisition.is_some())),
+                        "400-MR CPMG requires startacq, idle RF1 and a validated receiver loop"
+                    );
+                    events.push(acquisition.adc_segment(params, clocks)?);
+                    events.push(Event::Delay(delay_ticks(tail)));
                 }
                 custom::Event::EndAcquisition => {
                     ensure!(
@@ -1881,12 +1946,17 @@ impl Custom {
                     events.push(Event::Delay(delay_ticks((seconds - settling).max(0.0))));
                 }
                 custom::Event::AmplifierBlank { channel, blank } => {
+                    let receiver_gap = channel == 0
+                        && acquisition.receiver_off
+                        && loops
+                            .last()
+                            .is_some_and(|frame| frame.acquisition.is_some());
                     ensure!(
                         !programmed[channel]
                             && !transmit[channel]
-                            && loops.is_empty()
+                            && (loops.is_empty() || receiver_gap)
                             && conditionals.is_empty(),
-                        "400-MR amplifier blanking requires idle RF outside loops and conditionals"
+                        "400-MR amplifier blanking requires idle RF in an acquisition gap or outside loops"
                     );
                     events.push(Event::AmplifierBlank { channel, blank });
                 }

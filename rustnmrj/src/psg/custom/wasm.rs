@@ -265,6 +265,7 @@ impl Program {
         linker.func_wrap("psg", "spare_line", spare_line)?;
         linker.func_wrap("psg", "startacq", startacq)?;
         linker.func_wrap("psg", "acquire", acquire)?;
+        linker.func_wrap("psg", "adc_window", adc_window)?;
         linker.func_wrap("psg", "endacq", endacq)?;
         linker.func_wrap("psg", "loop_begin", loop_begin)?;
         linker.func_wrap("psg", "loop_end", loop_end)?;
@@ -976,6 +977,23 @@ fn acquire(mut caller: Caller<'_, State<'_>>, points: f64, dwell: f64) -> Result
         ));
     }
     caller.data_mut().emit(Event::Acquire { points, dwell })
+}
+
+fn adc_window(mut caller: Caller<'_, State<'_>>, samples: f64, tail: f64) -> Result<(), Error> {
+    if !(10.0..=8_388_608.0).contains(&samples) || samples % 2.0 != 0.0 {
+        return Err(Error::new(
+            "400-MR CPMG window needs an even sample count of at least ten",
+        ));
+    }
+    if !(0.0..=2e-7).contains(&tail) {
+        return Err(Error::new(
+            "400-MR CPMG receiver tail cannot exceed one ADC period",
+        ));
+    }
+    caller.data_mut().emit(Event::AdcWindow {
+        clocks: samples as u32 / 2,
+        tail,
+    })
 }
 
 fn endacq(mut caller: Caller<'_, State<'_>>) -> Result<(), Error> {

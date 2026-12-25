@@ -63,6 +63,7 @@ HOST("receiver_gate") void psg_receiver_gate(int on);
 HOST("spare_line") void psg_spare_line(int line, int on);
 HOST("startacq") void psg_startacq(double delay);
 HOST("acquire") void psg_acquire(double points, double dwell);
+HOST("adc_window") void psg_adc_window(double points, double tail);
 HOST("endacq") void psg_endacq(void);
 HOST("delay") void psg_delay(double seconds);
 HOST("fine_power") void psg_fine_power(int channel, double amplitude);
@@ -1078,71 +1079,80 @@ typedef struct {
     double short_width;
 } IneptDecoupling;
 
-static void inept_parameter(char *value, const char *prefix, const char *sequence, int channel)
+static void transfer_parameter(char *value, const char *prefix, const char *sequence, int channel)
 {
+    size_t suffix_length = strlen(sequence) - 2;
+    const char *pair = sequence + suffix_length;
     strcpy(value, prefix);
-    int start = (int)strlen(prefix);
-    if (channel != 0)
-        value[start++] = sequence[4 + channel];
-    value[start++] = sequence[5] + ('a' - 'A');
-    value[start++] = sequence[6] + ('a' - 'A');
+    size_t position = strlen(prefix);
     if (channel == 0) {
-        value[start - 2] = sequence[5];
-        value[start - 1] = sequence[6];
+        value[position++] = pair[0];
+        value[position++] = pair[1];
+    } else {
+        value[position++] = pair[channel - 1];
+        value[position++] = pair[0] + ('a' - 'A');
+        value[position++] = pair[1] + ('a' - 'A');
     }
-    strcpy(value + start, "inept");
+    strcpy(value + position, sequence);
+    value[position + suffix_length] = '\0';
 }
 
-static double inept_number(const char *prefix, const char *name, int channel)
+static double transfer_number(const char *prefix, const char *name, int channel)
 {
     char parameter[20];
-    inept_parameter(parameter, prefix, name, channel);
+    transfer_parameter(parameter, prefix, name, channel);
     return getval(parameter);
+}
+
+static GP transfer_channels(const char *name)
+{
+    GP gp = {0};
+    strcpy(gp.seqName, name);
+    char parameter[20], value[MAXSTR];
+    transfer_parameter(parameter, "ch1", name, 0);
+    getstr(parameter, value);
+    if (strcmp(value, "obs") && strcmp(value, "dec"))
+        psg_abort("400-MR transfer source channel must be obs or dec");
+    strcpy(gp.ch1, value);
+    transfer_parameter(parameter, "ch2", name, 0);
+    getstr(parameter, value);
+    if (strcmp(value, "obs") && strcmp(value, "dec"))
+        psg_abort("400-MR transfer destination channel must be obs or dec");
+    strcpy(gp.ch2, value);
+    return gp;
 }
 
 GP getinept(const char *name)
 {
     if (strcmp(name, "ineptXH") && strcmp(name, "ineptHX"))
         psg_abort("400-MR getinept supports the two-channel ineptXH and ineptHX modules");
-    GP gp = {0};
-    strcpy(gp.seqName, name);
-    char parameter[20], value[MAXSTR];
-    inept_parameter(parameter, "ch1", name, 0);
-    getstr(parameter, value);
-    if (strcmp(value, "obs") && strcmp(value, "dec"))
-        psg_abort("400-MR INEPT source channel must be obs or dec");
-    strcpy(gp.ch1, value);
-    inept_parameter(parameter, "ch2", name, 0);
-    getstr(parameter, value);
-    if (strcmp(value, "obs") && strcmp(value, "dec"))
-        psg_abort("400-MR INEPT destination channel must be obs or dec");
-    strcpy(gp.ch2, value);
-    gp.a1 = inept_number("a", name, 1);
-    gp.a2 = inept_number("a", name, 2);
-    gp.pw1 = inept_number("pw1", name, 1);
-    gp.pw2 = inept_number("pw1", name, 2);
-    gp.pw3 = inept_number("pw2", name, 1);
-    gp.pw4 = inept_number("pw2", name, 2);
+    GP gp = transfer_channels(name);
+    gp.a1 = transfer_number("a", name, 1);
+    gp.a2 = transfer_number("a", name, 2);
+    gp.pw1 = transfer_number("pw1", name, 1);
+    gp.pw2 = transfer_number("pw1", name, 2);
+    gp.pw3 = transfer_number("pw2", name, 1);
+    gp.pw4 = transfer_number("pw2", name, 2);
     double half_first = (gp.pw1 > gp.pw2 ? gp.pw1 : gp.pw2) / 2.0;
     double half_second = (gp.pw3 > gp.pw4 ? gp.pw3 : gp.pw4) / 2.0;
-    gp.t1 = inept_number("t1", name, 0) - half_first;
+    gp.t1 = transfer_number("t1", name, 0) - half_first;
     gp.t2 = gp.t1 - half_first - half_second;
-    gp.t3 = inept_number("t2", name, 0) - half_first - half_second;
+    gp.t3 = transfer_number("t2", name, 0) - half_first - half_second;
     gp.t4 = gp.t3 - half_first;
     return gp;
 }
 
-static int inept_channel(const char *name)
+static int transfer_channel(const char *name)
 {
     if (!strcmp(name, "obs"))
         return 0;
     if (!strcmp(name, "dec"))
         return 1;
-    psg_abort("400-MR INEPT channel must be obs or dec");
+    psg_abort("400-MR transfer channel must be obs or dec");
     return 0;
 }
 
-static void inept_phase(int channel, codeint phase)
+static void transfer_phase(int channel, codeint phase)
 {
     if (channel == 0)
         txphase(phase);
@@ -1150,7 +1160,7 @@ static void inept_phase(int channel, codeint phase)
         decphase(phase);
 }
 
-static void inept_power(int channel, double power)
+static void transfer_power(int channel, double power)
 {
     if (channel == 0)
         obspwrf(power);
@@ -1158,7 +1168,7 @@ static void inept_power(int channel, double power)
         decpwrf(power);
 }
 
-static void inept_unblank(int channel)
+static void transfer_unblank(int channel)
 {
     if (channel == 0)
         obsunblank();
@@ -1171,23 +1181,23 @@ static void inept_gate(int channel, int on)
     psg_transmit_gate(channel, on);
 }
 
-static void inept_prepare(GP gp, int source, int target)
+static void transfer_prepare(GP gp, int source, int target)
 {
-    inept_power(source, gp.a1);
-    inept_power(target, gp.a2);
-    inept_unblank(source);
-    inept_unblank(target);
+    transfer_power(source, gp.a1);
+    transfer_power(target, gp.a2);
+    transfer_unblank(source);
+    transfer_unblank(target);
 }
 
 static void inept_magic(const MPSEQ *train, double width, codeint phase)
 {
     int channel = mpseq_channel(train);
-    inept_power(channel, train->a);
+    transfer_power(channel, train->a);
     if (channel == 0)
         rgpulse(width, phase, 0.0, 0.0);
     else
         decrgpulse(width, phase, 0.0, 0.0);
-    inept_unblank(channel);
+    transfer_unblank(channel);
 }
 
 static void inept_wait(GP gp, int source, int target, double time, const IneptDecoupling *window)
@@ -1201,7 +1211,7 @@ static void inept_wait(GP gp, int source, int target, double time, const IneptDe
         _mpseqoff(window->program.mps);
         if (window->short_width > 0.0)
             inept_magic(&window->program.mps, window->short_width, one);
-        inept_prepare(gp, source, target);
+        transfer_prepare(gp, source, target);
     }
     delay(time);
 }
@@ -1215,10 +1225,10 @@ static void inept_pair(int source, int target, double first, double second,
     int secondary = 1 - primary;
     double overlap = first > second ? second : first;
     double padding = ((first > second ? first : second) - overlap) / 2.0;
-    inept_unblank(primary);
-    inept_unblank(secondary);
-    inept_phase(primary, first_phase);
-    inept_phase(secondary, second_phase);
+    transfer_unblank(primary);
+    transfer_unblank(secondary);
+    transfer_phase(primary, first_phase);
+    transfer_phase(secondary, second_phase);
     inept_gate(primary, 1);
     delay(padding);
     inept_gate(secondary, 1);
@@ -1231,23 +1241,23 @@ static void inept_pair(int source, int target, double first, double second,
 static void inept_transfer(GP gp, const codeint phases[6], int refocused,
                           const IneptDecoupling *first, const IneptDecoupling *second)
 {
-    int source = inept_channel(gp.ch1);
-    int target = inept_channel(gp.ch2);
+    int source = transfer_channel(gp.ch1);
+    int target = transfer_channel(gp.ch2);
     if (source == target)
         psg_abort("400-MR INEPT requires independent RF channels");
 
-    inept_phase(source, phases[0]);
-    inept_phase(target, phases[1]);
-    inept_prepare(gp, source, target);
+    transfer_phase(source, phases[0]);
+    transfer_phase(target, phases[1]);
+    transfer_prepare(gp, source, target);
     inept_wait(gp, source, target, gp.t1, first);
     inept_pair(source, target, gp.pw1, gp.pw2, phases[0], phases[1]);
-    inept_phase(source, phases[2]);
-    inept_phase(target, phases[3]);
+    transfer_phase(source, phases[2]);
+    transfer_phase(target, phases[3]);
     inept_wait(gp, source, target, gp.t2, first);
     inept_pair(source, target, gp.pw3, gp.pw4, phases[2], phases[3]);
     if (refocused) {
-        inept_phase(source, phases[4]);
-        inept_phase(target, phases[5]);
+        transfer_phase(source, phases[4]);
+        transfer_phase(target, phases[5]);
         inept_wait(gp, source, target, gp.t3, second);
         inept_pair(source, target, gp.pw1, gp.pw2, phases[4], phases[5]);
         inept_wait(gp, source, target, gp.t4, second);
@@ -1283,4 +1293,116 @@ void _ineptrefdec2(GP gp, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
     const IneptDecoupling first_window = {first, first_phase, first_short};
     const IneptDecoupling second_window = {second, second_phase, second_short};
     inept_transfer(gp, phases, 1, &first_window, &second_window);
+}
+
+GP gethmqc(const char *name)
+{
+    if (strcmp(name, "hmqcXH") && strcmp(name, "hmqcHX"))
+        psg_abort("400-MR gethmqc supports the two-channel hmqcXH and hmqcHX modules");
+    GP gp = transfer_channels(name);
+    gp.a1 = transfer_number("a", name, 1);
+    gp.a2 = transfer_number("a", name, 2);
+    gp.pw1 = transfer_number("pw", name, 1);
+    gp.pw2 = transfer_number("pw", name, 2);
+    gp.t1 = transfer_number("t", name, 0) - gp.pw1 / 2.0;
+    gp.t2 = getval("d2") / 2.0 - gp.pw1 / 2.0 - gp.pw2 / 2.0;
+    if (gp.t2 < 0.0)
+        gp.t2 = 0.0;
+    return gp;
+}
+
+static void hmqc_pulse(int channel, double width, codeint phase)
+{
+    if (!(width >= 0.05e-6 && width <= 100e-6))
+        psg_abort("400-MR HMQC pulse width must be 0.05–100 microseconds");
+    transfer_unblank(channel);
+    transfer_phase(channel, phase);
+    psg_transmit_gate(channel, 1);
+    delay(width);
+    psg_transmit_gate(channel, 0);
+}
+
+void _hmqc(GP gp, codeint ph1, codeint ph2, codeint ph3)
+{
+    int source = transfer_channel(gp.ch1);
+    int target = transfer_channel(gp.ch2);
+    if (source == target)
+        psg_abort("400-MR HMQC requires different source and destination channels");
+    transfer_phase(source, ph1);
+    transfer_phase(target, ph2);
+    transfer_prepare(gp, source, target);
+    delay(gp.t1);
+    hmqc_pulse(target, gp.pw1, ph1);
+    transfer_phase(target, ph3);
+    delay(gp.t2);
+    hmqc_pulse(source, gp.pw2, ph2);
+    delay(gp.t2);
+    hmqc_pulse(target, gp.pw1, ph3);
+    delay(gp.t1);
+}
+
+WMPA getcpmg(const char *name)
+{
+    if (strcmp(name, "cpmgX"))
+        psg_abort("400-MR getcpmg requires cpmgX");
+    WMPA train = {0};
+    strcpy(train.seqName, name);
+    char channel[MAXSTR];
+    getstr("chXcpmg", channel);
+    if (strcmp(channel, "obs"))
+        psg_abort("400-MR CPMG requires the calibrated observe channel");
+    strcpy(train.ch, channel);
+    train.a = getval("aXcpmg");
+    train.pw = getval("pwXcpmg");
+    train.r1 = getval("r1Xcpmg");
+    train.r2 = getval("r2Xcpmg");
+    train.r3 = getval("r3Xcpmg");
+    train.tau = getval("tauXcpmg");
+    train.t2 = getval("edXcpmg");
+    double ad = getval("ad");
+    double cycles = np / (train.tau * 2.0 * sw);
+    if (!(cycles >= 1.0 && cycles < 32769.0) || !(train.pw >= 0.05e-6 && train.pw <= 100e-6))
+        psg_abort("400-MR CPMG expects 1–32768 echoes with a bounded refocusing pulse");
+    double first = train.tau / 2.0 + train.t2 - train.r1 - train.pw / 2.0;
+    double repeated = train.tau - train.r1 - train.r2 - ad - train.r3 - train.pw;
+    if (!(first >= 1e-6 && first <= 0.1 && repeated >= 1e-6 && repeated <= 0.1))
+        psg_abort("400-MR CPMG tau leaves an invalid receiver window");
+    const double adc = 2e-7;
+    int first_adc = (int)((1.0 / adc) * first);
+    int repeated_adc = (int)((1.0 / adc) * repeated);
+    train.t1 = first - first_adc * adc;
+    train.npa1 = 2.0 * first_adc;
+    train.dtaua = train.tau - train.r1 - train.r2 - train.r3 - train.pw - repeated_adc * adc;
+    train.npa = 2.0 * repeated_adc;
+    train.vcycles = setvvarname();
+    train.vcount = setvvarname();
+    train.cycles = (int)cycles;
+    initval(train.cycles - 1.0, train.vcycles);
+    train.vphase = setvvarname();
+    return train;
+}
+
+void _cpmg(WMPA train, codeint phase)
+{
+    if (strcmp(train.ch, "obs"))
+        psg_abort("400-MR CPMG requires the calibrated observe channel");
+    getelem(phase, ct, train.vphase);
+    txphase(train.vphase);
+    obspwrf(train.a);
+    psg_adc_window(train.npa1, train.t1);
+    if (train.cycles > 1.0) {
+        loop(train.vcycles, train.vcount);
+        rcvroff();
+        obsunblank();
+        txphase(train.vphase);
+        delay(train.r1);
+        xmtron();
+        delay(train.pw);
+        xmtroff();
+        delay(train.r2);
+        rcvron();
+        delay(train.dtaua);
+        psg_adc_window(train.npa, 0.0);
+        endloop(train.vcount);
+    }
 }

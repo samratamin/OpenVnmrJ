@@ -184,6 +184,7 @@ impl PsgParameters {
                             | custom::Event::StartAcquisition(_)
                             | custom::Event::Acquire { .. }
                             | custom::Event::EndAcquisition
+                            | custom::Event::AdcWindow { .. }
                             | custom::Event::ProgramStart { .. }
                             | custom::Event::ProgramStop(_)
                             | custom::Event::CoherentTrainStart { .. }

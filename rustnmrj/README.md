@@ -231,6 +231,10 @@ in the new acquisition's parameter copy.
   saved FSLG, PMLG, SAM, TPPM, or SPINAL settings.
   `getinept` and the INEPT playback functions preserve the centered
   two-channel transfers, optional refocusing, and homonuclear decoupling.
+  `gethmqc` and `_hmqc` preserve the two-channel HMQC transfer for
+  1D and paired States 2D experiments.
+  `getcpmg` and `_cpmg` use the DDR ADC clock for windowed observe-channel
+  CPMG acquisition, with saved echo timing and decoupling settings.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

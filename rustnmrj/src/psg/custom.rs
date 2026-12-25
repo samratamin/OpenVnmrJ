@@ -154,6 +154,10 @@ pub(crate) enum Event {
         points: f64,
         dwell: f64,
     },
+    AdcWindow {
+        clocks: u32,
+        tail: f64,
+    },
     EndAcquisition,
     ProgramStart {
         channel: usize,
@@ -986,6 +990,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::StartAcquisition(_)
             | Event::Acquire { .. }
             | Event::EndAcquisition
+            | Event::AdcWindow { .. }
             | Event::ProgramStart { .. }
             | Event::ProgramStop(_)
             | Event::CoherentTrainStart { .. }

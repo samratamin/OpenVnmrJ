@@ -16,6 +16,19 @@ typedef struct {
     double t1, t2, t3, t4;
 } GP;
 
+typedef struct {
+    char seqName[16];
+    char ch[8];
+    double a, pw, r1, r2, r3, tau, t1, t2, dtaua, npa, npa1, cycles;
+    codeint vcycles, vcount, vphase;
+} WMPA;
+
+WMPA getcpmg(const char *name);
+void _cpmg(WMPA train, codeint phase);
+
+GP gethmqc(const char *name);
+void _hmqc(GP pair, codeint ph1, codeint ph2, codeint ph3);
+
 GP getinept(const char *name);
 void _inept(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4);
 void _ineptref(GP pair, codeint ph1, codeint ph2, codeint ph3, codeint ph4,
