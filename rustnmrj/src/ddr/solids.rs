@@ -15,8 +15,13 @@ mod cpm;
 #[path = "solids/cpmg.rs"]
 mod cpmg;
 pub(super) const CPMG_PARAMETERS: &[&str] = cpmg::PARAMETERS;
+#[path = "solids/coherent_train.rs"]
+mod coherent_train;
 #[path = "solids/decoupling.rs"]
 mod decoupling;
+#[path = "solids/offset_hetcor.rs"]
+mod offset_hetcor;
+pub(super) use offset_hetcor::NAMES as OFFSET_HETCOR;
 #[path = "solids/phase_pulse.rs"]
 mod phase_pulse;
 pub(crate) use phase_pulse::PhasePulse;
@@ -464,6 +469,7 @@ pub(super) struct Onepul {
     proton_correlation: Option<hh2dhdec::ProtonCorrelation>,
     mas_hmqc: Option<mas_hmqc::MasHmqc>,
     mas_hsqc: Option<mas_hsqc::MasHsqc>,
+    offset_hetcor: Option<offset_hetcor::OffsetHetcor>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -608,6 +614,7 @@ pub(super) struct IndirectAssets {
     proton_correlation: Option<Arc<hh2dhdec::Settings>>,
     mas_hmqc: Option<Arc<mas_hmqc::Settings>>,
     mas_hsqc: Option<Arc<mas_hsqc::Settings>>,
+    offset_hetcor: Option<Arc<offset_hetcor::Settings>>,
 }
 
 impl IndirectAssets {
@@ -636,6 +643,11 @@ impl IndirectAssets {
                 .transpose()?,
             mas_hsqc: (params.text("seqfil") == Some("mashsqc2d"))
                 .then(|| mas_hsqc::Settings::read(params).map(Arc::new))
+                .transpose()?,
+            offset_hetcor: params
+                .text("seqfil")
+                .filter(|name| OFFSET_HETCOR.contains(name))
+                .map(|name| offset_hetcor::Settings::read(params, name).map(Arc::new))
                 .transpose()?,
             proton_correlation: (params.text("seqfil") == Some("hh2dhdec"))
                 .then(|| hh2dhdec::Settings::read(params).map(Arc::new))
@@ -709,6 +721,7 @@ impl Onepul {
             proton_correlation: hh_settings,
             mas_hmqc: hmqc_settings,
             mas_hsqc: hsqc_settings,
+            offset_hetcor: offset_hetcor_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -820,6 +833,7 @@ impl Onepul {
             || jmas_settings.is_some()
             || hmqc_settings.is_some()
             || hsqc_settings.is_some()
+            || offset_hetcor_settings.is_some()
             || hdec_settings.is_some()
             || rfdr_name.is_some()
             || presto_name.is_some()
@@ -854,6 +868,7 @@ impl Onepul {
             || jmas_settings.is_some()
             || hmqc_settings.is_some()
             || hsqc_settings.is_some()
+            || offset_hetcor_settings.is_some()
             || hdec_settings.is_some()
             || rfdr_name.is_some()
             || sequence.and_then(multipulse::method).is_some()
@@ -1147,6 +1162,7 @@ impl Onepul {
         let mut proton_correlation = None;
         let mut mas_hmqc = None;
         let mut mas_hsqc = None;
+        let mut offset_hetcor = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
@@ -1158,6 +1174,12 @@ impl Onepul {
                 let experiment = mas_hsqc::MasHsqc::new(settings, evolution, increment, quadrature);
                 tx += experiment.ticks() as f64 / super::CLOCK;
                 mas_hsqc = Some(experiment);
+            } else if let Some(settings) = offset_hetcor_settings {
+                let experiment = offset_hetcor::OffsetHetcor::new(settings, increment, quadrature);
+                let (active, inactive) = experiment.duty_ticks();
+                tx += active as f64 / super::CLOCK;
+                off += inactive as f64 / super::CLOCK;
+                offset_hetcor = Some(experiment);
             } else if let Some(settings) = hh_settings {
                 let experiment =
                     hh2dhdec::ProtonCorrelation::new(settings, evolution, increment, quadrature);
@@ -1519,6 +1541,7 @@ impl Onepul {
             proton_correlation,
             mas_hmqc,
             mas_hsqc,
+            offset_hetcor,
             rotational_resonance,
             moist,
             rfdr,
@@ -1587,6 +1610,10 @@ impl Onepul {
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
             + self.mas_hmqc.as_ref().map_or(0, mas_hmqc::MasHmqc::ticks)
             + self.mas_hsqc.as_ref().map_or(0, mas_hsqc::MasHsqc::ticks)
+            + self.offset_hetcor.as_ref().map_or(0, |experiment| {
+                let (active, inactive) = experiment.duty_ticks();
+                active + inactive
+            })
             + self
                 .proton_correlation
                 .as_ref()
@@ -1750,12 +1777,17 @@ impl Onepul {
     }
 
     pub(super) fn order_patterns(&self, records: &mut [Record]) {
-        if self.tancpxhdec.is_some() {
+        if self.tancpxhdec.is_some() || self.offset_hetcor.is_some() {
             records.sort_unstable_by_key(|record| record.number);
         }
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf2"
+            && let Some(experiment) = &self.offset_hetcor
+        {
+            records.extend_from_slice(experiment.records());
+        }
         if let Some(experiment) = &self.tancpxhdec {
             records.extend(experiment.pattern(self, node));
         }
@@ -1909,6 +1941,9 @@ impl Onepul {
     }
 
     fn contact_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.offset_hetcor {
+            return experiment.settings.contact_id;
+        }
         if let Some(experiment) = &self.tancpxhdec {
             return experiment.contact_id();
         }
@@ -1921,6 +1956,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.offset_hetcor {
+            return experiment.settings.acquisition_id;
+        }
         if self.mas_hmqc.is_some() || self.mas_hsqc.is_some() {
             return mas_hmqc::MasHmqc::acquisition_id(self);
         }
@@ -2015,6 +2053,7 @@ impl Onepul {
                 && self.seac7.is_none()
                 && self.mas_hmqc.is_none()
                 && self.mas_hsqc.is_none()
+                && self.offset_hetcor.is_none()
                 && self.tancpxhdec.is_none()
                 && self.proton_correlation.is_none()
                 && self.rotational_resonance.is_none(),
@@ -2226,6 +2265,8 @@ impl Onepul {
             } else if let Some(experiment) = &self.mas_hmqc {
                 experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.mas_hsqc {
+                experiment.emit(self, contact, &mut fifo, node, receive)?;
+            } else if let Some(experiment) = &self.offset_hetcor {
                 experiment.emit(self, contact, &mut fifo, node, receive)?;
             } else if let Some(experiment) = &self.seac7 {
                 experiment.emit(self, contact, &mut fifo, node, startup, receive)?;

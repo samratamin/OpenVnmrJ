@@ -660,6 +660,9 @@ impl Sequence {
                 | "jmascacosh2d" | "mashmqc2d" | "mashsqc2d" | "tancpxhdec" | "tancpxhdeccpmg"
                 | "hh2dhdec",
             ) => Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None)),
+            Some(name) if solids::OFFSET_HETCOR.contains(&name) => {
+                Ok(Self::SolidIndirect(Indirect::saved(params, false)?, None))
+            }
             Some("hetcortancp2d" | "hetcorlgcp2d") => Ok(Self::SolidIndirect(
                 Indirect::saved(params, true)?,
                 Some(Arc::new(solids::Fslg::read(params)?)),

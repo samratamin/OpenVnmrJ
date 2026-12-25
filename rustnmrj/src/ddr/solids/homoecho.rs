@@ -110,6 +110,7 @@ impl HomoProgram {
                     cycles as u32,
                     repeats as u32,
                     offset,
+                    &mut 0.0,
                 )?
             }
             Some("tppm" | "spinal") => {
@@ -193,19 +194,20 @@ impl HomoProgram {
     }
 }
 
-fn sam_program(
+pub(super) fn sam_program(
     power: u32,
     width: f64,
     cycles: u32,
     repeats: u32,
     offset: f64,
+    offset_phase: &mut f64,
 ) -> Result<HomoProgram> {
     // getsamn calculates its cosine grid at 16 ticks before MPinitializer
     // resets the playback step to eight ticks on this controller profile.
     let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
     let pairs = 2 * cycles;
     let states_per_rotor = pairs * (width / f64::from(pairs) / step + 0.5).floor() as u32;
-    let states = states_per_rotor * repeats;
+    let states = states_per_rotor.checked_mul(repeats).unwrap_or(u32::MAX);
     ensure!(
         (1..=250_000).contains(&states),
         "400-MR SAM waveform exceeds its supported size"
@@ -219,7 +221,6 @@ fn sam_program(
     let mut words = Vec::with_capacity(states as usize * 2);
     let mut last_amplitude = None;
     let mut last_phase = None;
-    let mut offset_phase = 0.0;
     for index in 0..states {
         let angle =
             std::f64::consts::TAU * (f64::from(index % states_per_rotor) + 0.5) * f64::from(cycles)
@@ -229,7 +230,7 @@ fn sam_program(
         let amplitude_word =
             0x1800_0000 | (amplitude * (4095.0 / 1023.0) * (65535.0 / 4095.0)) as u32;
         let phase = if signed < 0.0 { 180.0 } else { 0.0 };
-        let phase_word = decoupling::phase_word_precise(phase + offset_phase + increment / 2.0);
+        let phase_word = decoupling::phase_word_precise(phase + *offset_phase + increment / 2.0);
         let different_amplitude = last_amplitude != Some(amplitude_word);
         if different_amplitude {
             words.push(amplitude_word);
@@ -241,7 +242,7 @@ fn sam_program(
         } else {
             *words.last_mut().unwrap() |= 0x8000_0000;
         }
-        offset_phase += increment;
+        *offset_phase += increment;
     }
     Ok(HomoProgram {
         power,
