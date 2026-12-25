@@ -312,15 +312,15 @@ impl PsgParameters {
         let swap = self.observe_on_second;
         let (first_frequency, second_frequency, first_power, second_power) = if swap {
             (
-                self.decoupler_hz,
-                self.observe_hz,
+                self.decoupler.frequency(0.0),
+                self.observe.frequency(0.0),
                 self.decoupler_power,
                 self.observe_power,
             )
         } else {
             (
-                self.observe_hz,
-                self.decoupler_hz,
+                self.observe.frequency(0.0),
+                self.decoupler.frequency(0.0),
                 self.observe_power,
                 self.decoupler_power,
             )
@@ -725,12 +725,15 @@ impl PsgParameters {
             if saturation.carrier_offset != 0.0 {
                 code.emit(
                     APBCOUT,
-                    &frequency_words(self.observe_hz + saturation.carrier_offset, channel),
+                    &frequency_words(self.observe.frequency(saturation.carrier_offset), channel),
                 );
             }
             code.hard_pulse(saturation.duration, V4, self.rof1, self.rof1);
             if saturation.carrier_offset != 0.0 {
-                code.emit(APBCOUT, &frequency_words(self.observe_hz, channel));
+                code.emit(
+                    APBCOUT,
+                    &frequency_words(self.observe.frequency(0.0), channel),
+                );
             }
             code.emit(APBCOUT, &[32, 1, attenuator, self.observe_power]);
         } else {
@@ -1066,7 +1069,7 @@ fn timer_words(seconds: f64) -> (u16, [u16; 4], usize) {
 }
 
 fn frequency_words(frequency: f64, channel: u16) -> [u16; 11] {
-    let mut tenths = (frequency * 10.0).round() as u64;
+    let mut tenths = (frequency * 10.0) as u64;
     let bytes: [u16; 5] = std::array::from_fn(|_| {
         let bcd = ((tenths / 10 % 10) << 4) | (tenths % 10);
         tenths /= 100;

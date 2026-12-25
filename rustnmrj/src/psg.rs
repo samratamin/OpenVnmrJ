@@ -321,6 +321,53 @@ enum Decoupling {
     },
 }
 
+struct DirectSynthesizer {
+    carrier_hz: f64,
+    intermediate_hz: f64,
+    step_hz: f64,
+}
+
+impl DirectSynthesizer {
+    fn read(
+        params: &Parameters,
+        system: &Parameters,
+        name: &str,
+        carrier_mhz: f64,
+        intermediate_mhz: f64,
+    ) -> Result<Self> {
+        let step_hz = if params.values(name).is_some() {
+            params
+                .step(name, system)
+                .with_context(|| format!("Missing INOVA {name} synthesizer step"))?
+        } else {
+            0.1
+        };
+        ensure!(
+            step_hz <= 1000.0,
+            "Unsupported INOVA {name} synthesizer step {step_hz} Hz"
+        );
+        Ok(Self {
+            carrier_hz: carrier_mhz * 1e6,
+            intermediate_hz: intermediate_mhz * 1e6,
+            step_hz,
+        })
+    }
+
+    fn frequency(&self, offset_hz: f64) -> f64 {
+        // OpenVnmrJ round_freq and calc_nondbl_OffsetStorage. The saved
+        // carrier already includes the initial offset. Apply only the change.
+        const DOUBLE_EXACT_INTEGER: f64 = 4_503_599_627_370_496.0;
+        let target = self.carrier_hz + offset_hz;
+        let step = if self.step_hz <= target / DOUBLE_EXACT_INTEGER {
+            0.1
+        } else {
+            self.step_hz
+        };
+        let rounded = (target / step + 0.5).floor() * (step * (1.0 + 2.0 / DOUBLE_EXACT_INTEGER));
+        rounded + self.intermediate_hz
+    }
+}
+
 struct PsgParameters {
     points: u32,
     sample_bytes: u32,
@@ -329,8 +376,8 @@ struct PsgParameters {
     block_size: u32,
     buffers: u32,
     steady_scans: u32,
-    observe_hz: f64,
-    decoupler_hz: f64,
+    observe: DirectSynthesizer,
+    decoupler: DirectSynthesizer,
     observe_low_band: bool,
     observe_on_second: bool,
     standby_high_band: bool,
@@ -599,6 +646,17 @@ impl PsgParameters {
             "Unsupported INOVA PTS synthesizer configuration"
         );
         ensure!(
+            globals
+                .values("overrange")
+                .or_else(|| system.values("overrange"))
+                .is_none_or(|values| {
+                    values
+                        .iter()
+                        .all(|value| value.parse::<f64>().is_ok_and(|level| level <= 0.5))
+                }),
+            "The native INOVA synthesizer calibration requires PTS overranging disabled"
+        );
+        ensure!(
             globals.text("qcomp").is_none_or(|value| value == "n"),
             "Acquisition quadrature compensation is pending in native INOVA PSG"
         );
@@ -714,6 +772,13 @@ impl PsgParameters {
             );
         }
         let [p1, pw, rof1, rof2] = [pulse("p1")?, pulse("pw")?, pulse("rof1")?, pulse("rof2")?];
+        // The original PSG assigns the PTS resolutions in physical RF
+        // channel order before applying the experiment's amplifier mapping.
+        let (observe_step, decoupler_step) = if observe_on_second {
+            ("dof", "tof")
+        } else {
+            ("tof", "dof")
+        };
         Ok(Self {
             points,
             sample_bytes,
@@ -722,8 +787,8 @@ impl PsgParameters {
             block_size,
             buffers,
             steady_scans,
-            observe_hz: (observe + iff) * 1e6,
-            decoupler_hz: (decoupler + iff) * 1e6,
+            observe: DirectSynthesizer::read(params, system, observe_step, observe, iff)?,
+            decoupler: DirectSynthesizer::read(params, system, decoupler_step, decoupler, iff)?,
             observe_low_band,
             observe_on_second,
             standby_high_band,

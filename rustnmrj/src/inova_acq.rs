@@ -1419,6 +1419,7 @@ mod tests {
             "COSY-offset.par",
             "COSY-cpmg.par",
             "COSY-rf2-preparation.par",
+            "COSY-pts-step.par",
         ] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
@@ -1431,6 +1432,14 @@ mod tests {
             )
             .unwrap();
             let expected = Program::open_for(&fixture, ConsoleFamily::Inova).unwrap();
+            for (native, original) in program.acodes.iter().zip(&expected.acodes) {
+                assert_eq!(native.len(), original.len(), "{name} A-code size");
+                assert_eq!(
+                    native.iter().zip(original).position(|(a, b)| a != b),
+                    None,
+                    "{name} A-code differs from C PSG"
+                );
+            }
             let (_destination, dataset) = acquire_reference(program, expected, false);
             let dataset = dataset.unwrap();
             assert_eq!(dataset.header.trace_count(), 3);

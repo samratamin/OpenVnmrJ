@@ -54,3 +54,8 @@ original acquisition in simulation.
 power restoration, gradient preparation, and the original CPMG phase
 and loop count. The combined RF2 case also verifies acquisition abort
 and preservation of the completed FID.
+
+`COSY-pts-step.par` sets separate 2 Hz and 5 Hz synthesizer increments.
+The original INOVA COSY includes off-grid base carriers and an off-grid
+presaturation offset. The test compares initial tuning, the saturation
+carrier, and the restored observe frequency on the second transmitter.
