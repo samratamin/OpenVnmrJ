@@ -280,9 +280,11 @@ in the new acquisition's parameter copy.
   quantizes the rotary-resonance intervals at the saved MAS rate and
   archives the duration as `tHrrret`.
   `onepultoss` and `tancpxtoss` use the saved MAS rate and
-  TOSS4 phase cycle for sideband suppression. The compiler checks RF
-  amplitude and the 10% duty-cycle limit, including the TOSS4 decoupling
-  window and the EXSY proton mixing interval when that RF gate is on.
+  TOSS4 phase cycle for sideband suppression. `tancpxtoss5` uses five
+  pulses timed to the saved MAS rate and the original cogwheel phase cycle.
+  The compiler checks RF amplitude and the 10% duty-cycle limit, including
+  the TOSS decoupling window and the EXSY proton mixing interval when that
+  RF gate is on.
 
 `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS`
 compiles the native input offline. This path covers the two-channel VARDDS

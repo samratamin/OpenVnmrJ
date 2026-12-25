@@ -1341,6 +1341,8 @@ mod tests {
             (0, ConsoleFamily::Mr, true, "400mr-tancpxedit-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-tancpxedit-spinal.par"),
             (0, ConsoleFamily::Mr, true, "400mr-tancpxedit-spinal.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxtoss5.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxtoss5.par"),
             (0, ConsoleFamily::Mr, false, "400mr-gdqcosy.par"),
             (0, ConsoleFamily::Mr, true, "400mr-gdqcosy.par"),
             (0, ConsoleFamily::Mr, false, "400mr-gdqcosy-prep.par"),
@@ -1454,6 +1456,7 @@ mod tests {
                         | "400mr-tancpxcpm-2.par"
                         | "400mr-tancpxedit-tppm.par"
                         | "400mr-tancpxedit-spinal.par"
+                        | "400mr-tancpxtoss5.par"
                         | "400mr-hostgates.par"
                         | "400mr-hostpbox.par"
                 );

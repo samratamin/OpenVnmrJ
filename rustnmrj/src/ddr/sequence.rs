@@ -553,7 +553,8 @@ impl Sequence {
             Some(
                 "onepul" | "onepulcpm" | "tancpxcpm" | "onepuldpth" | "hahnecho1d" | "ssecho1d"
                 | "tancpx" | "tancpxecho" | "tancpxhahnecho" | "tancpxflip" | "tancpxedit"
-                | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
+                | "tancpxfslg" | "onepultoss" | "tancpxtoss" | "tancpxtoss5" | "onepulHrr"
+                | "onepulhrr",
             ) => Ok(Self::Onepul),
             Some("exsy2d" | "wisetancp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))

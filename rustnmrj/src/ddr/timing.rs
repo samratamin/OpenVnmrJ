@@ -937,6 +937,7 @@ mod tests {
             "400mr-onepulcpm-1.par",
             "400mr-onepulcpm-2.par",
             "400mr-tancpxcpm-0.par",
+            "400mr-tancpxtoss5.par",
             "400mr-tancpxedit-tppm.par",
             "400mr-tancpxedit-spinal.par",
             "400mr-tancpxcpm-1.par",
@@ -1134,6 +1135,18 @@ mod tests {
             ("400mr-onepul-tppm.par", "aHtppm", 4096.0, "solids aHtppm"),
             ("400mr-hahnecho1d.par", "aXecho", 4096.0, "solids aXecho"),
             ("400mr-tancpx.par", "aHhx", 4096.0, "solids aHhx"),
+            (
+                "400mr-tancpxedit-spinal.par",
+                "aHhxedit",
+                4096.0,
+                "solids aHhxedit",
+            ),
+            (
+                "400mr-tancpxtoss5.par",
+                "srate",
+                40_000.0,
+                "TOSS5 pwXtoss overlaps",
+            ),
             ("400mr-onepuldpth.par", "aX180", 4096.0, "solids aX180"),
             ("400mr-ghsqc.par", "pwxlvl", 64.0, "gHSQC pwxlvl is outside"),
             (

@@ -202,3 +202,5 @@ capacity reply and requires the host to retry the query before download.
   shaped pulses, and programmed DEC playback from a custom C sequence.
 - `400mr-tancpxedit-{tppm,spinal}.par` verify both depolarization
   and repolarization intervals, phase assignments, and RF power.
+- `400mr-tancpxtoss5.par` verifies the five-pulse rotor-period timing,
+  fine cogwheel phases, and proton decoupling from the original sequence.
