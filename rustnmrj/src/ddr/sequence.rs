@@ -899,6 +899,7 @@ impl Sequence {
                     .transpose()?;
                 let maximum = plan.delay(plan.increments - 1);
                 let lg_programs = solids::lg_programs(params, maximum)?;
+                let recoupling = solids::recoupling_programs(params)?;
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
                     for phase in 1..=plan.phases {
@@ -911,6 +912,7 @@ impl Sequence {
                             fslg.clone(),
                             sweeps.clone(),
                             lg_programs.clone(),
+                            recoupling.clone(),
                         )?;
                         elements.push(Element {
                             events: Vec::new(),

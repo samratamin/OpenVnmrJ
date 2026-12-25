@@ -232,39 +232,18 @@ impl Transfer {
         } else {
             ([0, 0, 2, 2], [1, 1, 3, 3], [0, 2, 0, 2])
         };
-        publish(fifo, receiver, receive);
-        fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
-        publish(fifo, observe, [if self.quadrature { shift } else { 0 }; 4]);
-        if node == "rf1" {
-            observe_phase(fifo, observe);
-        }
-        publish(fifo, 0, excite);
-        match node {
-            "rf1" => {
-                fifo.pending
-                    .extend([0x1c00_0000 | scan.observe_power, 0x0802_9029]);
-                scan.probe_trigger(fifo);
-                fifo.delay(contact.proton_width);
-            }
-            "rf2" => {
-                observe_phase(fifo, 0);
-                fifo.pending
-                    .extend([0x1c00_0000 | contact.excitation_power, 0x0802_8028]);
-                fifo.delay(scan.d1);
-                fifo.delay(TICKS_2US);
-                fifo.delay(TICKS_2US);
-                fifo.pending.push(0x0803_8038);
-                observe_phase(fifo, 0);
-                scan.hard_pulse(fifo, contact.proton_width, 0x0800_8000);
-            }
-            "lock1" => {}
-            _ => {
-                fifo.delay(scan.d1);
-                fifo.delay(TICKS_2US);
-                fifo.delay(TICKS_2US);
-                fifo.delay(contact.proton_width);
-            }
-        }
+        prepare_contact(
+            scan,
+            fifo,
+            node,
+            contact,
+            [receiver, observe],
+            [
+                receive,
+                [if self.quadrature { shift } else { 0 }; 4],
+                excite,
+            ],
+        );
         fifo.flush();
         publish(fifo, proton, cp_phase);
         [observe, proton]
@@ -438,6 +417,49 @@ impl Transfer {
     }
 }
 
+pub(super) fn prepare_contact(
+    scan: &Onepul,
+    fifo: &mut Fifo,
+    node: &str,
+    contact: &Contact,
+    [receiver, observe]: [u32; 2],
+    [receive, observe_cycle, excite]: [[u32; 4]; 3],
+) {
+    publish(fifo, receiver, receive);
+    fifo.code.extend([TASSIGN, receiver, CTSS, PHASE_OPH]);
+    publish(fifo, observe, observe_cycle);
+    if node == "rf1" {
+        observe_phase(fifo, observe);
+    }
+    publish(fifo, 0, excite);
+    match node {
+        "rf1" => {
+            fifo.pending
+                .extend([0x1c00_0000 | scan.observe_power, 0x0802_9029]);
+            scan.probe_trigger(fifo);
+            fifo.delay(contact.proton_width);
+        }
+        "rf2" => {
+            observe_phase(fifo, 0);
+            fifo.pending
+                .extend([0x1c00_0000 | contact.excitation_power, 0x0802_8028]);
+            fifo.delay(scan.d1);
+            fifo.delay(TICKS_2US);
+            fifo.delay(TICKS_2US);
+            fifo.pending.push(0x0803_8038);
+            observe_phase(fifo, 0);
+            scan.hard_pulse(fifo, contact.proton_width, 0x0800_8000);
+        }
+        "lock1" => {}
+        _ => {
+            fifo.delay(scan.d1);
+            fifo.delay(TICKS_2US);
+            fifo.delay(TICKS_2US);
+            fifo.delay(contact.proton_width);
+        }
+    }
+}
+
 fn pulse(scan: &Onepul, fifo: &mut Fifo, node: &str, phase: u32, width: u64, timed: bool) {
     if node == "rf1" {
         if phase != 5 {
@@ -450,7 +472,7 @@ fn pulse(scan: &Onepul, fifo: &mut Fifo, node: &str, phase: u32, width: u64, tim
     }
 }
 
-fn publish(fifo: &mut Fifo, id: u32, phases: [u32; 4]) {
+pub(super) fn publish(fifo: &mut Fifo, id: u32, phases: [u32; 4]) {
     if phases.iter().all(|&phase| phase < 2) {
         let bits = phases.iter().enumerate().map(|(i, phase)| phase << i).sum();
         binary_table(fifo, id, 4, bits);
@@ -459,7 +481,7 @@ fn publish(fifo: &mut Fifo, id: u32, phases: [u32; 4]) {
     }
 }
 
-fn start(decoupler: &AcquisitionDecoupling, fifo: &mut Fifo, id: u32, scans: u32) {
+pub(super) fn start(decoupler: &AcquisitionDecoupling, fifo: &mut Fifo, id: u32, scans: u32) {
     match decoupler {
         AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.start(fifo, id, scans),
         AcquisitionDecoupling::Cpm(Cpm::Cw(power)) => {
@@ -470,7 +492,7 @@ fn start(decoupler: &AcquisitionDecoupling, fifo: &mut Fifo, id: u32, scans: u32
     }
 }
 
-fn stop(decoupler: &AcquisitionDecoupling, fifo: &mut Fifo, id: u32, delays: &[u64]) {
+pub(super) fn stop(decoupler: &AcquisitionDecoupling, fifo: &mut Fifo, id: u32, delays: &[u64]) {
     if let AcquisitionDecoupling::PhaseModulated(decoupler) = decoupler {
         decoupler.stop(fifo, id, delays.iter().sum());
     } else {

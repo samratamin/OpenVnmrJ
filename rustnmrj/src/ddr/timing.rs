@@ -1938,6 +1938,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_400mr_recoupling_power_and_cycle_violations_before_dds() {
+        let globals = fixture("global");
+        for (case, name, value) in [
+            ("400mr-babainad2d.par", "aXbaba", 4096.0),
+            ("400mr-c7inad2d.par", "qXc7", 0.0),
+            ("400mr-c7inad2d.par", "qXc7", 1.5),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture(case).join("procpar"),
+                &fixture(""),
+                &globals,
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe recoupling should fail");
+            assert!(
+                format!("{error:#}").contains("400-MR recoupling"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_400mr_solids_power_and_duty_violations_before_dds() {
         let calibration = fixture("400mr-carbon-cal.par");
         let procpar = fixture("400mr-onepul-tppm.par").join("procpar");

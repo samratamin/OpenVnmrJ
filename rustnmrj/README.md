@@ -281,6 +281,10 @@ in the new acquisition's parameter copy.
   interval. `jmascaco2d` and `jmascacoipap2d` use the saved constant-time
   refocusing and the two decoupling settings, including the anti-phase
   variant that carries mixing decoupling into acquisition.
+  `babainad2d`, `c7inad2d`, `r14inad2d`, `sc14inad2d`, and `spc5inad2d`
+  use the saved pulse amplitudes, offsets, repeat counts, and rotor timing
+  for double-quantum recoupling. `tancp2dspc5` uses the same SPC5 pulse block
+  after cross-polarization.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

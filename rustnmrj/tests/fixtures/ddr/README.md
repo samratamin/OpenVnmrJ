@@ -267,3 +267,7 @@ capacity reply and requires the host to retry the query before download.
   four windows in one FID, with three repeats of the same receiver gate
   and RF1 pulse. The reference cases verify both programmed RF2 and
   decoupling off.
+- The six recoupling experiments compare the saved BABA, C7, R14,
+  SC14, and SPC5 waveforms, States acquisition, rotor timing, and RF2
+  handoff. The C7 and BABA offset variants also cover an offset ramped
+  contact, fine phase correction, and zero-phase SPINAL.
