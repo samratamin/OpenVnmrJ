@@ -225,6 +225,8 @@ in the new acquisition's parameter copy.
   and single-pulse waveform modules.
   `getpmlg` and `getdumbo` preserve the original single-supercycle
   variants and the plain DUMBO timing grid.
+  `getpostc6`, `getpostc7`, and `getspc5` preserve recoupling pulse
+  durations and the original supercycle phase order.
   `getpboxpulse` and `update_PBOXPULSE` generate r-SNOB RF waveforms
   from saved settings. Custom single, paired, and three-channel Pbox
   calls use the original path for a two-transmitter console.
@@ -249,6 +251,8 @@ in the new acquisition's parameter copy.
   and windowed DDR sampling inside the hardware loop.
   `gettoss4` and `gettoss5` preserve rotor-timed sideband suppression,
   including the TOSS5 fine-phase tables.
+  Saved 1D custom pulse arrays support independent and jointly arrayed
+  parameters and use one calibrated RF and receiver configuration per run.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

@@ -7,7 +7,11 @@ use super::solids::{self, Onepul};
 use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};
 use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 #[path = "cpmg.rs"]
 mod cpmg;
@@ -66,7 +70,177 @@ pub(super) enum Sequence {
 
 pub(super) struct Custom {
     program: custom::Program,
-    indirect: Option<Indirect>,
+    plan: CustomPlan,
+}
+
+enum CustomPlan {
+    Single,
+    Indirect(Indirect),
+    Array(PulseArray),
+}
+
+struct PulseArray {
+    axes: Vec<ArrayAxis>,
+    count: u32,
+}
+
+struct ArrayAxis {
+    names: Vec<String>,
+    values: usize,
+}
+
+impl PulseArray {
+    fn read(params: &Parameters, array: &str) -> Result<Self> {
+        let mut axes: Vec<Vec<String>> = Vec::new();
+        let mut grouped: Option<Vec<String>> = None;
+        let mut used = BTreeSet::new();
+        for field in array.split(',') {
+            let mut name = field.trim();
+            if let Some(start) = name.strip_prefix('(') {
+                ensure!(
+                    grouped.is_none(),
+                    "400-MR pulse array groups cannot be nested"
+                );
+                grouped = Some(Vec::new());
+                name = start.trim();
+            }
+            let closing = name.ends_with(')');
+            if closing {
+                name = name[..name.len() - 1].trim_end();
+                ensure!(
+                    grouped.is_some(),
+                    "Unmatched closing parenthesis in 400-MR pulse array"
+                );
+            }
+            ensure!(
+                name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && used.insert(name),
+                "Invalid or duplicate parameter {name:?} in 400-MR pulse array"
+            );
+            ensure!(
+                !matches!(
+                    name,
+                    "seqfil"
+                        | "pslabel"
+                        | "array"
+                        | "arraydim"
+                        | "acqcycles"
+                        | "ni"
+                        | "ni2"
+                        | "ni3"
+                        | "np"
+                        | "sw"
+                        | "sw1"
+                        | "at"
+                        | "nt"
+                        | "bs"
+                        | "ct"
+                        | "celem"
+                        | "nf"
+                        | "nfmod"
+                        | "il"
+                        | "ss"
+                        | "ss2"
+                        | "rof1"
+                        | "rof2"
+                        | "rof3"
+                        | "alfa"
+                        | "gain"
+                        | "dp"
+                        | "dsp"
+                        | "hs"
+                        | "rcvrs"
+                        | "rfchannel"
+                        | "tn"
+                        | "dn"
+                        | "dn2"
+                        | "dn3"
+                        | "sfrq"
+                        | "dfrq"
+                        | "dfrq2"
+                        | "dfrq3"
+                        | "tof"
+                        | "dof"
+                        | "dof2"
+                        | "tpwr"
+                        | "dpwr"
+                        | "dpwr2"
+                        | "tpwrf"
+                        | "dpwrf"
+                        | "pad"
+                        | "spin"
+                        | "load"
+                        | "loc"
+                        | "temp"
+                        | "vtc"
+                        | "wshim"
+                        | "alock"
+                        | "expargs"
+                ) && !name.starts_with("ddr")
+                    && !name.starts_with("rcvr"),
+                "400-MR arrayed startup or receiver parameter {name} needs a calibrated acquisition path"
+            );
+            if let Some(group) = &mut grouped {
+                group.push(name.to_owned());
+            } else {
+                axes.push(vec![name.to_owned()]);
+            }
+            if closing {
+                let group = grouped.take().unwrap();
+                ensure!(
+                    group.len() > 1,
+                    "A jointly arrayed 400-MR group needs at least two parameters"
+                );
+                axes.push(group);
+            }
+        }
+        ensure!(grouped.is_none(), "Unclosed group in 400-MR pulse array");
+
+        let mut count = 1;
+        let mut dimensions = Vec::with_capacity(axes.len());
+        for axis in axes {
+            let sizes = axis
+                .iter()
+                .map(|name| {
+                    params
+                        .values(name)
+                        .map(<[_]>::len)
+                        .with_context(|| format!("Missing 400-MR arrayed parameter {name}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let values = sizes[0];
+            ensure!(
+                (2..=8192).contains(&values) && sizes.iter().all(|&size| size == values),
+                "Joint 400-MR pulse array members must contain the same number of saved values"
+            );
+            count *= values as u32;
+            ensure!(
+                count <= 8192,
+                "400-MR pulse array exceeds 8192 acquisition elements"
+            );
+            dimensions.push(ArrayAxis {
+                names: axis,
+                values,
+            });
+        }
+        Ok(Self {
+            axes: dimensions,
+            count,
+        })
+    }
+
+    fn select(&self, params: &Parameters, current: &mut Parameters, mut index: usize) {
+        for axis in self.axes.iter().rev() {
+            let position = index % axis.values;
+            index /= axis.values;
+            for name in &axis.names {
+                current.set(name, params.values(name).unwrap()[position].clone());
+            }
+        }
+    }
 }
 
 pub(super) struct Indirect {
@@ -752,12 +926,22 @@ impl Sequence {
             Some("zTOCSY" | "ztocsy") => Ok(Self::Tocsy(Tocsy::read(params, true)?)),
             Some("ROESY" | "roesy") => Ok(Self::Roesy(Roesy::read(params)?)),
             Some("NOESY" | "noesy") => Ok(Self::Noesy(Noesy::read(params)?)),
-            Some(name) => Ok(Self::Custom(Custom {
-                program: custom::Program::open_mr(name, runtime)?,
-                indirect: (params.number("ni").unwrap_or_default() > 1.0)
-                    .then(|| Indirect::saved(params, true))
-                    .transpose()?,
-            })),
+            Some(name) => {
+                let plan = if params.number("ni").unwrap_or_default() > 1.0 {
+                    CustomPlan::Indirect(Indirect::saved(params, true)?)
+                } else {
+                    let array = params.text("array").unwrap_or_default().trim();
+                    if array.is_empty() {
+                        CustomPlan::Single
+                    } else {
+                        CustomPlan::Array(PulseArray::read(params, array)?)
+                    }
+                };
+                Ok(Self::Custom(Custom {
+                    program: custom::Program::open_mr(name, runtime)?,
+                    plan,
+                }))
+            }
             None => anyhow::bail!("The saved experiment needs a VNMR seqfil parameter"),
         }
     }
@@ -800,9 +984,13 @@ impl Sequence {
             Self::Gdqc(gdqc) => gdqc.plan.increments,
             Self::JResolved(resolved) => resolved.plan.increments,
             Self::Custom(Custom {
-                indirect: Some(plan),
+                plan: CustomPlan::Indirect(plan),
                 ..
             }) => plan.increments,
+            Self::Custom(Custom {
+                plan: CustomPlan::Array(plan),
+                ..
+            }) => plan.count,
             Self::Noesy(noesy) => noesy.plan.increments,
             Self::Roesy(roesy) => roesy.plan.increments,
             Self::Tocsy(tocsy) => tocsy.plan.increments,
@@ -820,7 +1008,7 @@ impl Sequence {
             Self::Cosy(cosy) => cosy.phases,
             Self::Gdqc(gdqc) => gdqc.plan.phases,
             Self::Custom(Custom {
-                indirect: Some(plan),
+                plan: CustomPlan::Indirect(plan),
                 ..
             }) => plan.phases,
             Self::Noesy(noesy) => noesy.plan.phases,
@@ -835,7 +1023,12 @@ impl Sequence {
     pub fn sets_indirect_counter(&self) -> bool {
         !matches!(
             self,
-            Self::SolidRecovery { uses_d2: false, .. } | Self::PboxOnepul(_)
+            Self::SolidRecovery { uses_d2: false, .. }
+                | Self::PboxOnepul(_)
+                | Self::Custom(Custom {
+                    plan: CustomPlan::Array(_),
+                    ..
+                })
         )
     }
 
@@ -1069,7 +1262,7 @@ impl Sequence {
                 }
             }
             Self::Custom(source) => {
-                if let Some(plan) = &source.indirect {
+                if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
                     for index in 0..plan.increments {
                         let d2 = plan.delay(index);
@@ -1085,6 +1278,19 @@ impl Sequence {
                                 [index * plan.phases + phase, index],
                             )?);
                         }
+                    }
+                } else if let CustomPlan::Array(plan) = &source.plan {
+                    let mut current = params.clone();
+                    for index in 0..plan.count {
+                        plan.select(params, &mut current, index as usize);
+                        elements.push(source.element(
+                            &current,
+                            params,
+                            scan,
+                            runtime,
+                            patterns,
+                            [index + 1, 0],
+                        )?);
                     }
                 } else {
                     elements.push(source.element(

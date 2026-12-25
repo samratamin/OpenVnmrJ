@@ -1042,7 +1042,7 @@ fn check_coherent_train(
     remainder: f64,
 ) -> Result<(), Error> {
     if !(0..=8192).contains(&repeats)
-        || !(0..=1).contains(&supercycle)
+        || !(0..=255).contains(&supercycle)
         || !(-10_000_000.0..=10_000_000.0).contains(&phase)
         || !(-360.0..=360.0).contains(&remainder)
     {

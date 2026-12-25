@@ -807,6 +807,8 @@ static MPSEQ read_mpseq(const char *name, const char *suffix, int supercycle, do
     strcpy(amplitude + 2, suffix);
     strcpy(channel + 3, suffix);
 
+    if (!strcmp(suffix, "c6") || !strcmp(suffix, "c7") || !strcmp(suffix, "spc5"))
+        repeats[0] = 'q';
     double count = !strcmp(suffix, "lg") || !strcmp(suffix, "pul") ? 1.0 : getval(repeats);
     if (!(count >= 0.0 && count <= 8192.0) || count != (int)count)
         psg_abort("400-MR multipulse waveform needs an integral repeat count");
@@ -841,6 +843,24 @@ MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate)
 {
     return read_mpseq(name, "pul", supercycle, phase, remainder, record, calculate, 0);
+}
+
+MPSEQ getpostc6(const char *name, int supercycle, double phase, double remainder,
+                int record, int calculate)
+{
+    return read_mpseq(name, "c6", supercycle, phase, remainder, record, calculate, 0);
+}
+
+MPSEQ getpostc7(const char *name, int supercycle, double phase, double remainder,
+                int record, int calculate)
+{
+    return read_mpseq(name, "c7", supercycle, phase, remainder, record, calculate, 0);
+}
+
+MPSEQ getspc5(const char *name, int supercycle, double phase, double remainder,
+              int record, int calculate)
+{
+    return read_mpseq(name, "spc5", supercycle, phase, remainder, record, calculate, 0);
 }
 
 MPSEQ getfslg(const char *name, int supercycle, double phase, double remainder,

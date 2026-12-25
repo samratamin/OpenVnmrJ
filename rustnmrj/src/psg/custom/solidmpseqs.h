@@ -23,6 +23,12 @@ MPSEQ getlg(const char *name, int supercycle, double phase, double remainder,
             int record, int calculate);
 MPSEQ getpul(const char *name, int supercycle, double phase, double remainder,
              int record, int calculate);
+MPSEQ getpostc6(const char *name, int supercycle, double phase, double remainder,
+                int record, int calculate);
+MPSEQ getpostc7(const char *name, int supercycle, double phase, double remainder,
+                int record, int calculate);
+MPSEQ getspc5(const char *name, int supercycle, double phase, double remainder,
+              int record, int calculate);
 MPSEQ getfslg(const char *name, int supercycle, double accumulated_phase,
              double remainder, int record, int calculate);
 MPSEQ getpmlg(const char *name, int supercycle, double phase, double remainder,

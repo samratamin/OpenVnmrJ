@@ -1817,6 +1817,13 @@ mod tests {
                         "400mr-hostoffsetmodules-static.par",
                     ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostsolidrecouple.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        false,
+                        "400mr-hostsolidrecouple-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, false, "400mr-hostpboxmodules.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostpboxmodules-off.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostplaintrains.par"),
@@ -1827,6 +1834,13 @@ mod tests {
                         "400mr-hostplaintrains-static.par",
                     ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostmpseq.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostsolidrecouple.par"),
+                    (
+                        0,
+                        ConsoleFamily::Mr,
+                        true,
+                        "400mr-hostsolidrecouple-static.par",
+                    ),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpboxmodules.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostpboxmodules-off.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostplaintrains.par"),
@@ -1927,6 +1941,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostduplex2d.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostelements.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostelements.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostgroupedarray.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostgroupedarray.par"),
                     (
                         0,
                         ConsoleFamily::Mr,
@@ -2019,6 +2035,8 @@ mod tests {
                             | "400mr-hosthmqc.par"
                             | "400mr-hostinept-refocused.par"
                             | "400mr-hostmpseq.par"
+                            | "400mr-hostsolidrecouple.par"
+                            | "400mr-hostsolidrecouple-static.par"
                             | "400mr-hostpboxmodules.par"
                             | "400mr-hostpboxmodules-off.par"
                             | "400mr-hostplaintrains.par"
@@ -2106,6 +2124,8 @@ mod tests {
                     | "400mr-hosthmqc-states.par"
                     | "400mr-hostinept-refocused.par"
                     | "400mr-hostmpseq.par"
+                    | "400mr-hostsolidrecouple.par"
+                    | "400mr-hostsolidrecouple-static.par"
                     | "400mr-hostpboxmodules.par"
                     | "400mr-hostpboxmodules-off.par"
                     | "400mr-hostplaintrains.par"
@@ -2127,6 +2147,7 @@ mod tests {
                     | "400mr-hostduplex.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostelements.par"
+                    | "400mr-hostgroupedarray.par"
                     | "400mr-hostgradient2d.par"
                     | "400mr-hostdecshape.par"
                     | "400mr-hosthwloop.par"
@@ -2215,6 +2236,7 @@ mod tests {
                     | "400mr-exsy-spinal.par"
                     | "400mr-hostduplex2d.par"
                     | "400mr-hostelements.par"
+                    | "400mr-hostgroupedarray.par"
                     | "400mr-hosthmqc-states.par"
                     | "400mr-hostgradient2d.par" => (1024, 6),
                     "400mr-gcosy.par"

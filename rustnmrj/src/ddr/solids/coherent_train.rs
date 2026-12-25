@@ -12,6 +12,9 @@ const MAX_STATES: u32 = 250_000;
 pub(super) enum Method {
     LeeGoldburg,
     SinglePulse,
+    PostC6,
+    PostC7,
+    Spc5,
     Fslg,
     Pmlg,
     Dumbo,
@@ -21,7 +24,7 @@ pub(super) enum Method {
 pub(in crate::ddr) struct Train {
     pub(super) power: u32,
     nominal_cycle: f64,
-    supercycle: u32,
+    supercycle: Vec<f64>,
     shape: Shape,
 }
 
@@ -60,6 +63,12 @@ impl Train {
             "lgX" => (Method::LeeGoldburg, "X"),
             "pulH" => (Method::SinglePulse, "H"),
             "pulX" => (Method::SinglePulse, "X"),
+            "c6H" => (Method::PostC6, "H"),
+            "c6X" => (Method::PostC6, "X"),
+            "c7H" => (Method::PostC7, "H"),
+            "c7X" => (Method::PostC7, "X"),
+            "spc5H" => (Method::Spc5, "H"),
+            "spc5X" => (Method::Spc5, "X"),
             "fslgH" => (Method::Fslg, "H"),
             "fslgX" => (Method::Fslg, "X"),
             "pmlgH" => (Method::Pmlg, "H"),
@@ -78,7 +87,7 @@ impl Train {
     }
 
     pub(in crate::ddr) fn supercycle(&self) -> u32 {
-        self.supercycle
+        self.supercycle.len() as u32
     }
 
     pub(super) fn read(params: &Parameters, method: Method, axis: &str) -> Result<Self> {
@@ -89,6 +98,9 @@ impl Train {
         let suffix = match method {
             Method::LeeGoldburg => "lg",
             Method::SinglePulse => "pul",
+            Method::PostC6 => "c6",
+            Method::PostC7 => "c7",
+            Method::Spc5 => "spc5",
             Method::Fslg => "fslg",
             Method::Pmlg => "pmlg",
             Method::Dumbo => "dumbo",
@@ -120,7 +132,7 @@ impl Train {
         let offset = number("of", -50_000.0, 50_000.0)?;
         let power = (number("a", 0.01, 4095.0)? * (65535.0 / 4095.0)) as u32;
         let mut nominal_cycle = width;
-        let mut supercycle = 1;
+        let mut supercycle = vec![0.0];
         let shape = match method {
             Method::LeeGoldburg | Method::SinglePulse => Shape::Phase(vec![Segment {
                 phase: 0.0,
@@ -128,6 +140,34 @@ impl Train {
                 states: (width / STEP + 0.5) as u32,
                 offset,
             }]),
+            Method::PostC6 | Method::PostC7 | Method::Spc5 => {
+                nominal_cycle *= 2.0;
+                supercycle = if method == Method::Spc5 {
+                    vec![
+                        0.0, 72.0, 144.0, 216.0, 288.0, 180.0, 252.0, 324.0, 36.0, 108.0,
+                    ]
+                } else {
+                    let count = if method == Method::PostC6 { 6 } else { 7 };
+                    let step = 360.0 / f64::from(count);
+                    (0..count)
+                        .scan(0.0, |phase, _| {
+                            let current = *phase;
+                            *phase += step;
+                            Some(current)
+                        })
+                        .collect()
+                };
+                Shape::Phase(
+                    [(0.0, 0.25), (180.0, 1.0), (0.0, 0.75)]
+                        .into_iter()
+                        .map(|(phase, fraction)| Segment {
+                            phase,
+                            states: (fraction * width / STEP + 0.5) as u32,
+                            offset,
+                        })
+                        .collect(),
+                )
+            }
             Method::Fslg => {
                 nominal_cycle *= 2.0;
                 let deviation = number("ofd", -50_000.0, 50_000.0)?;
@@ -144,7 +184,9 @@ impl Train {
             }
             Method::Pmlg => {
                 nominal_cycle *= 2.0;
-                supercycle = if plain { 1 } else { 2 };
+                if !plain {
+                    supercycle = vec![0.0, 180.0];
+                }
                 let count = number("q", -128.0, 128.0)?;
                 ensure!(
                     count != 0.0 && count.fract() == 0.0,
@@ -177,7 +219,9 @@ impl Train {
                 )
             }
             Method::Dumbo => {
-                supercycle = if plain { 1 } else { 2 };
+                if !plain {
+                    supercycle = vec![0.0, 180.0];
+                }
                 let phase = number("ph", -360.0, 360.0)?;
                 let length = multipulse::DUMBO.len();
                 let width = if plain {
@@ -234,10 +278,6 @@ impl Train {
         supercycle: u32,
         accumulated: &mut f64,
     ) -> Result<Option<Wave>> {
-        ensure!(
-            supercycle < self.supercycle,
-            "Unsupported 400-MR pulse train initial supercycle index"
-        );
         if repeats == 0 {
             return Ok(None);
         }
@@ -267,7 +307,9 @@ impl Train {
         );
         let mut words = Vec::new();
         for repeat in 0..repeats {
-            let shift = 180.0 * f64::from((repeat + supercycle) % self.supercycle);
+            // MPchopper wraps the starting supercycle index as the train advances.
+            let shift =
+                self.supercycle[(repeat as usize + supercycle as usize) % self.supercycle.len()];
             for segment in segments {
                 emit_segment(&mut words, segment, shift, accumulated);
             }
