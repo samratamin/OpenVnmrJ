@@ -784,7 +784,7 @@ impl App {
             match task.try_recv() {
                 Ok(Ok(path)) => {
                     self.save_task = None;
-                    let message = format!("Saved VNMR FID to {}", path.display());
+                    let message = format!("Saved VNMR archive to {}", path.display());
                     self.append_transcript(&message);
                     self.notice = Some(message);
                 }
@@ -794,7 +794,9 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.save_task = None;
-                    self.data_error("The FID writer stopped before publishing the archive".into());
+                    self.data_error(
+                        "The VNMR archive writer stopped before publishing the archive".into(),
+                    );
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -929,33 +931,43 @@ impl App {
         }
     }
 
-    fn save_fid(&mut self, options: archive::Save) -> anyhow::Result<Option<PathBuf>> {
+    fn save_archive(
+        &mut self,
+        kind: archive::Kind,
+        options: archive::Save,
+    ) -> anyhow::Result<Option<PathBuf>> {
         use anyhow::{Context, ensure};
         ensure!(
             !self.processing(),
             "The current VNMR data operation is still running"
         );
-        let loaded = self
-            .loaded
-            .as_ref()
-            .context("Open a VNMR FID before using svf")?;
-        ensure!(
-            !loaded.dataset.header.is_spectrum(),
-            "Open an acquired FID before using svf"
-        );
+        let source = match kind {
+            archive::Kind::Fid => self
+                .loaded
+                .as_ref()
+                .context("Open a VNMR FID before using svf")?
+                .dataset
+                .fid_archive_source()?,
+            archive::Kind::Parameters => archive::Source {
+                procpar: self
+                    .current_procpar()
+                    .context("Open a VNMR experiment before using svp")?,
+                fid: None,
+            },
+        };
+        let directory = source
+            .procpar
+            .parent()
+            .context("Missing source experiment directory")?;
+        let parent = directory.parent();
         let mut chosen = options.path.clone();
         if chosen.is_none() {
-            let mut dialog = rfd::FileDialog::new().set_title("Save VNMR FID");
-            if let Some(parent) = loaded.dataset.directory.parent() {
+            let mut dialog = rfd::FileDialog::new().set_title(format!("Save {}", kind.label()));
+            if let Some(parent) = parent {
                 dialog = dialog.set_directory(parent);
             }
-            if let Some(filename) = loaded
-                .dataset
-                .directory
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-            {
-                dialog = dialog.set_file_name(format!("{filename}-copy.fid"));
+            if let Some(filename) = directory.file_stem().and_then(|stem| stem.to_str()) {
+                dialog = dialog.set_file_name(format!("{filename}-copy.{}", kind.extension()));
             }
             chosen = dialog.save_file();
         }
@@ -963,32 +975,33 @@ impl App {
             return Ok(None);
         };
         if path.is_relative()
-            && let Some(parent) = loaded.dataset.directory.parent()
+            && let Some(parent) = parent
         {
             path = parent.join(path);
         }
-        let destination = archive::destination(&path)?;
-        let source = loaded.dataset.data_path.clone();
+        let destination = archive::destination(&path, kind)?;
         let mut edits = self.recipe.clone();
-        for (name, value) in [
-            (
-                "rp",
-                (loaded.dataset.params.number("rp").unwrap_or_default() as f32 != self.phase)
-                    .then_some(f64::from(self.phase)),
-            ),
-            (
-                "lp",
-                (loaded.dataset.params.number("lp").unwrap_or_default() as f32
-                    != self.first_order_phase)
-                    .then_some(f64::from(self.first_order_phase)),
-            ),
-            ("lb", self.line_broadening),
-            ("fn", self.fourier_points.map(|size| (size * 2) as f64)),
-        ] {
-            if let Some(value) = value
-                && loaded.dataset.params.number(name) != Some(value)
-            {
-                edits.insert(name.to_owned(), Value::Real(value));
+        if let Some(loaded) = &self.loaded {
+            for (name, value) in [
+                (
+                    "rp",
+                    (loaded.dataset.params.number("rp").unwrap_or_default() as f32 != self.phase)
+                        .then_some(f64::from(self.phase)),
+                ),
+                (
+                    "lp",
+                    (loaded.dataset.params.number("lp").unwrap_or_default() as f32
+                        != self.first_order_phase)
+                        .then_some(f64::from(self.first_order_phase)),
+                ),
+                ("lb", self.line_broadening),
+                ("fn", self.fourier_points.map(|size| (size * 2) as f64)),
+            ] {
+                if let Some(value) = value
+                    && loaded.dataset.params.number(name) != Some(value)
+                {
+                    edits.insert(name.to_owned(), Value::Real(value));
+                }
             }
         }
         let active = self.recipe_active.clone();
@@ -997,8 +1010,8 @@ impl App {
         self.last_error = None;
         let target = destination.clone();
         thread::spawn(move || {
-            let result = Dataset::open(&source)
-                .and_then(|data| data.save_fid(&target, &options, &edits, &active))
+            let result = source
+                .save(&target, &options, &edits, &active)
                 .map_err(|error| format!("{error:#}"));
             let _ = send.send(result);
         });
@@ -1201,11 +1214,11 @@ impl App {
                 self.build_plot();
                 Ok(String::new())
             }
-            Command::SaveFid(options) => {
-                Ok(self.save_fid(options)?.map_or_else(String::new, |path| {
-                    format!("Saving VNMR FID to {}…", path.display())
-                }))
-            }
+            Command::SaveArchive(kind) => Ok(self
+                .save_archive(kind, archive::Save::default())?
+                .map_or_else(String::new, |path| {
+                    format!("Saving {} to {}…", kind.label(), path.display())
+                })),
             Command::TwoD(options) => self.process_2d(options),
             Command::Rotate(angle) => self.update_2d(move |spectrum| spectrum.rotate(angle)),
             Command::FoldJ => self.update_2d(two_d::Spectrum::fold_j),

@@ -441,6 +441,7 @@ pub(crate) fn edit_archive_parameters(
     input: Vec<u8>,
     changes: &BTreeMap<String, crate::magic::Value>,
     activation: &BTreeMap<String, bool>,
+    acquired: bool,
 ) -> Result<Vec<u8>> {
     use crate::magic::Value;
     if changes.is_empty() && activation.is_empty() {
@@ -479,22 +480,30 @@ pub(crate) fn edit_archive_parameters(
     while let Some(name) = tokens.next()? {
         tokens.next()?;
         let kind = tokens.next()?;
-        for _ in 0..6 {
+        for _ in 0..3 {
             tokens.next()?;
         }
+        let group = tokens.next()?;
+        tokens.next()?;
+        tokens.next()?;
+        // Preserve acquired settings in svf. VNMR overlays only the current
+        // processing and display groups on the acquired parameter tree.
+        let editable = !acquired || matches!(group.as_deref(), Some("3" | "4"));
+        let replacement = changes.get(&name).filter(|_| editable);
         tokens
             .next()?
             .context("Missing saved VNMR parameter activation")?;
         if let Some(on) = activation
             .get(&name)
             .copied()
-            .or_else(|| changes.contains_key(&name).then_some(true))
+            .filter(|_| editable)
+            .or_else(|| replacement.is_some().then_some(true))
         {
             patches.push((tokens.range.clone(), usize::from(on).to_string()));
         }
         tokens.next()?;
         let count = tokens.count(&name)?;
-        if let Some(replacement) = changes.get(&name) {
+        if let Some(replacement) = replacement {
             let (new_kind, value) = format_value(replacement)?;
             ensure!(
                 kind.as_deref() == Some(new_kind) && count > 0,

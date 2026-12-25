@@ -3,14 +3,14 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use crate::{
-    archive::{Existing, Save},
+    archive::{Existing, Kind, Save},
     magic::Value,
     two_d::{Dimension, MasReference, Options},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::path::PathBuf;
 
-pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dc2d('f1'), dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
+pub const HELP: &str = "VNMR commands: rt('path'), rtp('path'), svf('path'), svp('path'), df, ft, wft, ds, ft2d, wft2d, ft2da, wft2da, rotate(theta), foldj, dc2d('f1'), dconi, f, full, select(n), go, aa, echo, getdim, parameter?, clear";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -19,7 +19,7 @@ pub enum Command {
     Abort,
     Clear,
     Retrieve(PathBuf),
-    SaveFid(Save),
+    SaveArchive(Kind),
     Fid,
     Fourier { weighted: bool, dc: Option<bool> },
     Spectrum,
@@ -39,7 +39,8 @@ pub fn parse(line: &str) -> Result<Command> {
     match line {
         "help" => Ok(Command::Help),
         "clear" => Ok(Command::Clear),
-        "svf" | "SVF" => Ok(Command::SaveFid(Save::default())),
+        "svf" | "SVF" => Ok(Command::SaveArchive(Kind::Fid)),
+        "svp" | "SVP" => Ok(Command::SaveArchive(Kind::Parameters)),
         "go" | "go()" => Ok(Command::Go(None)),
         "aa" | "aa()" => Ok(Command::Abort),
         "df" => Ok(Command::Fid),
@@ -148,13 +149,13 @@ pub(crate) fn rotation(angle: Option<f64>) -> Result<Command> {
     Ok(Command::Rotate(angle))
 }
 
-pub(crate) fn save(args: &[Value]) -> Result<Save> {
+pub(crate) fn save(name: &str, args: &[Value]) -> Result<Save> {
     let mut options = Save::default();
     let Some((path, flags)) = args.split_first() else {
         return Ok(options);
     };
     let path = path.text()?;
-    ensure!(!path.is_empty(), "Provide a VNMR FID archive name");
+    ensure!(!path.is_empty(), "Provide a VNMR archive name");
     options.path = Some(PathBuf::from(path));
     for flag in flags {
         match flag.text()? {
@@ -165,7 +166,7 @@ pub(crate) fn save(args: &[Value]) -> Result<Save> {
                 options.existing = Existing::Replace
             }
             "replace" => {}
-            other => bail!("Unsupported svf option {other}"),
+            other => bail!("Unsupported {name} option {other}"),
         }
     }
     Ok(options)

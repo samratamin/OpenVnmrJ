@@ -237,6 +237,15 @@ impl App {
                             ui.close();
                             self.run_command("svf", false);
                         }
+                        let can_save_parameters =
+                            self.current_parameters().is_some() && !self.processing();
+                        if ui
+                            .add_enabled(can_save_parameters, Button::new("Save Parameters As…"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.run_command("svp", false);
+                        }
                         if let Some(path) = example_path()
                             && ui.button("Open Example").clicked()
                         {

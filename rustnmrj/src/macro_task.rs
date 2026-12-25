@@ -325,11 +325,16 @@ impl App {
                 }
                 Command::Retrieve(path)
             }
-            "svf" | "SVF" => {
-                ensure!(wanted <= 1, "svf returns one archive name");
-                let saved = self.save_fid(native::save(args)?)?;
+            "svf" | "SVF" | "svp" | "SVP" => {
+                ensure!(wanted <= 1, "{name} returns one archive name");
+                let kind = if matches!(name, "svf" | "SVF") {
+                    crate::archive::Kind::Fid
+                } else {
+                    crate::archive::Kind::Parameters
+                };
+                let saved = self.save_archive(kind, native::save(name, args)?)?;
                 if let Some(path) = &saved {
-                    self.notice = Some(format!("Saving VNMR FID to {}…", path.display()));
+                    self.notice = Some(format!("Saving {} to {}…", kind.label(), path.display()));
                 }
                 return Ok(Some(if wanted == 1 {
                     vec![Value::Text(saved.map_or_else(String::new, |path| {
