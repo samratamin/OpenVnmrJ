@@ -336,3 +336,5 @@ capacity reply and requires the host to retry the query before download.
 - SAMMY MOIST covers the three-step transfer, optional prelock with
   compensation, zero-delay replay on later array elements, and signed
   carrier changes or programmed-decoupling interlocks during readout.
+- The custom offset-delay fixture compares both RF channels, CW carrier
+  hops, delay clamping, and the programmed-decoupling retune interlock.

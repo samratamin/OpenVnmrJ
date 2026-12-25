@@ -169,6 +169,7 @@ impl PsgParameters {
                             | custom::Event::PhaseCode(_)
                             | custom::Event::SetPhase { .. }
                             | custom::Event::CarrierOffset { .. }
+                            | custom::Event::OffsetDelay { .. }
                             | custom::Event::AmplifierBlank { .. }
                             | custom::Event::ConditionalBegin { .. }
                             | custom::Event::ConditionalElse

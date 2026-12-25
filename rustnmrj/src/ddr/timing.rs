@@ -944,6 +944,7 @@ mod tests {
             "psglib/hostphases.c",
             "psglib/hoststep.c",
             "psglib/hostretune.c",
+            "psglib/hostoffsetdelay.c",
             "psglib/hostsimshape.c",
             "psglib/hostptable.c",
             "psglib/hostrotor.c",
@@ -1112,6 +1113,7 @@ mod tests {
                     "400mr-hostphases.par",
                     "400mr-hoststep.par",
                     "400mr-hostretune.par",
+                    "400mr-hostoffsetdelay.par",
                     "400mr-hostsimshape.par",
                     "400mr-hostptable.par",
                     "400mr-hostrotor.par",
@@ -1884,6 +1886,51 @@ mod tests {
             )
             .err()
             .expect("unsafe retune must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_offset_delay_rejects_unsafe_hops_before_download() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let site = tempfile::tempdir().unwrap();
+        for file in [
+            "conpar",
+            "global",
+            "nuctables/lockfreqtab",
+            "psglib/hostoffsetdelay.c",
+            "shapelib/waltz16.DEC",
+        ] {
+            let dest = site.path().join(file);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(file), dest).unwrap();
+        }
+        let stored = site.path().join("psglib/hostoffsetdelay.c");
+        let original = std::fs::read_to_string(&stored).unwrap();
+        for (before, after, expected) in [
+            (
+                "_decdoffset(9e-6, -400);",
+                "_decdoffset(9e-6, 50001);",
+                "±50 kHz",
+            ),
+            (
+                "decoffset(dof);",
+                "",
+                "Restore saved RF offsets before acquisition",
+            ),
+        ] {
+            std::fs::write(&stored, original.replace(before, after)).unwrap();
+            let error = Program::from_mr_site(
+                &fixture("400mr-hostoffsetdelay.par/procpar"),
+                site.path(),
+                &site.path().join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("unsafe offset delay must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }

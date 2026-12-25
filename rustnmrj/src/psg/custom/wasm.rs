@@ -282,6 +282,7 @@ impl Program {
         linker.func_wrap("psg", "variable_fine_power", variable_fine_power)?;
         linker.func_wrap("psg", "coarse_power", coarse_power)?;
         linker.func_wrap("psg", "carrier_offset", carrier_offset)?;
+        linker.func_wrap("psg", "offset_delay", offset_delay)?;
         linker.func_wrap("psg", "amplifier_blank", amplifier_blank)?;
         linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
         linker.func_wrap("psg", "rt", real_time)?;
@@ -1193,6 +1194,27 @@ fn carrier_offset(
     }
     caller.data_mut().emit(Event::CarrierOffset {
         channel: channel as usize,
+        offset,
+    })
+}
+
+fn offset_delay(
+    mut caller: Caller<'_, State<'_>>,
+    channel: i32,
+    seconds: f64,
+    offset: f64,
+) -> Result<(), Error> {
+    let channel = checked_channel(channel)?;
+    validate_time(seconds, 8190.0, "offset delay")
+        .map_err(|error| Error::new(error.to_string()))?;
+    if !(-50_000.0..=50_000.0).contains(&offset) {
+        return Err(Error::new(
+            "C PSG offset-delay increment must be within ±50 kHz",
+        ));
+    }
+    caller.data_mut().emit(Event::OffsetDelay {
+        channel,
+        seconds,
         offset,
     })
 }

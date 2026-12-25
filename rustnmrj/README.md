@@ -216,6 +216,9 @@ in the new acquisition's parameter copy.
   `obsoffset` and `decoffset`, and amplifier control with `obsblank`,
   `obsunblank`, `decblank`, and `decunblank`. Carrier changes require idle
   RF and the saved carriers must be restored before acquisition.
+  Solidspack `_obsdoffset` and `_decdoffset` also support bounded CW
+  carrier hops and match the original settling delay and suppression
+  of retunes during a programmed decoupling interval.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and

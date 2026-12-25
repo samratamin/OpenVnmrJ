@@ -51,6 +51,7 @@ HOST("fine_power") void psg_fine_power(int channel, double amplitude);
 HOST("variable_fine_power") void psg_variable_fine_power(int channel, int register_number);
 HOST("coarse_power") void psg_coarse_power(int channel, double power);
 HOST("carrier_offset") void psg_carrier_offset(int channel, double offset);
+HOST("offset_delay") void psg_offset_delay(int channel, double seconds, double offset);
 HOST("amplifier_blank") void psg_amplifier_blank(int channel, int blank);
 HOST("pulse_pair") void psg_pulse_pair(const char *obs_shape, const char *dec_shape,
                                       double observe, double decouple,
@@ -479,6 +480,8 @@ void obspower(double power) { psg_coarse_power(0, power); }
 void decpower(double power) { psg_coarse_power(1, power); }
 void obsoffset(double offset) { psg_carrier_offset(0, offset); }
 void decoffset(double offset) { psg_carrier_offset(1, offset); }
+void _obsdoffset(double seconds, double offset) { psg_offset_delay(0, seconds, offset); }
+void _decdoffset(double seconds, double offset) { psg_offset_delay(1, seconds, offset); }
 void obsblank(void) { psg_amplifier_blank(0, 1); }
 void obsunblank(void) { psg_amplifier_blank(0, 0); }
 void decblank(void) { psg_amplifier_blank(1, 1); }

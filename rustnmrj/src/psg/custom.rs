@@ -105,6 +105,11 @@ pub(crate) enum Event {
         channel: usize,
         offset: f64,
     },
+    OffsetDelay {
+        channel: usize,
+        seconds: f64,
+        offset: f64,
+    },
     AmplifierBlank {
         channel: usize,
         blank: bool,
@@ -944,6 +949,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::PhaseCode(_)
             | Event::SetPhase { .. }
             | Event::CarrierOffset { .. }
+            | Event::OffsetDelay { .. }
             | Event::AmplifierBlank { .. }
             | Event::ConditionalBegin { .. }
             | Event::ConditionalElse

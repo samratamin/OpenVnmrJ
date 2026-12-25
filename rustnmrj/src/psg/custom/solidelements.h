@@ -7,6 +7,8 @@
 
 #include "standard.h"
 
+void _obsdoffset(double seconds, double offset);
+void _decdoffset(double seconds, double offset);
 void settablenumber(int table);
 codeint settablename(int count, int *values);
 void setvvarnumber(int variable);

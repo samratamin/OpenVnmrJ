@@ -1755,6 +1755,29 @@ impl Custom {
                     offsets[channel] = offset;
                     events.push(Event::CarrierOffset { channel, offset });
                 }
+                custom::Event::OffsetDelay {
+                    channel,
+                    seconds,
+                    offset,
+                } => {
+                    ensure!(
+                        loops.is_empty() && conditionals.is_empty() && !acquisition.closed,
+                        "400-MR offset delays require a fixed segment before acquisition ends"
+                    );
+                    let settling = if offset == 0.0 {
+                        0.0
+                    } else {
+                        if !programmed[channel] {
+                            let offset = saved_offsets[channel] + offset;
+                            offsets[channel] = offset;
+                            events.push(Event::CarrierOffset { channel, offset });
+                        }
+                        // VNMR subtracts four microseconds even when the firmware
+                        // interlock keeps the running decoupler frequency unchanged.
+                        4e-6
+                    };
+                    events.push(Event::Delay(delay_ticks((seconds - settling).max(0.0))));
+                }
                 custom::Event::AmplifierBlank { channel, blank } => {
                     ensure!(
                         !programmed[channel]
