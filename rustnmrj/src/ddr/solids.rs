@@ -83,6 +83,7 @@ pub(super) const PARAMETERS: &[&str] = &[
     "nHrr",
     "tlock",
     "aXlock",
+    "aHlock",
     "aHrr",
     "pwXtoss",
     "aXtoss",
@@ -94,7 +95,7 @@ pub(super) struct Onepul {
     pub d1: u64,
     observe_power: u32,
     observe_width: u64,
-    decoupling: Decoupler,
+    decoupling: AcquisitionDecoupling,
     spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
@@ -102,6 +103,8 @@ pub(super) struct Onepul {
     scans: u32,
     echo: Option<Echo>,
     contact: Option<Contact>,
+    contact_lock: Option<ContactLock>,
+    flipback: Option<Flipback>,
     exsy: Option<exsy::Exsy>,
     wise: Option<wise::Wise>,
     hetcor: Option<hetcor::Hetcor>,
@@ -111,6 +114,36 @@ pub(super) struct Onepul {
     contact_trigger: bool,
     depth: Option<depth::Depth>,
     quadrupole_echo: bool,
+}
+
+enum AcquisitionDecoupling {
+    PhaseModulated(Decoupler),
+    Fslg(Fslg),
+}
+
+enum ContactLock {
+    Proton {
+        power: u32,
+        ticks: u64,
+    },
+    Carbon {
+        observe_power: u32,
+        proton_power: u32,
+        ticks: u64,
+    },
+}
+
+impl ContactLock {
+    fn ticks(&self) -> u64 {
+        match *self {
+            Self::Proton { ticks, .. } | Self::Carbon { ticks, .. } => ticks,
+        }
+    }
+}
+
+struct Flipback {
+    width: u64,
+    power: u32,
 }
 
 struct Contact {
@@ -211,9 +244,13 @@ impl Onepul {
                 bounded(name, min, max)
             }
         };
-        let decoupling = Decoupler::read(params, "H")?;
         let d1 = bounded("d1", 0.0, 600.0)?;
         let sequence = params.text("seqfil");
+        let decoupling = if sequence == Some("tancpxfslg") {
+            AcquisitionDecoupling::Fslg(Fslg::read(params)?)
+        } else {
+            AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
+        };
         let cross_polarization = matches!(
             sequence,
             Some(
@@ -224,6 +261,10 @@ impl Onepul {
                     | "hetcortancp2d"
                     | "tancpxt1"
                     | "tancpht1"
+                    | "tancpxt1rho"
+                    | "tancpht1rho"
+                    | "tancpxfslg"
+                    | "tancpxflip"
                     | "tancpxtoss"
             )
         );
@@ -384,9 +425,45 @@ impl Onepul {
             }
             _ => None,
         };
+        let flipback = if sequence == Some("tancpxflip") {
+            let width = seconds("pwX90", 0.05e-6, 100e-6)?;
+            tx += width;
+            Some(Flipback {
+                width: delay_ticks(width),
+                power: power("aX90")?,
+            })
+        } else {
+            None
+        };
+        let contact_lock = if matches!(sequence, Some("tancpxt1rho" | "tancpht1rho")) {
+            let duration = relaxation.context("Missing CP spin-lock tlock")?;
+            let ticks = delay_ticks(duration);
+            ensure!(
+                duration == 0.0 || ticks >= 4,
+                "400-MR CP tlock must be zero or at least four ticks"
+            );
+            tx += ticks as f64 / super::CLOCK;
+            let lock_power =
+                |name| bounded(name, 0.0, 4095.0).map(|value| (value * (65535.0 / 4095.0)) as u32);
+            let proton_power = lock_power("aHlock")?;
+            Some(if sequence == Some("tancpxt1rho") {
+                ContactLock::Carbon {
+                    observe_power: lock_power("aXlock")?,
+                    proton_power,
+                    ticks,
+                }
+            } else {
+                ContactLock::Proton {
+                    power: proton_power,
+                    ticks,
+                }
+            })
+        } else {
+            None
+        };
         let mut cp_relaxation = None;
         let mut inversion = None;
-        if let Some(delay) = relaxation.filter(|_| sequence != Some("onepult1rho")) {
+        if let Some(delay) = relaxation.filter(|_| spin.is_none() && contact_lock.is_none()) {
             if sequence != Some("satrec1d") {
                 off += delay;
             }
@@ -459,6 +536,8 @@ impl Onepul {
             scans: bounded("nt", 1.0, 32_767.0)? as u32,
             echo,
             contact,
+            contact_lock,
+            flipback,
             exsy,
             wise,
             hetcor,
@@ -481,6 +560,8 @@ impl Onepul {
             + trigger_time
             + self.observe_width
             + self.spin.as_ref().map_or(0, spin::Spin::ticks)
+            + self.contact_lock.as_ref().map_or(0, ContactLock::ticks)
+            + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
             + self.hetcor.as_ref().map_or(0, |scan| scan.evolution)
             + self.echo.as_ref().map_or(0, Echo::ticks)
             + self
@@ -513,7 +594,11 @@ impl Onepul {
     }
 
     pub fn pattern(&self) -> Record {
-        self.decoupling.record(self.decoupler_pattern_id())
+        let id = self.decoupler_pattern_id();
+        match &self.decoupling {
+            AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.record(id),
+            AcquisitionDecoupling::Fslg(fslg) => fslg.record(id),
+        }
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
@@ -530,7 +615,7 @@ impl Onepul {
                 records.extend(spin.pattern());
             }
             if let Some(hetcor) = &self.hetcor {
-                records.push(hetcor.fslg.record());
+                records.push(hetcor.fslg.record(hetcor::PATTERN));
             }
         }
         if let Some(ramp) = self
@@ -745,6 +830,9 @@ impl Onepul {
         } else if self.toss.is_some() {
             table(fifo, 5, &[0, 2, 1, 3]);
             5
+        } else if self.flipback.is_some() {
+            table(fifo, 4, &[0, 2, 1, 3]);
+            4
         } else if self.echo.is_some() {
             let phases: &[u32] = if self.contact_trigger {
                 &[2, 0, 1, 3, 0, 2, 3, 1]
@@ -792,6 +880,12 @@ impl Onepul {
                 fifo.pending.push(0x0803_8038);
                 observe_phase(fifo, 0);
                 self.hard_pulse(fifo, contact.proton_width, 0x0800_8000);
+                if let Some(ContactLock::Proton { power, ticks }) = self.contact_lock {
+                    fifo.pending.push(0x1c00_0000 | power);
+                    if ticks > 0 {
+                        fifo.pending.push(0x0803_8038);
+                    }
+                }
             }
             "lock1" => {}
             _ => {
@@ -805,6 +899,16 @@ impl Onepul {
         }
         fifo.flush();
         binary_table(fifo, 2, count, proton_bits);
+        if let Some(ContactLock::Proton { ticks, .. }) = self.contact_lock {
+            match node {
+                "rf2" if ticks > 0 => {
+                    observe_phase(fifo, 2);
+                    self.hard_pulse(fifo, ticks, 0x0800_8000);
+                }
+                "rf2" | "lock1" => {}
+                _ => fifo.delay(ticks),
+            }
+        }
         self.finish_contact(fifo, node, contact, [1, 2], receive)
     }
 
@@ -828,6 +932,10 @@ impl Onepul {
             }
             "rf2" => {
                 observe_phase(fifo, proton_table);
+                if matches!(self.contact_lock, Some(ContactLock::Proton { .. })) {
+                    fifo.pending
+                        .extend([0x1c00_0000 | contact.proton_power, 0x0802_8028]);
+                }
                 fifo.pending.push(0x0802_8028);
                 observe_phase(fifo, proton_table);
                 self.contact_pulse(fifo, contact, contact.proton_power, false);
@@ -835,6 +943,60 @@ impl Onepul {
             }
             "lock1" => {}
             _ => fifo.delay(contact.ticks),
+        }
+        if let Some(flipback) = &self.flipback {
+            if node == "rf2" {
+                self.start_decoupling(fifo);
+            }
+            fifo.flush();
+            table(fifo, 3, &[1, 3, 2, 0]);
+            match node {
+                "rf1" => {
+                    observe_phase(fifo, 3);
+                    fifo.pending
+                        .extend([0x1c00_0000 | flipback.power, 0x0803_9039]);
+                    observe_phase(fifo, 3);
+                    self.hard_pulse(fifo, flipback.width, 0x0800_9000);
+                }
+                "rf2" => {
+                    self.stop_decoupling(
+                        fifo,
+                        flipback.width
+                            + self.receiver_delay
+                            + self.acquisition_delay
+                            + self.acquisition,
+                    );
+                    fifo.pending.push(0x0802_8028);
+                    return Ok(());
+                }
+                "lock1" => {}
+                _ => fifo.delay(flipback.width),
+            }
+        }
+        if let Some(ContactLock::Carbon {
+            observe_power,
+            proton_power,
+            ticks,
+        }) = self.contact_lock
+        {
+            match node {
+                "rf1" => {
+                    fifo.pending.push(0x1c00_0000 | observe_power);
+                    if ticks > 0 {
+                        fifo.pending.push(0x0803_9039);
+                        observe_phase(fifo, observe_table);
+                        self.hard_pulse(fifo, ticks, 0x0800_9000);
+                    }
+                }
+                "rf2" => {
+                    fifo.pending
+                        .extend([0x1c00_0000 | proton_power, 0x0802_8028, 0x0800_6006]);
+                    fifo.delay(ticks);
+                    fifo.pending.push(0x0800_6000);
+                }
+                "lock1" => {}
+                _ => fifo.delay(ticks),
+            }
         }
         if let Some(toss) = &self.toss {
             return self.emit_toss(fifo, node, toss, receive);
@@ -856,6 +1018,10 @@ impl Onepul {
             "rf2" => {
                 if let Some(cycle) = &self.relaxation {
                     cycle.emit(self, fifo, node, observe_table);
+                }
+                if matches!(self.decoupling, AcquisitionDecoupling::Fslg(_)) {
+                    fifo.pending.push(0x0802_8028);
+                    observe_phase(fifo, proton_table);
                 }
                 self.program_decoupler(fifo);
             }
@@ -1014,13 +1180,23 @@ impl Onepul {
     }
 
     fn start_decoupling(&self, fifo: &mut Fifo) {
-        self.decoupling
-            .start(fifo, self.decoupler_pattern_id(), self.scans);
+        let id = self.decoupler_pattern_id();
+        match &self.decoupling {
+            AcquisitionDecoupling::PhaseModulated(decoupler) => {
+                decoupler.start(fifo, id, self.scans)
+            }
+            AcquisitionDecoupling::Fslg(fslg) => fslg.start(fifo, id, self.scans),
+        }
     }
 
     fn stop_decoupling(&self, fifo: &mut Fifo, ticks: u64) {
-        self.decoupling
-            .stop(fifo, self.decoupler_pattern_id(), ticks);
+        let id = self.decoupler_pattern_id();
+        match &self.decoupling {
+            AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.stop(fifo, id, ticks),
+            AcquisitionDecoupling::Fslg(_) => {
+                decoupling::stop_program(fifo, id, ramp::STEP_TICKS, ticks)
+            }
+        }
     }
 
     fn receive(&self, fifo: &mut Fifo, reference: &[u32]) -> Result<()> {

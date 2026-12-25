@@ -1,7 +1,7 @@
 // Gradient-selected and phase-sensitive heteronuclear correlation from psglib.
 use super::{
-    Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, PulsePair, Scan,
-    Wet4, delay_ticks,
+    Cpmg, Element, Event, Gradient, Indirect, PHASE_OPH, PHASE_ZERO, Patterns, Presaturation,
+    PulsePair, Scan, Wet4, delay_ticks,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -11,11 +11,14 @@ use std::path::Path;
 mod hmbc;
 #[path = "hmqc.rs"]
 mod hmqc;
+#[path = "hsqcad.rs"]
+mod hsqcad;
 
 #[derive(Clone, Copy)]
 pub(super) enum Correlation {
     Hsqc,
     Ghsqc,
+    Ghsqcad,
     Hmqc,
     Ghmqc,
     Ghmbc,
@@ -26,6 +29,7 @@ impl Correlation {
         match self {
             Self::Hsqc => "HSQC",
             Self::Ghsqc => "gHSQC",
+            Self::Ghsqcad => "gHSQCAD",
             Self::Hmqc => "HMQC",
             Self::Ghmqc => "gHMQC",
             Self::Ghmbc => "gHMBC",
@@ -51,6 +55,8 @@ pub(in crate::ddr::acquisition::timing) struct Heteronuclear {
     tau: f64,
     multiple: bool,
     hmbc: Option<hmbc::Hmbc>,
+    adiabatic: Option<hsqcad::Adiabatic>,
+    saturation: Option<Presaturation>,
     selection: Option<Selection>,
     taug: f64,
     clean: Option<[Gradient; 2]>,
@@ -71,12 +77,17 @@ pub(in crate::ddr::acquisition::timing) struct Heteronuclear {
 impl Heteronuclear {
     pub(super) fn read(params: &Parameters, kind: Correlation) -> Result<Self> {
         let label = kind.label();
-        let selected = matches!(kind, Correlation::Ghsqc | Correlation::Ghmqc);
+        let adiabatic = matches!(kind, Correlation::Ghsqcad);
+        let selected = matches!(
+            kind,
+            Correlation::Ghsqc | Correlation::Ghsqcad | Correlation::Ghmqc
+        );
         let multiple = matches!(kind, Correlation::Hmqc | Correlation::Ghmqc);
         ensure!(
-            params
-                .text("satmode")
-                .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
+            adiabatic
+                || params
+                    .text("satmode")
+                    .is_none_or(|value| value.bytes().all(|mode| mode == b'n')),
             "Native 400-MR {label} requires satmode off"
         );
         let wet = params
@@ -119,6 +130,13 @@ impl Heteronuclear {
             bounded("mult", 0.0, 2.0)?
         };
         let mut taug = if mult > 0.5 { 2.0 * tau } else { 0.0 };
+        if adiabatic && mult > 0.5 {
+            taug += bounded("tauC", -1.0, 1.0)?;
+            ensure!(
+                taug >= 0.0,
+                "400-MR gHSQCAD tauC makes the editing delay negative"
+            );
+        }
         let selection = if selected {
             let gt = bounded("gtE", 4.8e-6, 1.0)?;
             let level = bounded("gzlvlE", -2047.5, 2047.5)?;
@@ -188,6 +206,14 @@ impl Heteronuclear {
             tau,
             multiple,
             hmbc,
+            adiabatic: adiabatic
+                .then(|| hsqcad::Adiabatic::read(params, mult > 0.5))
+                .transpose()?,
+            saturation: if adiabatic {
+                Presaturation::read(params)?
+            } else {
+                None
+            },
             selection,
             taug,
             clean,
@@ -254,7 +280,11 @@ impl Heteronuclear {
                 ]);
             }
         }
-        events.push(Event::Delay(scan.d1));
+        if let Some(saturation) = &self.saturation {
+            saturation.append(&mut events, scan, self.power[0], PHASE_ZERO);
+        } else {
+            events.push(Event::Delay(scan.d1));
+        }
         if let Some(wet) = &self.wet {
             wet.append(&mut events, runtime, patterns, self.power[0])?;
         }
@@ -268,6 +298,10 @@ impl Heteronuclear {
             2.0 * self.tau
         };
         if self.null_gradient
+            && let Some(adiabatic) = &self.adiabatic
+        {
+            adiabatic.null(self, &mut events, runtime, patterns)?;
+        } else if self.null_gradient
             && let Some(gradient) = self.preparation
         {
             events.extend([
@@ -313,6 +347,8 @@ impl Heteronuclear {
         }
         if let Some(hmbc) = &self.hmbc {
             hmbc.append(self, &mut events, d2, quadrature)?;
+        } else if let Some(adiabatic) = &self.adiabatic {
+            adiabatic.append(self, &mut events, runtime, patterns, (d2, quadrature))?;
         } else if self.multiple {
             self.append_hmqc(&mut events, d2, quadrature)?;
         } else {

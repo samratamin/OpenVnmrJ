@@ -1,6 +1,11 @@
 use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use super::{
     MINIMUM_DELAY,
@@ -15,7 +20,7 @@ pub(crate) struct Program(Source);
 
 enum Source {
     Native(Vec<Statement>),
-    C(wasm::Program),
+    C(wasm::Program, PathBuf),
 }
 
 enum Statement {
@@ -144,6 +149,7 @@ pub(crate) enum Event {
         shapes: Option<[String; 2]>,
         widths: [f64; 2],
         phases: [u32; 2],
+        tables: [Option<TablePhase>; 2],
         before: f64,
         after: f64,
     },
@@ -200,7 +206,7 @@ impl Program {
         match Self::parse(&source) {
             Ok(program) => Ok(program),
             Err(parse) if allow_c => wasm::Program::compile(&path, &source)
-                .map(|program| Self(Source::C(program)))
+                .map(|program| Self(Source::C(program, runtime.to_path_buf())))
                 .with_context(|| {
                     format!(
                         "Read custom VNMR sequence {}. Native PSG parser reported {parse:#}",
@@ -239,7 +245,7 @@ impl Program {
     ) -> Result<Vec<Event>> {
         let statements = match &self.0 {
             Source::Native(statements) => statements,
-            Source::C(program) => return program.events(params, d1, d2, rof),
+            Source::C(program, runtime) => return program.events(params, d1, d2, rof, runtime),
         };
         let mut context = Evaluate {
             params,

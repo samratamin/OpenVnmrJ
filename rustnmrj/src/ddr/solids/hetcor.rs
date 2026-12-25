@@ -8,7 +8,7 @@ use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
-const PATTERN: u32 = 1;
+pub(super) const PATTERN: u32 = 1;
 const PHASE_RESOLUTION: f64 = 360.0 / 65536.0;
 // VARDDS phase-change threshold and maximum segment length in MPchopper.
 const MIN_PHASE_CHANGE: f64 = 360.0 / 8192.0;
@@ -105,15 +105,15 @@ impl Fslg {
         })
     }
 
-    pub(super) fn record(&self) -> Record {
-        super::super::pattern::record(PATTERN, self.words.clone())
+    pub(super) fn record(&self, pattern: u32) -> Record {
+        super::super::pattern::record(pattern, self.words.clone())
     }
 
-    fn start(&self, fifo: &mut Fifo, scans: u32) {
+    pub(super) fn start(&self, fifo: &mut Fifo, pattern: u32, scans: u32) {
         fifo.pending.extend([0x0800_6006, 0x1c00_0000 | self.power]);
         start_program(
             fifo,
-            PATTERN,
+            pattern,
             ramp::STEP_TICKS,
             self.cycle,
             self.words_per_state,
@@ -159,7 +159,7 @@ impl Hetcor {
         binary_table(fifo, 1, 4, 0);
         if node == "rf2" {
             observe_phase(fifo, 1);
-            self.fslg.start(fifo, scan.scans);
+            self.fslg.start(fifo, PATTERN, scan.scans);
             stop_program(fifo, PATTERN, ramp::STEP_TICKS, self.evolution);
             fifo.pending.push(0x1c00_0000 | contact.excitation_power);
         } else if node != "lock1" {

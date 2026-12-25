@@ -195,7 +195,11 @@ impl Conditional {
     pub fn changes_broadcast_state(&self) -> bool {
         let phase_code = |event: &Event| {
             matches!(event, Event::PhaseCode(_))
-                || matches!(event, Event::Pulse { table: Some(table), .. } if !table.definition.is_empty())
+                || event
+                    .pulse_tables()
+                    .iter()
+                    .flatten()
+                    .any(|table| !table.definition.is_empty())
         };
         Event::any(&self.when_true, &phase_code)
             || self
@@ -216,6 +220,7 @@ pub(super) struct HardwareLoop {
 pub(super) struct ShapedPair {
     pub shapes: [Option<Playback>; 2],
     pub phases: [u32; 2],
+    pub tables: [Option<custom::TablePhase>; 2],
     pub padding: [u64; 2],
     pub recovery: [u64; 2],
     pub total: u64,
@@ -253,6 +258,7 @@ impl ShapedPair {
         Ok(Some(Self {
             shapes,
             phases,
+            tables: [None, None],
             padding,
             recovery,
             total: recovery[0] + longest + recovery[1],
@@ -263,6 +269,7 @@ impl ShapedPair {
 pub(super) struct PulsePair {
     pub widths: [u64; 2],
     pub phases: [u32; 2],
+    pub tables: [Option<custom::TablePhase>; 2],
     pub before: [u64; 2],
     pub after: [u64; 2],
     pub total: u64,
@@ -311,6 +318,7 @@ impl PulsePair {
         Ok(Some(Self {
             widths,
             phases,
+            tables: [None, None],
             before: lead,
             after: tail,
             total: lead[index] + longest + tail[index],
@@ -474,6 +482,15 @@ impl Event {
         self.ticks() as f64 / CLOCK
     }
 
+    pub fn pulse_tables(&self) -> &[Option<custom::TablePhase>] {
+        match self {
+            Self::Pulse { table, .. } => std::slice::from_ref(table),
+            Self::PulsePair(pair) => &pair.tables,
+            Self::ShapedPair(pair) => &pair.tables,
+            _ => &[],
+        }
+    }
+
     fn requires_site(&self) -> bool {
         matches!(
             self,
@@ -512,7 +529,8 @@ impl Sequence {
             Some("DQCOSY" | "dqcosy") => Ok(Self::Cosy(Cosy::read(params, true, false)?)),
             Some(
                 "onepul" | "onepuldpth" | "hahnecho1d" | "ssecho1d" | "tancpx" | "tancpxecho"
-                | "tancpxhahnecho" | "onepultoss" | "tancpxtoss" | "onepulHrr" | "onepulhrr",
+                | "tancpxhahnecho" | "tancpxflip" | "tancpxfslg" | "onepultoss" | "tancpxtoss"
+                | "onepulHrr" | "onepulhrr",
             ) => Ok(Self::Onepul),
             Some("exsy2d" | "wisetancp2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
@@ -521,9 +539,16 @@ impl Sequence {
                 Indirect::saved(params, true)?,
                 Some(Arc::new(solids::Fslg::read(params)?)),
             )),
-            Some(name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho")) => {
-                let parameter = if name == "onepult1rho" { "tlock" } else { "d2" };
-                let scale = if name == "onepult1rho" && params.is_pulse(parameter) {
+            Some(
+                name @ ("tancpxt1" | "tancpht1" | "twopul" | "satrec1d" | "onepult1rho"
+                | "tancpxt1rho" | "tancpht1rho"),
+            ) => {
+                let parameter = if name.ends_with("t1rho") {
+                    "tlock"
+                } else {
+                    "d2"
+                };
+                let scale = if parameter == "tlock" && params.is_pulse(parameter) {
                     1e-6
                 } else {
                     1.0
@@ -560,6 +585,10 @@ impl Sequence {
             Some("gHSQC" | "ghsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
                 params,
                 Correlation::Ghsqc,
+            )?)),
+            Some("gHSQCAD" | "ghsqcad") => Ok(Self::Heteronuclear(Heteronuclear::read(
+                params,
+                Correlation::Ghsqcad,
             )?)),
             Some("HSQC" | "hsqc") => Ok(Self::Heteronuclear(Heteronuclear::read(
                 params,
@@ -1278,14 +1307,26 @@ impl Custom {
                     shapes,
                     widths,
                     phases,
+                    tables,
                     before,
                     after,
                 } => {
+                    ensure!(
+                        widths
+                            .iter()
+                            .zip(&tables)
+                            .all(|(&width, table)| table.is_none() || delay_ticks(width) > 0),
+                        "A table-phased simultaneous pulse must last at least four ticks"
+                    );
                     if widths
                         .iter()
                         .zip(programmed)
                         .any(|(&width, running)| running && width > 0.0)
                     {
+                        ensure!(
+                            tables.iter().all(Option::is_none),
+                            "A table-phased simultaneous pulse cannot use a channel with programmed RF"
+                        );
                         continue;
                     }
                     let phases = phases.map(firmware_phase);
@@ -1299,12 +1340,13 @@ impl Custom {
                                 transmit[channel] = false;
                             }
                         }
-                        events.extend(
-                            ShapedPair::read(playback, phases, before, after)?
-                                .map(Event::ShapedPair),
-                        );
+                        if let Some(mut pair) = ShapedPair::read(playback, phases, before, after)? {
+                            pair.tables = tables;
+                            events.push(Event::ShapedPair(pair));
+                        }
                     } else {
-                        if let Some(pair) = PulsePair::read(widths, phases, before, after)? {
+                        if let Some(mut pair) = PulsePair::read(widths, phases, before, after)? {
+                            pair.tables = tables;
                             for (width, gate) in pair.widths.into_iter().zip(&mut transmit) {
                                 if width > 0 {
                                     *gate = false;

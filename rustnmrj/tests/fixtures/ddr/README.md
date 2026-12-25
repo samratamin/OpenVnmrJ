@@ -161,3 +161,21 @@ The running abort cases use the original master1 exception encoding in
 the FID status block. The transfer cancellation case checks that the
 parser and receiver remain inactive. One simulator case drops the first
 capacity reply and requires the host to retry the query before download.
+
+- `400mr-ghsqcad.par` and `400mr-ghsqcad-edit.par` verify paired phases,
+  shaped C13 adiabatic transfer, and the saved power changes. The edited
+  case also uses a refocusing waveform and TANGO preparation.
+- `400mr-tancpxt1rho.par` and `400mr-tancpht1rho.par` compare spin-lock
+  arrays including a zero width, separate carbon and proton power levels,
+  tangent CP, and TPPM through acquisition.
+- `400mr-tancpxfslg-fr.par` and `400mr-tancpxfslg-to.par` compare RF
+  patterns and timing for proton FSLG acquisition with each CP ramp
+  direction.
+- `400mr-hostloadtable.par` verifies file-backed phase cycling using
+  `tablib/MRReadback`, with block repeats, per-element repeats, DIVN,
+  arithmetic, and receiver phase assignment.
+- `400mr-tancpxflip.par` verifies the carbon flipback phase cycle and
+  the decoupling window across the flipback and acquisition.
+- `400mr-hostpairtab.par` verifies firmware table lookups for centered
+  hard and shaped pulses, including distinct tables on the two RF
+  channels, reused tables, and a single active channel.

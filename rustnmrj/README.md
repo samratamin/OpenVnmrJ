@@ -181,6 +181,8 @@ in the new acquisition's parameter copy.
   H1/C13 `HSQC`, `gHSQC`, `HMQC`, and `gHMQC` support paired phases,
   TANGO preparation, and programmable C13 decoupling during acquisition.
   Phase-sensitive `HSQC` and `HMQC` also support BIRD preparation.
+  `gHSQCAD` uses the site adiabatic waveform pair, saved transfer power,
+  and the optional multiplicity-editing waveform.
   `gHMBC` supports the saved J filter, S6 composite pulse, paired phases,
   gradient selection, and status-C acquisition decoupling.
   The correlation sequences, NOESY, ROESY, TOCSY, and zTOCSY support
@@ -211,8 +213,11 @@ in the new acquisition's parameter copy.
   Supported real-time instructions include table and receiver phase
   assignment, table arithmetic with `tsadd`, `ttadd` and their subtraction,
   multiplication and division variants, integer phase arithmetic, and
-  `initval`. `txphase`, `decphase`, and single-channel hard and shaped
-  pulses accept table references. `obsstepsize` and `decstepsize` set the
+  `initval`. `loadtable` reads the site or user `tablib`, expands both VNMR
+  repetition forms, and retains DIVN metadata. Auto-increment tables
+  require further firmware validation. `txphase`, `decphase`, and single-channel hard and shaped
+  pulses accept table references. `simpulse` and `simshaped_pulse` also
+  accept independent phase tables for both RF channels. `obsstepsize` and `decstepsize` set the
   fine phase increment for `xmtrphase` and `dcplrphase`.
   `ifzero`, `ifmod2zero`, `elsenz`, and
   `endif` run on the firmware. Branches must start and finish with RF and
@@ -247,7 +252,12 @@ in the new acquisition's parameter copy.
   the saved on-resonance saturation train and recovery delay array.
   `hetcortancp2d` uses the saved proton FSLG settings, States phases,
   and H-to-C contact. `onepult1rho` uses the saved `tlock` value or array,
-  with TPPM or SPINAL during the spin lock and acquisition. `onepulHrr`
+  with TPPM or SPINAL during the spin lock and acquisition. `tancpxt1rho`
+  applies a carbon spin lock and proton CW after CP. `tancpht1rho` applies
+  a proton spin lock before CP. Both use the saved `tlock` value or array.
+  `tancpxfslg` uses proton FSLG through receiver recovery and sampling.
+  `tancpxflip` applies the saved carbon flipback pulse under proton decoupling.
+  `onepulHrr`
   quantizes the rotary-resonance intervals at the saved MAS rate and
   archives the duration as `tHrrret`.
   `onepultoss` and `tancpxtoss` use the saved MAS rate and

@@ -501,25 +501,17 @@ impl Timeline<'_> {
                     };
                     waveform.stop(fifo, ticks, gate, idle);
                 }
-                Event::Pulse {
-                    table: Some(ref table),
-                    ..
-                } if self.node == "lock1" || self.running.is_some() => {
-                    if !table.definition.is_empty() {
-                        emit_phase_code(fifo, &table.definition);
+                _ if self.node == "lock1" || self.running.is_some() => {
+                    for table in event.pulse_tables().iter().flatten() {
+                        if !table.definition.is_empty() {
+                            emit_phase_code(fifo, &table.definition);
+                        }
                     }
-                    if let Some(program) = &mut self.running {
-                        program.ticks += event.ticks();
-                    }
-                }
-                _ if self.node == "lock1" => {}
-                _ => {
                     if let Some(running) = &mut self.running {
                         running.ticks += event.ticks();
-                    } else {
-                        self.emit_timed(fifo, event)?;
                     }
                 }
+                _ => self.emit_timed(fifo, event)?,
             }
         }
         Ok(())
@@ -661,38 +653,40 @@ impl Timeline<'_> {
                 fifo.delay(event.ticks());
             }
             Event::ShapedPair(ref pair) => {
-                if let Some((channel, shape)) = self
+                let active = self
                     .channel
-                    .and_then(|channel| pair.shapes[channel].as_ref().map(|shape| (channel, shape)))
-                {
+                    .filter(|&channel| pair.shapes[channel].is_some());
+                emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
+                    let shape = pair.shapes[channel].as_ref().unwrap();
                     fifo.delay(pair.padding[channel]);
                     emit_rf_pulse(
                         fifo,
                         pair.phases[channel],
                         [pair.recovery[0], shape.ticks, pair.recovery[1]],
                         Some(shape),
-                        None,
+                        pair.tables[channel].as_ref(),
                         self.rf_gates[channel],
                     );
                     fifo.pending.push(0x1800_ffff);
                     fifo.delay(pair.padding[channel]);
-                } else {
-                    fifo.delay(pair.total);
-                }
+                });
             }
             Event::PulsePair(ref pair) => {
-                if let Some(index) = self.channel.filter(|&index| pair.widths[index] > 0) {
+                let active = self.channel.filter(|&channel| pair.widths[channel] > 0);
+                emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
                     emit_rf_pulse(
                         fifo,
-                        pair.phases[index],
-                        [pair.before[index], pair.widths[index], pair.after[index]],
+                        pair.phases[channel],
+                        [
+                            pair.before[channel],
+                            pair.widths[channel],
+                            pair.after[channel],
+                        ],
                         None,
-                        None,
-                        self.rf_gates[index],
+                        pair.tables[channel].as_ref(),
+                        self.rf_gates[channel],
                     );
-                } else {
-                    fifo.delay(pair.total);
-                }
+                });
             }
             Event::Gradient(gradient) if self.node == "pfg1" => {
                 set_gradient(fifo, gradient.amplitude);
@@ -703,6 +697,39 @@ impl Timeline<'_> {
             _ => fifo.delay(event.ticks()),
         }
         Ok(())
+    }
+}
+
+// NVPSG broadcasts a table definition at its first use, as it builds RF1
+// and then RF2. A passive controller receives both definitions before padding.
+fn emit_aligned_pair(
+    fifo: &mut Fifo,
+    active: Option<usize>,
+    tables: &[Option<crate::psg::custom::TablePhase>; 2],
+    total: u64,
+    play: impl FnOnce(&mut Fifo, usize),
+) {
+    let definition = |fifo: &mut Fifo, channel: usize| {
+        if let Some(table) = &tables[channel]
+            && !table.definition.is_empty()
+        {
+            emit_phase_code(fifo, &table.definition);
+        }
+    };
+    match active {
+        Some(0) => {
+            play(fifo, 0);
+            definition(fifo, 1);
+        }
+        Some(1) => {
+            definition(fifo, 0);
+            play(fifo, 1);
+        }
+        _ => {
+            definition(fifo, 0);
+            definition(fifo, 1);
+            fifo.delay(total);
+        }
     }
 }
 

@@ -29,6 +29,7 @@ double getval(const char *name);
 void getstr(const char *name, char result[MAXSTR]);
 int getflag(const char *name);
 void settable(codeint table, int count, const int *values);
+int loadtable(const char *name);
 void tsadd(codeint table, int value, int modulus);
 void tssub(codeint table, int value, int modulus);
 void tsmult(codeint table, int value, int modulus);

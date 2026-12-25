@@ -5,6 +5,7 @@
 HOST("number") double psg_number(const char *name, int required);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("table") void psg_table(codeint table, int count, const int *values);
+HOST("load_table") int psg_load_table(const char *name);
 HOST("table_math") void psg_table_math(int op, codeint table, int value, int modulus, int from_table);
 HOST("table_element") void psg_table_element(codeint table, codeint index, codeint destination);
 HOST("loop_begin") int psg_loop_begin(codeint count, codeint counter);
@@ -55,6 +56,7 @@ int getflag(const char *name)
 }
 
 void settable(codeint table, int count, const int *values) { psg_table(table, count, values); }
+int loadtable(const char *name) { return psg_load_table(name); }
 void tsadd(codeint table, int value, int modulus) { psg_table_math(30, table, value, modulus, 0); }
 void tssub(codeint table, int value, int modulus) { psg_table_math(31, table, value, modulus, 0); }
 void tsmult(codeint table, int value, int modulus) { psg_table_math(32, table, value, modulus, 0); }

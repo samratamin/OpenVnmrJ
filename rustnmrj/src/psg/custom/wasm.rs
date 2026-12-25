@@ -1,4 +1,6 @@
 use super::{Event, validate_time};
+#[path = "tables.rs"]
+mod tables;
 use crate::fid::Parameters;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -177,12 +179,14 @@ impl Program {
         d1: f64,
         d2: f64,
         rof: [f64; 2],
+        runtime: &Path,
     ) -> Result<Vec<Event>> {
         let engine = self.0.engine();
         let mut store = Store::new(
             engine,
             State {
                 params,
+                runtime,
                 d1,
                 d2,
                 rof,
@@ -225,6 +229,7 @@ impl Program {
         linker.func_wrap("psg", "spinlock", spinlock)?;
         linker.func_wrap("psg", "transmit_gate", transmit_gate)?;
         linker.func_wrap("psg", "table", table)?;
+        linker.func_wrap("psg", "load_table", load_table)?;
         linker.func_wrap("psg", "table_math", table_math)?;
         linker.func_wrap("psg", "table_element", table_element)?;
         linker.func_wrap("psg", "delay", delay)?;
@@ -279,6 +284,7 @@ struct ActiveLoop {
 
 struct State<'a> {
     params: &'a Parameters,
+    runtime: &'a Path,
     d1: f64,
     d2: f64,
     rof: [f64; 2],
@@ -297,6 +303,7 @@ struct State<'a> {
 
 struct PhaseTable {
     phases: Vec<i32>,
+    division: u32,
     written: Option<usize>,
     used: bool,
     index: u32,
@@ -329,20 +336,43 @@ fn table(mut caller: Caller<'_, State<'_>>, name: i32, count: i32, ptr: i32) -> 
         .copied()
         .map(i32::from_le_bytes)
         .collect();
-    let tables = &mut caller.data_mut().tables;
-    if tables.contains_key(&index) {
-        return Err(Error::new("C PSG phase table was defined twice"));
+    caller.data_mut().define_table(index, phases, 1)
+}
+
+fn load_table(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<i32, Error> {
+    let name = read_string(&caller, ptr)?;
+    if name.is_empty() {
+        return Ok(1);
     }
-    tables.insert(
-        index,
-        PhaseTable {
-            phases,
-            written: None,
-            used: false,
-            index: 9,
-        },
-    );
-    Ok(())
+    let state = caller.data_mut();
+    let definitions =
+        tables::load(state.runtime, &name).map_err(|error| Error::new(format!("{error:#}")))?;
+    for definition in definitions {
+        state.define_table(definition.index, definition.elements, definition.division)?;
+    }
+    Ok(0)
+}
+
+impl State<'_> {
+    fn define_table(&mut self, index: u32, phases: Vec<i32>, division: u32) -> Result<(), Error> {
+        if self.tables.contains_key(&index) {
+            return Err(Error::new(format!(
+                "C PSG phase table t{} was defined twice",
+                index + 1
+            )));
+        }
+        self.tables.insert(
+            index,
+            PhaseTable {
+                phases,
+                division,
+                written: None,
+                used: false,
+                index: 9,
+            },
+        );
+        Ok(())
+    }
 }
 
 fn table_math(
@@ -422,7 +452,7 @@ impl PhaseTable {
             0x4000_0000 | name,
             length,
             0,
-            1,
+            self.division,
             0,
             if packed { 1 } else { 32 },
             payload + 7,
@@ -870,13 +900,20 @@ fn pulse_pair(
     after: f64,
 ) -> Result<(), Error> {
     let mut phases = [0; 2];
+    let mut tables = [None, None];
+    let state = caller.data_mut();
     for (i, (width, phase)) in [(observe, first), (decouple, second)]
         .into_iter()
         .enumerate()
     {
         validate_time(width, 1.0, "pulse width").map_err(|error| Error::new(error.to_string()))?;
         if width > 0.0 {
-            phases[i] = u32::from(pulse_phase(caller.data(), phase)?);
+            tables[i] = state.phase_table(phase)?;
+            phases[i] = if tables[i].is_some() {
+                74 - 8
+            } else {
+                u32::from(pulse_phase(state, phase)?)
+            };
         }
     }
     for recovery in [before, after] {
@@ -899,6 +936,7 @@ fn pulse_pair(
         shapes,
         widths: [observe, decouple],
         phases,
+        tables,
         before,
         after,
     })
@@ -1158,7 +1196,7 @@ void pulsesequence(void)
         let program = Program::compile(&source, contents).unwrap();
         let parameters = Parameters::load_bytes(b"").unwrap();
         let error = program
-            .events(&parameters, 0.0, 0.0, [0.0, 0.0])
+            .events(&parameters, 0.0, 0.0, [0.0, 0.0], work.path())
             .err()
             .expect("unbounded execution must fail");
         assert!(format!("{error:#}").contains("fuel"), "{error:#}");

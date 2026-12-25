@@ -1,0 +1,4 @@
+/* Confirm parsed phases and both VNMR repetition modes. */
+t1 = (0 2)2 [1 3]2
+t2 = { (0 1)2 }2 3 2
+t3 = 0 2 2 0 1 3 3 1

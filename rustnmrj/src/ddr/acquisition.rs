@@ -1305,6 +1305,20 @@ mod tests {
             (0, ConsoleFamily::Mr, false, "400mr-hetcor.par"),
             (0, ConsoleFamily::Mr, false, "400mr-hetcor-observe.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepult1rho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxfslg-to.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxflip.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxfslg-to.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxflip.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxfslg-fr.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxfslg-fr.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpht1rho.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpht1rho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-tancpxt1rho.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-tancpxt1rho.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghsqcad-edit.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghsqcad-edit.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-ghsqcad.par"),
+            (0, ConsoleFamily::Mr, true, "400mr-ghsqcad.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepulhrr.par"),
             (0, ConsoleFamily::Mr, true, "400mr-tocsy-mlev17c.par"),
             (0, ConsoleFamily::Mr, true, "400mr-ztocsy.par"),
@@ -1329,6 +1343,10 @@ mod tests {
                 [
                     (0, ConsoleFamily::Mr, false, "400mr-hostadvance.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttable.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostloadtable.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostpairtab.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostloadtable.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostpairtab.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hosttabmath.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostbranch.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostphases.par"),
@@ -1360,6 +1378,7 @@ mod tests {
                 ]
             });
         for (domain, family, abort, fixture_name) in fixtures.into_iter().chain(with_c) {
+            eprintln!("DDS simulator scenario {fixture_name} abort={abort}");
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let abort_before_fid = abort
@@ -1373,12 +1392,19 @@ mod tests {
                         | "400mr-hostsimshape.par"
                         | "400mr-onepulhrr.par"
                         | "400mr-hostptable.par"
+                        | "400mr-tancpxfslg-fr.par"
+                        | "400mr-tancpxfslg-to.par"
+                        | "400mr-tancpxflip.par"
+                        | "400mr-hostloadtable.par"
+                        | "400mr-hostpairtab.par"
                 );
             let edited_s2pul = fixture_name == "400mr-s2pul-mixed.par";
             let external_c = matches!(
                 fixture_name,
                 "400mr-hostadvance.par"
                     | "400mr-hosttable.par"
+                    | "400mr-hostloadtable.par"
+                    | "400mr-hostpairtab.par"
                     | "400mr-hosttabmath.par"
                     | "400mr-hostbranch.par"
                     | "400mr-hostphases.par"
@@ -1414,6 +1440,8 @@ mod tests {
                     | "400mr-noesy-cpmg.par"
                     | "400mr-ghsqc.par"
                     | "400mr-ghsqc-tango.par"
+                    | "400mr-ghsqcad.par"
+                    | "400mr-ghsqcad-edit.par"
                     | "400mr-hsqc.par"
                     | "400mr-hmqc-bird.par"
                     | "400mr-hmqc-wet.par"
@@ -1449,7 +1477,9 @@ mod tests {
                     | "400mr-twopul.par"
                     | "400mr-tancpht1.par"
                     | "400mr-satrec1d.par"
-                    | "400mr-onepult1rho.par" => (1024, 3),
+                    | "400mr-onepult1rho.par"
+                    | "400mr-tancpxt1rho.par"
+                    | "400mr-tancpht1rho.par" => (1024, 3),
                     "400mr-site-edited.par" => (2048, 1),
                     _ => (1024, 1),
                 };
@@ -1897,7 +1927,10 @@ mod tests {
             ) {
                 assert_eq!(dataset.params.values("d2"), saved.values("d2"));
             }
-            if fixture_name == "400mr-onepult1rho.par" {
+            if matches!(
+                fixture_name,
+                "400mr-onepult1rho.par" | "400mr-tancpxt1rho.par" | "400mr-tancpht1rho.par"
+            ) {
                 assert_eq!(dataset.params.values("tlock"), saved.values("tlock"));
             }
             if fixture_name == "400mr-onepulhrr.par" {
