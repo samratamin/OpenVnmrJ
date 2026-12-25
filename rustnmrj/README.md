@@ -602,16 +602,19 @@ NVPSG captures cover simultaneous programmed decouplers and one inactive
 channel. The preflight checks RF3 even when RF2 decoupling is off.
 
 Eighteen stock RF3 sequences still need a compiler path, including
-`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`, which also need their
-dual-receiver routing and archive format verified.
+`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr` with two receivers.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.
 
 For simulator runs, `go('bundle directory')` accepts the original
 `.init.InitAcqObject`, per-controller `.init.*`, `.ps.*`, and optional
 `.pat.*` files alongside `procpar`. The controller set must match discovery.
-The prepared experiment uses one DDR receiver with fresh, non-interleaved
-acquisition. The transfer fills the firmware parser's initial window before
+The prepared experiment uses fresh, non-interleaved acquisition. A VARDDS
+400-MR `onepulxyr` bundle with `rfchannel='132'` and `rcvrs='yy'` exercises
+two receiver streams in the simulator. Its archive stores DDR1 and DDR2
+blocks for each acquisition cycle. Abort retains complete pairs. The tested
+profile fits the original 64-upload receiver window, counting block-size
+updates as well as final FIDs. The transfer fills the firmware parser's initial window before
 starting and streams additional A-codes when controllers report free buffers. Use
 `rustnmrj --inspect-ddr-bundle DIRECTORY` for offline validation. `aa` waits for a terminal
 firmware packet and retains complete FIDs. The desktop displays the native

@@ -431,6 +431,8 @@ impl Program {
             points: startup.points,
             width: 4,
             elements: count,
+            receivers: 1,
+            scans: scan.nt,
             traces: startup.receiver.traces,
             receiver_mode: 0x00c9,
             timeout,

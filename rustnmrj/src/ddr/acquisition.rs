@@ -68,6 +68,8 @@ struct Program {
     points: u32,
     width: u32,
     elements: u32,
+    receivers: u8,
+    scans: u32,
     traces: TraceLayout,
     receiver_mode: u16,
     timeout: Duration,
@@ -126,6 +128,7 @@ struct FidProgress {
     blocks: u32,
     group: u32,
     transients: u32,
+    completed_by_receiver: [u32; 2],
 }
 
 fn word(data: &[u8], offset: usize) -> u32 {
@@ -486,16 +489,55 @@ impl Program {
             Some("n") => 2,
             _ => bail!("DDR procpar requires dp='y' or dp='n'"),
         };
-        ensure!(
-            params.text("il").is_none_or(|value| value == "n")
-                && params
+        let receivers = if params.text("rcvrs") == Some("yy") {
+            ensure!(
+                params.values("nt").is_some_and(|counts| counts.len() == 1)
+                    && params.values("bs").is_none_or(|sizes| sizes.len() == 1),
+                "Two-receiver DDS replay requires constant nt and block size"
+            );
+            let uploads = if params.is_active("bs") {
+                let block = params
+                    .number("bs")
+                    .filter(|&value| {
+                        (0.0..=f64::from(i32::MAX)).contains(&value) && value.fract() == 0.0
+                    })
+                    .context("Invalid two-receiver DDS block size")?
+                    as u32;
+                if block == 0 { 1 } else { scans.div_ceil(block) }
+            } else {
+                1
+            };
+            ensure!(
+                params.text("seqfil") == Some("onepulxyr")
+                    && params.text("rfchannel") == Some("132")
+                    && elements.is_multiple_of(2)
+                    && u64::from(elements / 2) * u64::from(uploads) <= 64
+                    && width == 4
+                    && params.number("acqcycles") == Some(f64::from(elements / 2)),
+                "Two-receiver DDS replay requires the validated onepulxyr routing and at most 64 block uploads per receiver"
+            );
+            2
+        } else {
+            ensure!(
+                params
                     .text("rcvrs")
                     .is_none_or(|value| value.starts_with('y')
-                        && value.bytes().filter(|&b| b == b'y').count() == 1)
+                        && value.bytes().filter(|&b| b == b'y').count() == 1),
+                "DDS acquisition requires the first receiver or the validated two-receiver onepulxyr profile"
+            );
+            1
+        };
+        let cycles = elements / u32::from(receivers);
+        ensure!(
+            params.text("il").is_none_or(|value| value == "n")
                 && params.number("celem").unwrap_or(0.0) == 0.0,
-            "Native DDS acquisition requires a fresh, noninterleaved experiment using the first DDR receiver"
+            "Native DDS acquisition requires a fresh, noninterleaved experiment"
         );
         let traces = TraceLayout::read(&params, points, width)?;
+        ensure!(
+            receivers == 1 || traces.per_block == 1,
+            "Two-receiver DDS replay requires one trace per receiver block"
+        );
         let mut by_node = BTreeMap::<String, Vec<(u8, Vec<Record>)>>::new();
         let mut used = 0;
         let mut common = None;
@@ -544,6 +586,23 @@ impl Program {
                 && by_node.keys().any(|node| node.starts_with("rf")),
             "The DDS bundle needs original per-controller DDR PSG files, including master1, ddr1 and RF"
         );
+        if receivers == 2 {
+            ensure!(
+                by_node.keys().map(String::as_str).eq([
+                    "ddr1", "ddr2", "lock1", "master1", "pfg1", "rf1", "rf2", "rf3"
+                ]),
+                "Two-receiver onepulxyr requires the original eight controller streams"
+            );
+        } else {
+            ensure!(
+                by_node
+                    .keys()
+                    .filter(|node| node.starts_with("ddr"))
+                    .count()
+                    == 1,
+                "A single-receiver DDS bundle must contain only the DDR1 receiver"
+            );
+        }
         let common =
             common.context("Missing original .init.InitAcqObject low-core and table file")?;
         let low_core = common
@@ -581,11 +640,11 @@ impl Program {
                 "Duplicate firmware buffer in {node}"
             );
             ensure!(
-                (0..=elements).all(|index| ids.contains(&(2, index))),
+                (0..=cycles).all(|index| ids.contains(&(2, index))),
                 "{node} needs the original f0 startup A-code and one A-code per saved array element"
             );
             ensure!(
-                ids.iter().filter(|&&(kind, _)| kind == 2).count() == elements as usize + 1,
+                ids.iter().filter(|&&(kind, _)| kind == 2).count() == cycles as usize + 1,
                 "{node} has extra A-code records beyond the saved array"
             );
             ensure!(
@@ -594,8 +653,11 @@ impl Program {
             );
             controllers.insert(node, records);
         }
-        if traces.per_block > 1 {
-            let init = controllers["ddr1"]
+        for node in ["ddr1", "ddr2"].into_iter().take(usize::from(receivers)) {
+            if traces.per_block == 1 && receivers == 1 {
+                continue;
+            }
+            let init = controllers[node]
                 .iter()
                 .find(|record| record.kind == 2 && record.number == 0)
                 .context("DDR trace layout requires receiver initialization")?;
@@ -609,13 +671,14 @@ impl Program {
                 .context("Missing DDR multi-trace initialization")?;
             ensure!(
                 init[4] == points * width * traces.per_upload
-                    && init[5..7] == [traces.per_block, traces.per_upload],
-                "DDR trace layout disagrees with the receiver initialization"
+                    && init[5..7] == [traces.per_block, traces.per_upload]
+                    && (receivers == 1 || init[2] == elements),
+                "{node} trace layout disagrees with the receiver initialization"
             );
         }
         // S_DDR, S_DATA, S_OLD_COMPLEX and, for dp='y', IEEE-754 S_FLOAT.
         let receiver_mode = 0x00c1 | if width == 4 { 8 } else { 0 };
-        let console_id = params
+        let mut console_id = params
             .text("consoleIdNumber")
             .map(|value| {
                 value
@@ -625,12 +688,21 @@ impl Program {
                     .with_context(|| format!("Unsupported saved DDS console ID {value}"))
             })
             .transpose()?;
+        if receivers == 2 {
+            ensure!(
+                console_id.is_none_or(|id| id == ConsoleId::Mr),
+                "Two-receiver onepulxyr replay requires the original 400-MR VARDDS console ID"
+            );
+            console_id = Some(ConsoleId::Mr);
+        }
         Ok(Self {
             console_id,
             procpar,
             points,
             width,
             elements,
+            receivers,
+            scans,
             traces,
             receiver_mode,
             timeout: acquisition_timeout(&params, scans),
@@ -640,6 +712,10 @@ impl Program {
 
     fn trace_bytes(&self) -> u32 {
         self.points * self.width
+    }
+
+    fn cycles(&self) -> u32 {
+        self.elements / u32::from(self.receivers)
     }
 
     fn upload_bytes(&self) -> u32 {
@@ -735,7 +811,7 @@ struct Transfer {
     monitor: Monitor,
     control: BTreeMap<String, Writer<CodeDownload>>,
     replies: Reader<CodeDownload>,
-    uplink: Writer<DataUpload>,
+    uplinks: Vec<Writer<DataUpload>>,
     data: Reader<DataUpload>,
 }
 
@@ -752,13 +828,15 @@ impl Transfer {
             let topic = topic(format!("h/{node}/dwnld/strm"), "Codes_Downld")?;
             control.insert(node.clone(), publisher.create_datawriter_cdr(&topic, None)?);
         }
+        let mut uplinks = Vec::new();
+        for number in 1..=program.receivers {
+            let topic = topic(format!("h/ddr{number}/upload/reply"), "Data_Upload")?;
+            uplinks.push(publisher.create_datawriter_cdr(&topic, None)?);
+        }
         Ok(Self {
             replies: subscriber
                 .create_datareader_cdr(&topic("cntlr/dwnld/reply".into(), "Codes_Downld")?, None)?,
-            uplink: publisher.create_datawriter_cdr(
-                &topic("h/ddr1/upload/reply".into(), "Data_Upload")?,
-                None,
-            )?,
+            uplinks,
             data: subscriber
                 .create_datareader_cdr(&topic("upload/strm".into(), "Data_Upload")?, None)?,
             monitor,
@@ -769,6 +847,34 @@ impl Transfer {
     fn endpoint(&self, writer: GUID) -> Option<GUID> {
         let readers = self.monitor.endpoints.readers.get(&writer)?;
         (readers.len() == 1).then(|| *readers.first().unwrap())
+    }
+
+    fn receiver_endpoints(&self, controllers: &BTreeMap<String, GUID>) -> Option<Vec<GUID>> {
+        let data = self.monitor.endpoints.writers.get(&self.data.guid())?;
+        if data.len() != self.uplinks.len() {
+            return None;
+        }
+        let receivers = self
+            .uplinks
+            .iter()
+            .zip(["ddr1", "ddr2"])
+            .map(|(writer, node)| {
+                let reader = self.endpoint(writer.guid())?;
+                if reader.prefix != controllers.get(node)?.prefix {
+                    return None;
+                }
+                let mut matches = data
+                    .iter()
+                    .copied()
+                    .filter(|writer| writer.prefix == reader.prefix);
+                let matched = matches.next()?;
+                matches.next().is_none().then_some(matched)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if receivers.len() == 2 && receivers[0] == receivers[1] {
+            return None;
+        }
+        Some(receivers)
     }
 
     fn advertised_nodes(&self) -> BTreeSet<&str> {
@@ -793,27 +899,20 @@ impl Transfer {
         Ok(())
     }
 
-    fn verify_peers(&mut self, controllers: &BTreeMap<String, GUID>, data: GUID) -> Result<()> {
+    fn verify_peers(&mut self, controllers: &BTreeMap<String, GUID>, data: &[GUID]) -> Result<()> {
         self.monitor.poll_discovery();
         self.verify_controller_set(&self.advertised_nodes())?;
-        let endpoints = &self.monitor.endpoints;
         ensure!(
             controllers
                 .iter()
                 .all(|(node, peer)| self.endpoint(self.control[node].guid()) == Some(*peer))
-                && self
-                    .endpoint(self.uplink.guid())
-                    .is_some_and(|uplink| uplink.prefix == data.prefix)
-                && endpoints
-                    .writers
-                    .get(&self.data.guid())
-                    .is_some_and(|writers| writers.len() == 1 && writers.contains(&data)),
+                && self.receiver_endpoints(controllers).as_deref() == Some(data),
             "DDS download or receiver endpoints changed during preparation"
         );
         Ok(())
     }
 
-    fn peers(&mut self, master: GUID) -> Result<(GUID, BTreeMap<String, GUID>)> {
+    fn peers(&mut self, master: GUID) -> Result<(Vec<GUID>, BTreeMap<String, GUID>)> {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         loop {
             self.monitor.poll_discovery();
@@ -826,9 +925,7 @@ impl Transfer {
                 })
                 .collect::<Option<BTreeMap<_, _>>>();
             if let Some(nodes) = nodes
-                && let Some(uplink) = self.endpoint(self.uplink.guid())
-                && let Some(data) = self.monitor.endpoints.writers.get(&self.data.guid())
-                && data.len() == 1
+                && let Some(data) = self.receiver_endpoints(&nodes)
                 && let Some(replies) = self.monitor.endpoints.writers.get(&self.replies.guid())
                 && nodes.values().all(|endpoint| {
                     replies
@@ -836,12 +933,9 @@ impl Transfer {
                         .any(|writer| writer.prefix == endpoint.prefix)
                 })
             {
-                let data = *data.first().unwrap();
                 ensure!(
-                    nodes["master1"].prefix == master.prefix
-                        && nodes["ddr1"].prefix == uplink.prefix
-                        && uplink.prefix == data.prefix,
-                    "Discovery did not identify a single matching master and DDR1 receiver"
+                    nodes["master1"].prefix == master.prefix,
+                    "Discovery did not identify the matching master"
                 );
                 let advertised = self.advertised_nodes();
                 if self
@@ -864,13 +958,16 @@ impl Transfer {
                     .collect();
                 bail!(
                     "DDS controller discovery timed out after {} s on domain {}. \
-                     Matched download readers per controller {downloads:?}, DDR1 uplink readers {}, \
+                     Matched download readers per controller {downloads:?}, DDR uplink readers {:?}, \
                      FID stream writers {}, download reply writers {}. \
-                     Detected download topics for {:?}. Each download topic, the DDR1 uplink, \
-                     and the FID stream require exactly one matching endpoint.",
+                     Detected download topics for {:?}. Each download topic and receiver uplink \
+                     requires exactly one matching endpoint.",
                     DISCOVERY_TIMEOUT.as_secs(),
                     self.monitor.domain.domain_id(),
-                    readers(self.uplink.guid()),
+                    self.uplinks
+                        .iter()
+                        .map(|uplink| readers(uplink.guid()))
+                        .collect::<Vec<_>>(),
                     writers(self.data.guid()),
                     writers(self.replies.guid()),
                     endpoints.download_nodes.values()
@@ -980,22 +1077,70 @@ impl Transfer {
     }
 
     fn signal_receiver(&self, command: i32) -> Result<()> {
-        self.uplink
-            .write(
-                DataUpload {
-                    sequence: command,
-                    element: 0,
-                    total_bytes: if command == UPLINK_READY { 64 } else { 0 },
-                    ..DataUpload::default()
-                },
-                None,
-            )
-            .map_err(|error| anyhow::anyhow!("DDS receiver command {command}: {error}"))?;
-        ensure!(
-            self.uplink.wait_for_acknowledgments(REQUEST_TIMEOUT)?,
-            "DDR receiver did not acknowledge command {command}"
-        );
-        Ok(())
+        let mut result = Ok(());
+        for (index, uplink) in self.uplinks.iter().enumerate() {
+            let sent = uplink
+                .write(
+                    DataUpload {
+                        sequence: command,
+                        element: if command == UPLINK_READY {
+                            index as u32
+                        } else {
+                            0
+                        },
+                        total_bytes: if command == UPLINK_READY { 64 } else { 0 },
+                        ..DataUpload::default()
+                    },
+                    None,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("DDR{} receiver command {command}: {error}", index + 1)
+                });
+            result = result.and(sent);
+        }
+        for (index, uplink) in self.uplinks.iter().enumerate() {
+            let acknowledged = uplink
+                .wait_for_acknowledgments(REQUEST_TIMEOUT)
+                .context("Wait for DDR command acknowledgement")
+                .and_then(|matched| {
+                    ensure!(
+                        matched,
+                        "DDR{} did not acknowledge command {command}",
+                        index + 1
+                    );
+                    Ok(())
+                });
+            result = result.and(acknowledged);
+        }
+        result
+    }
+
+    fn wait_for_master_abort(&mut self, first_receiver: GUID) -> Result<()> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while Instant::now() < deadline {
+            let Some(sample) = self.data.take_next_sample()? else {
+                thread::sleep(POLL);
+                continue;
+            };
+            if sample.sample_info().publication_handle() != first_receiver {
+                continue;
+            }
+            if let Some(packet) = sample.into_value().value()
+                && packet.key == 1
+                && packet.kind == 1
+                && packet.offset == 0
+                && packet.total_bytes == 48
+                && packet.data.len() == 48
+                && crc32(&packet.data) == packet.crc
+            {
+                let status = FidHeader::read(&packet.data);
+                // ddrphandler forwards a master-originated abort through DDR1.
+                if status.done >> 16 == 1 && matches!(status.done & 0xffff, 7 | 16 | 18) {
+                    return Ok(());
+                }
+            }
+        }
+        bail!("DDR1 did not confirm the master abort after a receive failure")
     }
 }
 
@@ -1421,7 +1566,7 @@ impl Acquisition<'_> {
         self.header(&mut output)?;
         let mut progress = FidProgress::default();
         let mut result = (|| -> Result<bool> {
-            transfer.verify_peers(&controllers, data_writer)?;
+            transfer.verify_peers(&controllers, &data_writer)?;
             let Some(mut plan) = DownloadPlan::prepare(
                 self.program,
                 &label,
@@ -1434,7 +1579,7 @@ impl Acquisition<'_> {
                 return Ok(false);
             };
             transfer.monitor.verify_master(master)?;
-            transfer.verify_peers(&controllers, data_writer)?;
+            transfer.verify_peers(&controllers, &data_writer)?;
             // Keep the plan visible to cleanup even if a send fails partway.
             let ok = plan.prefill(&transfer, self.cancel, self.log);
             download = plan;
@@ -1454,7 +1599,7 @@ impl Acquisition<'_> {
                 "The DDS master left idle state or reported a different console ID during download"
             );
             transfer.monitor.verify_master(master)?;
-            transfer.verify_peers(&controllers, data_writer)?;
+            transfer.verify_peers(&controllers, &data_writer)?;
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(false);
             }
@@ -1468,10 +1613,10 @@ impl Acquisition<'_> {
                 return Ok(false);
             }
             transfer.monitor.verify_master(master)?;
-            transfer.verify_peers(&controllers, data_writer)?;
+            transfer.verify_peers(&controllers, &data_writer)?;
             transfer.monitor.send(MonitorCommand {
                 cmd: APARSER,
-                arg1: self.program.elements as i32 + 1,
+                arg1: self.program.cycles() as i32 + 1,
                 arg2: tables as i32,
                 msgstr: label.clone(),
                 ..MonitorCommand::default()
@@ -1487,7 +1632,7 @@ impl Acquisition<'_> {
             self.receive(
                 &mut transfer,
                 master,
-                data_writer,
+                &data_writer,
                 &mut output,
                 &mut progress,
                 &mut abort_sent,
@@ -1504,14 +1649,27 @@ impl Acquisition<'_> {
                 }
             }
         }
-        if result.is_err() && running && !abort_sent {
-            match transfer
-                .monitor
-                .verify_master(master)
-                .and_then(|()| transfer.monitor.send(MonitorCommand::new(ABORT)))
-            {
-                Ok(()) => (self.log)("Requested DDS abort after acquisition error".into()),
-                Err(error) => (self.log)(format!("DDS abort could not be sent: {error:#}")),
+        if result.is_err() && running {
+            if !abort_sent {
+                match transfer
+                    .monitor
+                    .verify_master(master)
+                    .and_then(|()| transfer.monitor.send(MonitorCommand::new(ABORT)))
+                {
+                    Ok(()) => {
+                        abort_sent = true;
+                        (self.log)("Requested DDS abort after acquisition error".into());
+                    }
+                    Err(error) => (self.log)(format!("DDS abort could not be sent: {error:#}")),
+                }
+            }
+            if abort_sent && self.program.receivers == 2 {
+                match transfer.wait_for_master_abort(data_writer[0]) {
+                    Ok(()) => {
+                        (self.log)("DDR1 confirmed the master abort after a receive failure".into())
+                    }
+                    Err(error) => (self.log)(format!("DDS abort acknowledgement: {error:#}")),
+                }
             }
         }
         let completion = if ready || incomplete_transfer && !running {
@@ -1607,7 +1765,7 @@ impl Acquisition<'_> {
         &self,
         transfer: &mut Transfer,
         master: GUID,
-        data_writer: GUID,
+        data_writers: &[GUID],
         output: &mut File,
         progress: &mut FidProgress,
         abort_sent: &mut bool,
@@ -1616,7 +1774,7 @@ impl Acquisition<'_> {
         let mut deadline = Instant::now() + self.program.timeout;
         let mut next_status = Instant::now();
         let mut aborting = false;
-        let mut fid = None;
+        let mut fids = [None, None];
         while Instant::now() < deadline {
             if !aborting && self.cancel.load(Ordering::Acquire) {
                 transfer.monitor.verify_master(master)?;
@@ -1645,12 +1803,25 @@ impl Acquisition<'_> {
                 thread::sleep(POLL);
                 continue;
             };
-            if sample.sample_info().publication_handle() != data_writer {
+            let publication = sample.sample_info().publication_handle();
+            let Some(receiver) = data_writers
+                .iter()
+                .position(|&writer| writer == publication)
+            else {
                 continue;
-            }
+            };
             let Some(packet) = sample.into_value().value() else {
                 continue;
             };
+            if self.program.receivers == 2 {
+                ensure!(
+                    packet.key == receiver as i32 + 1,
+                    "DDR{} upload carries the wrong receiver key {}",
+                    receiver + 1,
+                    packet.key
+                );
+            }
+            let fid = &mut fids[receiver];
             match packet.kind {
                 1 => {
                     ensure!(
@@ -1665,6 +1836,20 @@ impl Acquisition<'_> {
                     // Firmware embeds the reporting controller in the high
                     // half of the done code (ddrphandler.c::AbortExp).
                     let done = status.done & 0xffff;
+                    if self.program.receivers == 2 && matches!(done, 7 | 15 | 16 | 17 | 18) {
+                        const DDR_BRD_TYPE_ID: u32 = 5;
+                        let origin = status.done >> 16;
+                        let reported = if origin >> 12 == DDR_BRD_TYPE_ID {
+                            origin & 0xfff
+                        } else {
+                            1
+                        };
+                        ensure!(
+                            reported as usize == receiver + 1,
+                            "DDR{} cannot forward terminal status from controller {origin:#06x}",
+                            receiver + 1
+                        );
+                    }
                     match done {
                         7 | 16 | 18 if aborting => {
                             (self.log)(format!(
@@ -1685,6 +1870,7 @@ impl Acquisition<'_> {
                                 "DDR sent a zero FID before the prior transfer completed"
                             );
                             self.commit(
+                                receiver,
                                 &status,
                                 &vec![0; self.program.upload_bytes() as usize],
                                 output,
@@ -1701,7 +1887,7 @@ impl Acquisition<'_> {
                                     && status.bytes == self.program.upload_bytes(),
                                 "DDR FID dimensions disagree with procpar"
                             );
-                            fid = Some((status, Vec::new(), None));
+                            *fid = Some((status, Vec::new(), None));
                         }
                         _ => bail!("Unknown DDR FID done code {}", status.done),
                     }
@@ -1730,9 +1916,9 @@ impl Acquisition<'_> {
                             status.element
                         );
                         if status.done == 11 {
-                            self.commit(status, bytes, output, progress)?;
+                            self.commit(receiver, status, bytes, output, progress)?;
                         }
-                        fid = None;
+                        *fid = None;
                     }
                 }
                 other => bail!("Unexpected DDS upload message type {other}"),
@@ -1754,11 +1940,15 @@ impl Acquisition<'_> {
 
     fn commit(
         &self,
+        receiver: usize,
         status: &FidHeader,
         data: &[u8],
         output: &mut File,
         progress: &mut FidProgress,
     ) -> Result<()> {
+        if self.program.receivers == 2 {
+            return self.commit_paired(receiver, status, data, output, progress);
+        }
         let uploads = self.program.traces.uploads();
         let block = progress.blocks + 1;
         let expected = progress.blocks * uploads + progress.group + 1;
@@ -1797,6 +1987,49 @@ impl Acquisition<'_> {
             (self.log)(format!(
                 "Received first DDR trace group for FID {block} of {}",
                 self.program.elements
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_paired(
+        &self,
+        receiver: usize,
+        status: &FidHeader,
+        data: &[u8],
+        output: &mut File,
+        progress: &mut FidProgress,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let element = progress.completed_by_receiver[receiver] + 1;
+        ensure!(
+            status.element == element
+                && element <= self.program.cycles()
+                && status.transients == self.program.scans
+                && status.points == self.program.points
+                && status.bytes == self.program.upload_bytes()
+                && data.len() == status.bytes as usize,
+            "Unexpected DDR{} upload {} while saving pair {element}",
+            receiver + 1,
+            status.element
+        );
+        let block = 2 * (element - 1) + receiver as u32 + 1;
+        let offset = 32 + u64::from(block - 1) * u64::from(self.program.block_bytes());
+        output.seek(SeekFrom::Start(offset))?;
+        for word in [0, self.program.receiver_mode, block as u16, 0] {
+            output.write_all(&word.to_be_bytes())?;
+        }
+        output.write_all(&status.transients.to_be_bytes())?;
+        output.write_all(&[0; 16])?;
+        output.write_all(data)?;
+        progress.completed_by_receiver[receiver] = element;
+        let paired = 2 * progress.completed_by_receiver[0].min(progress.completed_by_receiver[1]);
+        if paired > progress.blocks {
+            progress.blocks = paired;
+            (self.log)(format!(
+                "Saved DDR pair {} of {}",
+                paired / 2,
+                self.program.cycles()
             ));
         }
         Ok(())
@@ -1872,11 +2105,15 @@ mod tests {
     }
 
     fn send_status(writer: &Writer<DataUpload>, fields: [u32; 12]) {
+        send_status_for(writer, 1, fields);
+    }
+
+    fn send_status_for(writer: &Writer<DataUpload>, key: i32, fields: [u32; 12]) {
         let status: Vec<_> = fields.into_iter().flat_map(u32::to_be_bytes).collect();
         writer
             .write(
                 DataUpload {
-                    key: 1,
+                    key,
                     kind: 1,
                     total_bytes: 48,
                     crc: crc32(&status),
@@ -1895,21 +2132,32 @@ mod tests {
         transients: u32,
         traces: u32,
     ) {
+        send_fid_for(writer, 1, (element, points, transients, traces), 0.0, true);
+    }
+
+    fn send_fid_for(
+        writer: &Writer<DataUpload>,
+        key: i32,
+        (element, points, transients, traces): (u32, u32, u32, u32),
+        value_offset: f32,
+        complete: bool,
+    ) {
         let trace_bytes = points * 4;
         let total_bytes = trace_bytes * traces;
-        send_status(
+        send_status_for(
             writer,
+            key,
             [
                 element,
                 0,
-                transients,
+                if complete { transients } else { transients / 2 },
                 transients,
                 points,
                 total_bytes,
                 0,
                 0,
                 0,
-                11,
+                if complete { 11 } else { 12 },
                 0,
                 0,
             ],
@@ -1917,7 +2165,8 @@ mod tests {
         {
             let mut values = vec![0; total_bytes as usize];
             for (index, trace) in values.chunks_exact_mut(trace_bytes as usize).enumerate() {
-                let first = 42.0_f32 + ((element - 1) * traces) as f32 + index as f32;
+                let first =
+                    42.0_f32 + ((element - 1) * traces) as f32 + index as f32 + value_offset;
                 for (word, value) in trace.chunks_exact_mut(4).zip([first, 1.5, -1.0, -0.25]) {
                     word.copy_from_slice(&value.to_be_bytes());
                 }
@@ -1926,7 +2175,7 @@ mod tests {
                 writer
                     .write(
                         DataUpload {
-                            key: 1,
+                            key,
                             kind: 2,
                             offset,
                             element,
@@ -2049,6 +2298,86 @@ mod tests {
             .err()
             .expect("Custom forced registers must pass firmware phase and scope checks");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn paired_ddr_archive_uses_fid_major_order_even_when_ddr2_arrives_first() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let program = Program::open(&fixtures.join("400mr-dual-onepulxyr-array.par")).unwrap();
+        assert_eq!(program.receivers, 2);
+        assert_eq!(program.cycles(), 2);
+        assert_eq!(program.elements, 4);
+        let excessive = tempfile::tempdir().unwrap();
+        let procpar = crate::fid::apply_numeric_overrides(
+            program.procpar.clone(),
+            &BTreeMap::from([
+                ("acqcycles".into(), 64.0),
+                ("arraydim".into(), 128.0),
+                ("bs".into(), 1.0),
+            ]),
+        )
+        .unwrap();
+        fs::write(excessive.path().join("procpar"), procpar).unwrap();
+        let error = Program::open(excessive.path())
+            .err()
+            .expect("Block-size updates must fit the uplink allowance");
+        assert!(error.to_string().contains("64 block uploads"));
+        let staging = tempfile::tempdir().unwrap();
+        fs::write(staging.path().join("procpar"), &program.procpar).unwrap();
+        let mut output = File::create(staging.path().join("fid")).unwrap();
+        let canceled = AtomicBool::new(false);
+        let acquisition = Acquisition {
+            program: &program,
+            folder: staging.path(),
+            cancel: &canceled,
+            log: &|_| {},
+            observe: &|_| {},
+        };
+        acquisition.header(&mut output).unwrap();
+        let mut progress = FidProgress::default();
+        let data = |sample: f32| sample.to_be_bytes().repeat(program.points as usize);
+        let status = |element| FidHeader {
+            element,
+            transients: 8,
+            points: program.points,
+            bytes: program.upload_bytes(),
+            done: 11,
+            error: 0,
+        };
+        for (receiver, element, sample, complete) in
+            [(1, 1, 2.0, 0), (1, 2, 4.0, 0), (0, 1, 1.0, 2)]
+        {
+            acquisition
+                .commit(
+                    receiver,
+                    &status(element),
+                    &data(sample),
+                    &mut output,
+                    &mut progress,
+                )
+                .unwrap();
+            assert_eq!(progress.blocks, complete);
+        }
+        let duplicate = acquisition
+            .commit(1, &status(2), &data(4.0), &mut output, &mut progress)
+            .unwrap_err();
+        assert!(duplicate.to_string().contains("Unexpected DDR2 upload"));
+        assert_eq!(progress.blocks, 2);
+        acquisition
+            .commit(0, &status(2), &data(3.0), &mut output, &mut progress)
+            .unwrap();
+        assert_eq!(progress.blocks, 4);
+        let archive = crate::fid::Dataset::open(staging.path()).unwrap();
+        assert_eq!(archive.header.blocks, 4);
+        for index in 0..4 {
+            let trace = archive.trace(index).unwrap();
+            assert_eq!(trace.transients, 8);
+            assert!(
+                trace.points.iter().all(
+                    |sample| sample.re == (index + 1) as f32 && sample.im == (index + 1) as f32
+                )
+            );
         }
     }
 
@@ -2359,7 +2688,7 @@ mod tests {
                     .unwrap();
                 let deadline = Instant::now() + DISCOVERY_TIMEOUT;
                 let error = loop {
-                    match transfer.verify_peers(&nodes, data) {
+                    match transfer.verify_peers(&nodes, &data) {
                         Err(error) => break error,
                         Ok(()) if Instant::now() < deadline => thread::sleep(POLL),
                         Ok(()) => {
@@ -2450,6 +2779,25 @@ mod tests {
     fn ddr_download_and_float_fids_over_rtps() {
         let fixtures = [
             (117, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
+            (121, ConsoleFamily::Mr, false, "400mr-dual-onepulxyr.par"),
+            (
+                121,
+                ConsoleFamily::Mr,
+                false,
+                "400mr-dual-onepulxyr-array.par",
+            ),
+            (
+                121,
+                ConsoleFamily::Mr,
+                true,
+                "400mr-dual-onepulxyr-array.par",
+            ),
+            (
+                122,
+                ConsoleFamily::Mr,
+                false,
+                "400mr-dual-onepulxyr-bad-key.par",
+            ),
             (118, ConsoleFamily::Ddr, true, ""),
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
@@ -3033,6 +3381,8 @@ mod tests {
                 continue;
             }
             tested += 1;
+            let dual = fixture_name.starts_with("400mr-dual-");
+            let bad_key = fixture_name == "400mr-dual-onepulxyr-bad-key.par";
             let solid_elements = SOLIDS_FIXTURES
                 .iter()
                 .find_map(|&(name, count)| (name == fixture_name).then_some(count));
@@ -3255,7 +3605,11 @@ mod tests {
             );
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
-            let original = fixtures.join(fixture_name);
+            let original = fixtures.join(if bad_key {
+                "400mr-dual-onepulxyr.par"
+            } else {
+                fixture_name
+            });
             let third_rf = fixture_name.starts_with("400mr-rf3-");
             let runtime = if third_rf {
                 fixtures.join("sites/400mr-rf3")
@@ -3295,6 +3649,8 @@ mod tests {
             {
                 let (points, elements) = match fixture_name {
                     "400mr-cosy.par" => (128, 3),
+                    "400mr-dual-onepulxyr-array.par" => (1024, 4),
+                    "400mr-dual-onepulxyr.par" | "400mr-dual-onepulxyr-bad-key.par" => (1024, 2),
                     "400mr-cosy-five.par" => (1024, 5),
                     "400mr-cosy-streaming.par" => (1024, 70),
                     "400mr-dqcosy.par" => (1024, 4),
@@ -3375,7 +3731,11 @@ mod tests {
                         }),
                     ),
                 };
-                let nodes = if third_rf {
+                let nodes = if dual {
+                    &[
+                        "master1", "rf1", "rf2", "rf3", "pfg1", "lock1", "ddr1", "ddr2",
+                    ][..]
+                } else if third_rf {
                     &["master1", "rf1", "rf2", "rf3", "pfg1", "lock1", "ddr1"][..]
                 } else {
                     &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..]
@@ -3385,6 +3745,7 @@ mod tests {
                 fixture(synthetic.path());
                 (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)
             };
+            let cycles = if dual { elements / 2 } else { elements };
             let mut expected = BTreeMap::new();
             for &node in nodes {
                 let init = fs::read(source.join(format!("run.init.{node}"))).unwrap();
@@ -3393,7 +3754,7 @@ mod tests {
                 expected.insert((node.to_owned(), "lc0".to_owned()), low_core);
                 expected.insert((node.to_owned(), "f0".to_owned()), init);
                 let mut offset = 0;
-                for index in 1..=elements {
+                for index in 1..=cycles {
                     let size =
                         u32::from_be_bytes(acquisition[offset + 4..offset + 8].try_into().unwrap())
                             as usize
@@ -3443,7 +3804,7 @@ mod tests {
             let peer_domain = match (isolated, domain) {
                 (0, _) => domain,
                 (_, 0) => isolated,
-                (_, 117..=120) => isolated + (domain - 116),
+                (_, 117..=122) => isolated + (domain - 116),
                 _ => panic!("No isolated DDS domain assigned for scenario {domain}"),
             };
             let peer = thread::spawn(move || {
@@ -3458,16 +3819,64 @@ mod tests {
                         .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
                         .unwrap()
                 };
+                let second = dual.then(|| participant(peer_domain, Ipv4Addr::LOCALHOST).unwrap());
+                let second_listener = second.as_ref().map(|peer| peer.status_listener());
+                let second_topics = |name: String, ty: &str| {
+                    second
+                        .as_ref()
+                        .unwrap()
+                        .create_topic(name, ty.into(), &qos, TopicKind::WithKey)
+                        .unwrap()
+                };
+                let second_sub = second
+                    .as_ref()
+                    .map(|peer| peer.create_subscriber(&qos).unwrap());
+                let second_pub = second
+                    .as_ref()
+                    .map(|peer| peer.create_publisher(&qos).unwrap());
                 let mut downloads: Vec<Reader<CodeDownload>> = nodes
                     .iter()
-                    .map(|node| {
-                        sub.create_datareader_cdr(
-                            &key_topic(format!("h/{node}/dwnld/strm"), "Codes_Downld"),
-                            None,
-                        )
-                        .unwrap()
+                    .map(|&node| {
+                        let name = format!("h/{node}/dwnld/strm");
+                        if node == "ddr2" {
+                            second_sub
+                                .as_ref()
+                                .unwrap()
+                                .create_datareader_cdr(&second_topics(name, "Codes_Downld"), None)
+                                .unwrap()
+                        } else {
+                            sub.create_datareader_cdr(&key_topic(name, "Codes_Downld"), None)
+                                .unwrap()
+                        }
                     })
                     .collect();
+                let second_replies: Option<Writer<CodeDownload>> =
+                    second_pub.as_ref().map(|publisher| {
+                        publisher
+                            .create_datawriter_cdr(
+                                &second_topics("cntlr/dwnld/reply".into(), "Codes_Downld"),
+                                None,
+                            )
+                            .unwrap()
+                    });
+                let second_data: Option<Writer<DataUpload>> =
+                    second_pub.as_ref().map(|publisher| {
+                        publisher
+                            .create_datawriter_cdr(
+                                &second_topics("upload/strm".into(), "Data_Upload"),
+                                None,
+                            )
+                            .unwrap()
+                    });
+                let mut second_uplink: Option<Reader<DataUpload>> =
+                    second_sub.as_ref().map(|subscriber| {
+                        subscriber
+                            .create_datareader_cdr(
+                                &second_topics("h/ddr2/upload/reply".into(), "Data_Upload"),
+                                None,
+                            )
+                            .unwrap()
+                    });
                 let replies = pub_
                     .create_datawriter_cdr(
                         &key_topic("cntlr/dwnld/reply".into(), "Codes_Downld"),
@@ -3510,6 +3919,8 @@ mod tests {
                 let mut recipients = BTreeSet::new();
                 let mut chunks = BTreeMap::<(String, String), Vec<u8>>::new();
                 let mut ready = false;
+                let mut ready2 = !dual;
+                let mut ended2 = !dual;
                 let mut running = false;
                 let mut ended = false;
                 let mut sent = false;
@@ -3531,7 +3942,7 @@ mod tests {
                             assert!(!ready && !running && !sent && !aborted);
                             return;
                         }
-                        if ended && (sent || abort_before_fid && aborted) {
+                        if ended && ended2 && (sent || abort_before_fid && aborted) {
                             assert_eq!(complete.len(), nodes.len());
                             if streamed {
                                 if abort {
@@ -3548,6 +3959,9 @@ mod tests {
                     // Drain status events to keep discovery available under load.
                     use rustdds::StatusEvented;
                     while listener.try_recv_status().is_some() {}
+                    if let Some(listener) = &second_listener {
+                        while listener.try_recv_status().is_some() {}
+                    }
                     for (i, reader) in downloads.iter_mut().enumerate() {
                         while let Some(sample) = reader.take_next_sample().unwrap() {
                             let Some(message) = sample.into_value().value() else {
@@ -3566,7 +3980,12 @@ mod tests {
                                 6 => {
                                     queried.insert(i);
                                     slots[i] = initial_slots;
-                                    replies
+                                    let reply = if node == "ddr2" {
+                                        second_replies.as_ref().unwrap()
+                                    } else {
+                                        &replies
+                                    };
+                                    reply
                                         .write(
                                             CodeDownload {
                                                 key: i as i32,
@@ -3633,11 +4052,27 @@ mod tests {
                                 ready = true;
                             }
                             20 => {
-                                assert_eq!(aborted, abort);
+                                assert_eq!(aborted, abort || bad_key);
                                 ended = true;
                                 running = false;
                             }
                             other => panic!("Unexpected upload command {other}"),
+                        }
+                    }
+                    if let Some(receiver) = &mut second_uplink
+                        && let Some(sample) = receiver.take_next_sample().unwrap()
+                        && let Some(command) = sample.into_value().value()
+                    {
+                        match command.sequence {
+                            UPLINK_READY => {
+                                assert_eq!(command.element, 1);
+                                ready2 = true;
+                            }
+                            UPLINK_DONE => {
+                                assert_eq!(aborted, abort || bad_key);
+                                ended2 = true;
+                            }
+                            other => panic!("Unexpected DDR2 upload command {other}"),
                         }
                     }
                     if let Some(sample) = commands.take_next_sample().unwrap() {
@@ -3646,7 +4081,7 @@ mod tests {
                             15 => status_requested = true,
                             3 => {
                                 assert!(!cancel_before_start);
-                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (elements + 1, 0, 0));
+                                assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (cycles + 1, 0, 0));
                                 if streamed {
                                     assert!(chunks.len() < expected.len());
                                     for &node in nodes {
@@ -3668,7 +4103,7 @@ mod tests {
                                 running = true;
                             }
                             4 => {
-                                assert!(running && abort && !aborted);
+                                assert!(running && (abort || bad_key) && !aborted);
                                 assert_eq!(sent, !abort_before_fid);
                                 assert_eq!((cmd.arg1, cmd.arg2, cmd.arg3), (0, 0, 0));
                                 assert!(cmd.msgstr.is_empty());
@@ -3686,7 +4121,7 @@ mod tests {
                     }
                     // Keep the final status request pending until the receiver's
                     // done command has arrived on its separate DDS topic.
-                    let waiting_for_receiver = (aborted || sent && !abort) && !ended;
+                    let waiting_for_receiver = (aborted || sent && !abort) && !(ended && ended2);
                     if status_requested && !waiting_for_receiver {
                         status_requested = false;
                         operations += 1;
@@ -3731,7 +4166,32 @@ mod tests {
                             }
                         }
                     }
-                    if !streamed
+                    if dual && ready && ready2 && running && complete.len() == nodes.len() && !sent
+                    {
+                        let receiver = second_data.as_ref().unwrap();
+                        if !bad_key {
+                            send_fid_for(receiver, 2, (1, points, transients, 1), 200.0, false);
+                        }
+                        for element in 1..=cycles as u32 {
+                            send_fid_for(
+                                receiver,
+                                if bad_key { 1 } else { 2 },
+                                (element, points, transients, 1),
+                                100.0,
+                                true,
+                            );
+                        }
+                        assert!(receiver.wait_for_acknowledgments(REQUEST_TIMEOUT).unwrap());
+                        if !bad_key {
+                            let count = if abort { 1 } else { cycles as u32 };
+                            for element in 1..=count {
+                                send_fid(&data, element, points, transients, 1);
+                            }
+                        }
+                        sent = true;
+                    }
+                    if !dual
+                        && !streamed
                         && ready
                         && running
                         && complete.len() == nodes.len()
@@ -3761,6 +4221,8 @@ mod tests {
                         message.ends_with("requested DDS APARSER")
                     } else if abort_mid_block {
                         message.starts_with("Received first DDR trace group for FID 1")
+                    } else if dual {
+                        message.starts_with("Saved DDR pair 1 ")
                     } else {
                         message.starts_with("Saved DDR FID 1")
                     }
@@ -3920,6 +4382,22 @@ mod tests {
             };
             let _ = done.send(());
             let result = result.unwrap();
+            if bad_key {
+                peer.join().unwrap();
+                assert!(
+                    result.failed && result.archive.is_none(),
+                    "{}",
+                    result.message
+                );
+                assert!(
+                    result
+                        .message
+                        .contains("DDR2 upload carries the wrong receiver key"),
+                    "{}",
+                    result.message
+                );
+                continue;
+            }
             assert!(!result.failed, "{}", result.message);
             assert!(result.message.contains(if abort || cancel_before_start {
                 "canceled"
@@ -3938,7 +4416,11 @@ mod tests {
                     Some(f64::from(*id as i16))
                 );
             }
-            let blocks = if abort { 1 } else { elements as u64 };
+            let blocks = if abort {
+                if dual { 2 } else { 1 }
+            } else {
+                elements as u64
+            };
             assert_eq!(dataset.header.traces_per_block, u64::from(traces.per_block));
             assert_eq!(
                 dataset.header.trace_count(),
@@ -3951,6 +4433,14 @@ mod tests {
                 );
             }
             assert_eq!(dataset.trace(0).unwrap().transients, transients as i32);
+            if dual {
+                for index in 0..blocks {
+                    assert_eq!(
+                        dataset.trace(index).unwrap().points[0].re,
+                        42.0 + (index / 2) as f32 + (index % 2) as f32 * 100.0
+                    );
+                }
+            }
             if edited_s2pul {
                 assert_eq!(dataset.params.number("nt"), Some(24.0));
                 assert_eq!(dataset.params.number("p1"), Some(10.0));
@@ -4004,7 +4494,7 @@ mod tests {
             if fixture_name == "400mr-onepulhrr.par" {
                 assert_eq!(dataset.params.number("tHrrret"), Some(9999.0));
             }
-            if !abort && elements >= 3 {
+            if !dual && !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
             }
             if !abort && saved.number("ni").unwrap_or_default() >= 2.0 {

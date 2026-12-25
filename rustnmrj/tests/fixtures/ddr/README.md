@@ -1,5 +1,11 @@
 # 400-MR compiled program fixture
 
+`400mr-dual-onepulxyr*.par` contains original NVPSG files for eight controllers
+with the synthetic VARDDS setup `rcvrstype='m'`, `rcvrs='yy'`, and
+`rfchannel='132'`. Each programmed cycle produces two archive blocks. The
+loopback peer can send DDR2 first, include a block-size update, abort with an
+unpaired upload, or send a key that disagrees with the discovered writer.
+
 `400mr-hostforceinit.par` captures a custom C PSG compiled by original NVPSG.
 It exercises `F_initval` with positive and negative fractional operands, a
 clipped positive value, and a real-time loop count, alongside legacy pulse
