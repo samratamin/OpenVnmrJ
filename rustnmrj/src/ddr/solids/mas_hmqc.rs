@@ -91,20 +91,12 @@ impl MasHmqc {
             + delay_ticks(settings.carbon_width)
     }
 
-    fn evolution_id(scan: &Onepul) -> u32 {
-        1 + u32::from(
-            scan.contact
-                .as_ref()
-                .is_some_and(|contact| contact.ramp.is_some()),
-        )
-    }
-
     pub(super) fn acquisition_id(scan: &Onepul) -> u32 {
-        Self::evolution_id(scan) + 1
+        evolution_id(scan) + 1
     }
 
     pub(super) fn pattern(&self, scan: &Onepul) -> Record {
-        self.settings.fslg.record(Self::evolution_id(scan))
+        self.settings.fslg.record(evolution_id(scan))
     }
 
     pub(super) fn emit(
@@ -219,15 +211,13 @@ impl MasHmqc {
             observe_phase(fifo, index);
             self.settings
                 .fslg
-                .start(fifo, Self::evolution_id(scan), scan.scans);
+                .start(fifo, evolution_id(scan), scan.scans);
         }
     }
 
     fn finish_fslg(&self, scan: &Onepul, fifo: &mut Fifo, node: &str, ticks: u64) {
         match node {
-            "rf2" => {
-                decoupling::stop_program(fifo, Self::evolution_id(scan), ramp::STEP_TICKS, ticks)
-            }
+            "rf2" => decoupling::stop_program(fifo, evolution_id(scan), ramp::STEP_TICKS, ticks),
             "lock1" => {}
             _ => fifo.delay(ticks),
         }
@@ -276,4 +266,12 @@ impl MasHmqc {
             }
         }
     }
+}
+
+pub(super) fn evolution_id(scan: &Onepul) -> u32 {
+    1 + u32::from(
+        scan.contact
+            .as_ref()
+            .is_some_and(|contact| contact.ramp.is_some()),
+    )
 }
