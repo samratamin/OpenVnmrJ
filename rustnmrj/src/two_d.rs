@@ -174,7 +174,7 @@ pub(crate) fn transform(
                 | "HETERO2DJ"
                 | "hetero2dj"
         )
-    ) && array.is_empty()
+    ) && matches!(array, "" | "d2")
         && phase.is_none_or(|values| values == ["1"]);
     ensure!(
         paired || magnitude || whole_echo,

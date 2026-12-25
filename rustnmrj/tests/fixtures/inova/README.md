@@ -40,3 +40,10 @@ after each acquisition.
 the A-code and every byte of the separate waveform download. `13C-cw.par`
 checks the C PSG's proton decoupler gate and power changes during a carbon
 acquisition. Both complete simulated acquisitions from the saved parameters.
+
+`COSY-explicit-d2.par` was compiled by the original INOVA C PSG with
+`array='d2'`, `ni=3`, and a saved three-value delay array. The second
+and third saved values differ from the regular indirect spacing.
+OpenVnmrJ regenerates them from the first value and `sw1`; the native
+test compares all three A-code blocks and the receiver data with the
+original acquisition in simulation.

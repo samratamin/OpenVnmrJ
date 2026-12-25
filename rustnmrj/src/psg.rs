@@ -259,16 +259,32 @@ fn array_delays(params: &Parameters, sequence: &Sequence) -> Result<Vec<(f64, f6
     let name = params.text("array").unwrap_or_default().trim();
     if let Sequence::Cosy { sw1, .. } = sequence {
         ensure!(
-            name.is_empty(),
-            "Native COSY supports the standard d2 increment without explicit parameter arrays"
+            matches!(name, "" | "d2"),
+            "Native COSY supports a single explicit d2 axis"
         );
         let increments = indirect_points(params)?;
+        if name == "d2" {
+            ensure!(
+                params.values("d2").is_some_and(|values| {
+                    values.len() == 1 || values.len() == increments as usize
+                }),
+                "The explicit COSY d2 array must contain one starting value or ni values"
+            );
+        }
+        let step = 1.0 / sw1;
         ensure!(
-            d2 + f64::from(increments - 1) / sw1 <= 8190.0,
+            d2 + f64::from(increments - 1) * step <= 8190.0,
             "COSY indirect delay exceeds the INOVA timer range"
         );
+        // setup4D regenerates d2 from its first value and sw1, even when
+        // d2 is already listed in the saved VNMR array expression.
+        let mut delay = d2;
         return Ok((0..increments)
-            .map(|i| (d1, d2 + f64::from(i) / sw1))
+            .map(|_| {
+                let current = delay;
+                delay += step;
+                (d1, current)
+            })
             .collect());
     }
     if name.is_empty() {

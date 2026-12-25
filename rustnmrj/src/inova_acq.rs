@@ -1382,7 +1382,7 @@ mod tests {
     #[test]
     fn saved_cosy_compiles_acquires_and_processes_without_a_bundle() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
-        for name in ["COSY.par", "COSY-gradient.par"] {
+        for name in ["COSY.par", "COSY-gradient.par", "COSY-explicit-d2.par"] {
             let fixture = root.join(name);
             let program = Program::from_experiment(
                 &fixture.join("procpar"),

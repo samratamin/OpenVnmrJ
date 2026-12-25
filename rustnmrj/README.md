@@ -698,8 +698,9 @@ Use `ft2d` or `wft2d` on the completed archive.
 This path covers absolute-value COSY at `phase=1` on the supported two-channel
 INOVA AP-bus configuration. It supports the standard `sspul='y'`
 rectangular z-gradient preparation and the `rfband='cc'` H1 configuration
-with C13 in standby. Saturation, WET, CPMG, shaped gradients and explicit
-COSY arrays are still pending.
+with C13 in standby. Saved `array='d2'` uses VNMR's increment rule based
+on the first `d2`, `ni`, and `sw1`. Saturation, WET, CPMG, shaped
+gradients, and multiple arrayed parameters are still pending.
 
 
 ### Custom VNMR pulse source and CM MAS
