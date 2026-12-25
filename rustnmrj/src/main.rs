@@ -305,12 +305,34 @@ enum Component {
 }
 
 struct LoadedTrace {
-    dataset: Dataset,
+    dataset: std::sync::Arc<Dataset>,
     index: u64,
     fid: Trace,
     spectrum: Option<Vec<Complex32>>,
     new_archive: bool,
+    transformed: bool,
     notes: String,
+}
+
+struct RecalledParameters {
+    path: PathBuf,
+    parameters: fid::Parameters,
+    bytes: std::sync::Arc<[u8]>,
+    notes: String,
+}
+
+impl RecalledParameters {
+    fn from_bytes(path: PathBuf, bytes: Vec<u8>, notes: String) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let parameters = fid::Parameters::load_bytes(&bytes)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        Ok(Self {
+            path,
+            parameters,
+            bytes: bytes.into(),
+            notes,
+        })
+    }
 }
 
 struct Processed2d {
@@ -355,7 +377,8 @@ struct App {
     other_domain_range: Option<[f64; 2]>,
     template: Option<PathBuf>,
     compiled_program: Option<PathBuf>,
-    inova_template: Option<(PathBuf, fid::Parameters)>,
+    inova_template: Option<RecalledParameters>,
+    current_after_fourier: Option<RecalledParameters>,
     inova_job: Option<native_acquisition::Job>,
     latest_native_fid: Option<PathBuf>,
     close_after_abort: bool,
@@ -373,7 +396,17 @@ impl App {
             Ok(profile) => (profile, None),
             Err(error) => (Profile::default(), Some(format!("{error:#}"))),
         };
-        let mut app = Self {
+        let mut app = Self::with_profile(profile, creation.egui_ctx.clone());
+        app.last_error = last_error;
+        app.refresh_report();
+        if let Some(path) = path.or_else(example_path) {
+            app.open_dataset(path, 0);
+        }
+        app
+    }
+
+    fn with_profile(profile: Profile, ui_context: egui::Context) -> Self {
+        Self {
             workspace: WorkspaceUi::default(),
             report: Report {
                 summary: "Checking host".into(),
@@ -382,7 +415,7 @@ impl App {
             },
             draft: profile.clone(),
             profile,
-            last_error,
+            last_error: None,
             notice: None,
             loaded: None,
             data_task: None,
@@ -395,7 +428,7 @@ impl App {
             contour_level: 0,
             contour_negative: true,
             macro_task: None,
-            ui_context: creation.egui_ctx.clone(),
+            ui_context,
             recipe_active: BTreeMap::new(),
             recipe: BTreeMap::new(),
             acquisition_task: None,
@@ -415,6 +448,7 @@ impl App {
             template: None,
             compiled_program: None,
             inova_template: None,
+            current_after_fourier: None,
             inova_job: None,
             latest_native_fid: None,
             close_after_abort: false,
@@ -423,12 +457,7 @@ impl App {
             command_input: String::new(),
             command_history: Vec::new(),
             history_position: 0,
-        };
-        app.refresh_report();
-        if let Some(path) = path.or_else(example_path) {
-            app.open_dataset(path, 0);
         }
-        app
     }
 
     fn open_dataset(&mut self, path: PathBuf, index: u64) {
@@ -436,44 +465,80 @@ impl App {
             return;
         }
         if path.extension().is_some_and(|extension| extension == "par") && path.is_dir() {
-            let procpar = path.join("procpar");
-            match fid::Parameters::open(&procpar) {
-                Ok(parameters) => {
-                    self.inova_template = Some((procpar, parameters));
-                    self.compiled_program = None;
-                    self.recipe.clear();
-                    self.recipe_active.clear();
+            match self.recall_parameters(path.join("procpar"), true) {
+                Ok(message) => {
                     self.loaded = None;
                     self.two_d_spectrum = None;
                     self.contours = None;
                     self.contour_visible = false;
                     self.curve = Curve::default();
-                    self.workspace.follow_archive(&path);
-                    self.workspace.show_acquisition_parameters();
-                    self.notice = Some(format!(
-                        "Opened {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    self.last_error = None;
+                    self.notice = Some(message);
                 }
                 Err(error) => self.data_error(format!("{error:#}")),
             }
             return;
         }
-        self.load_view(path, index, None, None, true);
+        self.load_view(path, index, None, None, true, false);
+    }
+
+    fn recall_parameters(
+        &mut self,
+        procpar: PathBuf,
+        show_parameters: bool,
+    ) -> anyhow::Result<String> {
+        use anyhow::{Context, ensure};
+        let directory = procpar
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let procpar = directory
+            .canonicalize()
+            .with_context(|| format!("Open VNMR parameter directory {}", directory.display()))?
+            .join(
+                procpar
+                    .file_name()
+                    .context("Missing VNMR parameter filename")?,
+            );
+        anyhow::ensure!(
+            !archive::requires_record_restore(&procpar)?,
+            "VFS and regulated record retrieval require the original restore path"
+        );
+        let bytes = fid::Parameters::read_bytes(&procpar)?;
+        let notes = experiment_notes(procpar.parent().unwrap_or(directory));
+        let current = RecalledParameters::from_bytes(procpar.clone(), bytes, notes)?;
+        ensure!(
+            !current.parameters.is_empty(),
+            "No VNMR parameters in {}",
+            procpar.display()
+        );
+        let message = format!("Recalled parameters from {}", procpar.display());
+        if let Some(directory) = procpar.parent() {
+            self.workspace.follow_archive(directory);
+        }
+        if show_parameters {
+            self.workspace.show_acquisition_parameters();
+        }
+        self.inova_template = Some(current);
+        self.compiled_program = None;
+        self.recipe.clear();
+        self.recipe_active.clear();
+        self.line_broadening = None;
+        self.fourier_points = None;
+        self.last_error = None;
+        Ok(message)
     }
 
     fn current_parameters(&self) -> Option<&fid::Parameters> {
         self.inova_template
             .as_ref()
-            .map(|(_, parameters)| parameters)
+            .map(|current| &current.parameters)
             .or_else(|| self.loaded.as_ref().map(|view| &view.dataset.params))
     }
 
     fn current_procpar(&self) -> Option<PathBuf> {
         self.inova_template
             .as_ref()
-            .map(|(procpar, _)| procpar.clone())
+            .map(|current| current.path.clone())
             .or_else(|| {
                 self.loaded.as_ref().map(|view| {
                     let directory = &view.dataset.directory;
@@ -494,20 +559,42 @@ impl App {
         points: Option<usize>,
         recipe: Option<fid::Processing>,
         new_archive: bool,
+        require_parameters: bool,
     ) {
+        let opened = self
+            .loaded
+            .as_ref()
+            .filter(|view| !new_archive && view.dataset.data_path == path)
+            .map(|view| view.dataset.clone());
         let (sender, receiver) = mpsc::channel();
+        self.current_after_fourier = None;
         self.data_task = Some(receiver);
         self.last_error = None;
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<LoadedTrace> {
-                let path = path.canonicalize().unwrap_or(path);
-                let dataset = Dataset::open(&path)?;
+                let dataset = if let Some(opened) = opened {
+                    opened
+                } else {
+                    let path = path.canonicalize().unwrap_or(path);
+                    std::sync::Arc::new(Dataset::open(&path)?)
+                };
+                if require_parameters {
+                    if let Some(error) = &dataset.metadata_error {
+                        anyhow::bail!("{error}");
+                    }
+                    anyhow::ensure!(
+                        !dataset.params.is_empty(),
+                        "No VNMR parameters in {}",
+                        dataset.directory.display()
+                    );
+                }
                 let fid = dataset.trace(index)?;
                 let points = if new_archive {
-                    fourier_size(&dataset)
+                    fourier_size(&dataset.params)
                 } else {
                     points
                 };
+                let transformed = recipe.is_some() && fid.complex && fid.points.len() > 1;
                 let spectrum = if dataset.header.is_spectrum() {
                     Some(fid.points.clone())
                 } else if fid.complex && fid.points.len() > 1 {
@@ -530,17 +617,15 @@ impl App {
                 } else {
                     &dataset.directory
                 };
-                let mut notes = Vec::new();
-                if let Ok(file) = std::fs::File::open(notes_directory.join("text")) {
-                    let _ = file.take(64 * 1024).read_to_end(&mut notes);
-                }
+                let notes = experiment_notes(notes_directory);
                 Ok(LoadedTrace {
                     dataset,
-                    notes: String::from_utf8_lossy(&notes).trim().to_owned(),
+                    notes,
                     index,
                     fid,
                     spectrum,
                     new_archive,
+                    transformed,
                 })
             })();
             let _ = sender.send(result.map_err(|error| format!("{error:#}")));
@@ -609,7 +694,9 @@ impl App {
                 self.profile.tcp_console_target()?
             };
             let folder = instrument::native_acquisition_directory()?;
-            let source = if let Some(bundle) = program.or_else(|| self.compiled_program.clone()) {
+            let (source, parameters) = if let Some(bundle) =
+                program.or_else(|| self.compiled_program.clone())
+            {
                 let changed = self.recipe.keys().find(|name| {
                     editable(name.as_str())
                         || if console.is_dds() {
@@ -624,11 +711,21 @@ impl App {
                     changed.map_or("acquisition", String::as_str)
                 );
                 self.compiled_program = Some(bundle.clone());
-                native_acquisition::Source::Bundle(bundle)
+                (native_acquisition::Source::Bundle(bundle), None)
             } else {
                 let procpar = self
                     .current_procpar()
                     .context("Open a VNMR experiment or parameter set before go")?;
+                let parameters = self
+                    .inova_template
+                    .as_ref()
+                    .map(|current| current.bytes.clone())
+                    .or_else(|| {
+                        self.loaded
+                            .as_ref()
+                            .and_then(|view| view.dataset.parameter_bytes.clone())
+                    })
+                    .context("Open or recall a valid VNMR parameter set before go")?;
                 let mut edits: BTreeMap<_, _> = self
                     .recipe
                     .iter()
@@ -639,7 +736,7 @@ impl App {
                         _ => None,
                     })
                     .collect();
-                if console.is_dds() {
+                let source = if console.is_dds() {
                     native_acquisition::Source::DdsExperiment(ddr::DdsExperiment {
                         procpar,
                         runtime: self.profile.runtime.clone(),
@@ -674,13 +771,14 @@ impl App {
                             })
                             .collect(),
                     }
-                }
+                };
+                (source, Some(parameters))
             };
             self.acquisition_output.clear();
             self.last_error = None;
             self.hardware_snapshot = None;
             self.inova_job = Some(native_acquisition::Job::start(
-                address, console, source, folder,
+                address, console, source, folder, parameters,
             ));
             Ok(format!(
                 "Preparing the native {} acquisition at {address}",
@@ -838,13 +936,15 @@ impl App {
                 Ok(result) => {
                     self.data_task = None;
                     self.notice = None;
+                    let current_after_fourier = self.current_after_fourier.take();
                     match result {
                         Ok(loaded) => {
                             if loaded.new_archive {
                                 self.inova_template = None;
                                 self.compiled_program = None;
                                 let params = &loaded.dataset.params;
-                                self.phase = params.number("rp").unwrap_or_default() as f32;
+                                self.phase =
+                                    zero_order_phase(params.number("rp").unwrap_or_default());
                                 self.first_order_phase =
                                     params.number("lp").unwrap_or_default() as f32;
                                 self.recipe.clear();
@@ -858,6 +958,23 @@ impl App {
                                 self.workspace.follow_archive(&loaded.dataset.directory);
                                 self.other_domain_range = None;
                                 self.curve.reset();
+                            }
+                            if loaded.transformed {
+                                let acquired_parameter =
+                                    |name: &String| loaded.dataset.params.group(name) == Some(2);
+                                self.recipe.retain(|name, _| !acquired_parameter(name));
+                                self.recipe_active
+                                    .retain(|name, _| !acquired_parameter(name));
+                            }
+                            if loaded.transformed
+                                && let Some(current) = current_after_fourier
+                            {
+                                self.inova_template = Some(current);
+                                let parameters = self.processing_parameters(&loaded.dataset.params);
+                                self.phase =
+                                    zero_order_phase(parameters.number("rp").unwrap_or_default());
+                                self.first_order_phase =
+                                    parameters.number("lp").unwrap_or_default() as f32;
                             }
                             let domain = if loaded.spectrum.is_some() {
                                 Domain::Spectrum
@@ -884,6 +1001,7 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.data_task = None;
+                    self.current_after_fourier = None;
                     self.notice = None;
                     self.data_error("The data reader stopped unexpectedly.".into());
                 }
@@ -962,6 +1080,34 @@ impl App {
         }
     }
 
+    fn processing_parameters(&self, acquired: &fid::Parameters) -> fid::Parameters {
+        let mut parameters = acquired.clone();
+        let current = self
+            .inova_template
+            .as_ref()
+            .map(|current| &current.parameters);
+        if let Some(current) = current {
+            parameters.overlay_processing(current);
+        }
+        let is_processing = |name: &str| {
+            current
+                .and_then(|current| current.group(name))
+                .or_else(|| acquired.group(name))
+                .is_none_or(fid::processing_group)
+        };
+        for (name, value) in &self.recipe {
+            if is_processing(name) {
+                parameters.set(name, value.display());
+            }
+        }
+        for (name, active) in &self.recipe_active {
+            if is_processing(name) {
+                parameters.set_active(name, *active);
+            }
+        }
+        parameters
+    }
+
     fn save_archive(
         &mut self,
         kind: archive::Kind,
@@ -972,18 +1118,31 @@ impl App {
             !self.processing(),
             "The current VNMR data operation is still running"
         );
+        let current = self
+            .inova_template
+            .as_ref()
+            .map(|current| (current.path.clone(), current.bytes.clone()));
         let source = match kind {
-            archive::Kind::Fid => self
-                .loaded
-                .as_ref()
-                .context("Open a VNMR FID before using svf")?
-                .dataset
-                .fid_archive_source()?,
+            archive::Kind::Fid => {
+                let mut source = self
+                    .loaded
+                    .as_ref()
+                    .context("Open a VNMR FID before using svf")?
+                    .dataset
+                    .fid_archive_source()?;
+                source.current = current;
+                source
+            }
             archive::Kind::Parameters => archive::Source {
                 procpar: self
                     .current_procpar()
                     .context("Open a VNMR experiment before using svp")?,
+                parameter_bytes: self
+                    .loaded
+                    .as_ref()
+                    .and_then(|view| view.dataset.parameter_bytes.clone()),
                 fid: None,
+                current,
             },
         };
         let directory = source
@@ -1012,7 +1171,9 @@ impl App {
         }
         let destination = archive::destination(&path, kind)?;
         let mut edits = self.recipe.clone();
-        if let Some(loaded) = &self.loaded {
+        if let Some(loaded) = &self.loaded
+            && self.inova_template.is_none()
+        {
             for (name, value) in [
                 (
                     "rp",
@@ -1031,11 +1192,23 @@ impl App {
                 if let Some(value) = value
                     && loaded.dataset.params.number(name) != Some(value)
                 {
-                    edits.insert(name.to_owned(), Value::Real(value));
+                    edits.entry(name.to_owned()).or_insert(Value::Real(value));
                 }
             }
         }
-        let active = self.recipe_active.clone();
+        let mut active = self.recipe_active.clone();
+        if kind == archive::Kind::Fid
+            && let Some(current) = &self.inova_template
+        {
+            let is_processing = |name: &String| {
+                current
+                    .parameters
+                    .group(name)
+                    .is_none_or(fid::processing_group)
+            };
+            edits.retain(|name, _| is_processing(name));
+            active.retain(|name, _| is_processing(name));
+        }
         let (send, receive) = mpsc::channel();
         self.save_task = Some(receive);
         self.last_error = None;
@@ -1052,25 +1225,22 @@ impl App {
     fn process_2d(&mut self, options: two_d::Options) -> anyhow::Result<String> {
         use anyhow::Context;
         let view = self.loaded.as_ref().context("Open a 2D experiment first")?;
-        let path = view.dataset.data_path.clone();
-        let mut parameters = view.dataset.params.clone();
-        self.apply_recipe(&mut parameters);
+        let dataset = view.dataset.clone();
+        let mut parameters = self.processing_parameters(&view.dataset.params);
         if let Some(lb) = self.line_broadening {
             parameters.set("lb", lb.to_string());
         }
         if let Some(fn0) = self.fourier_points {
             parameters.set("fn", (fn0 * 2).to_string());
         }
-        parameters.set("rp", self.phase.to_string());
-        parameters.set("lp", self.first_order_phase.to_string());
-        for (name, enabled) in &self.recipe_active {
-            parameters.set_active(name, *enabled);
+        if self.inova_template.is_none() {
+            parameters.set("rp", self.phase.to_string());
+            parameters.set("lp", self.first_order_phase.to_string());
         }
         let (send, receive) = mpsc::channel();
         self.two_d_task = Some(receive);
         thread::spawn(move || {
-            let result = Dataset::open(&path)
-                .and_then(|data| two_d::transform(&data, &parameters, &options))
+            let result = two_d::transform(&dataset, &parameters, &options)
                 .map(|spectrum| Processed2d {
                     contours: contour::Contours::from_spectrum(&spectrum),
                     spectrum,
@@ -1120,7 +1290,12 @@ impl App {
         let Some(trace) = &self.loaded else { return };
         let baseline_value = |name: &str| match self.recipe.get(name) {
             Some(Value::Real(value)) => *value,
-            _ => trace.dataset.params.number(name).unwrap_or_default(),
+            _ => self
+                .inova_template
+                .as_ref()
+                .and_then(|current| current.parameters.number(name))
+                .or_else(|| trace.dataset.params.number(name))
+                .unwrap_or_default(),
         };
         self.curve.rebuild(
             trace,
@@ -1219,18 +1394,50 @@ impl App {
                 self.transcript.clear();
                 Ok(String::new())
             }
-            Command::Retrieve(path) => {
-                let path = if path.is_relative() && !path.exists() {
-                    self.loaded
-                        .as_ref()
-                        .and_then(|view| view.dataset.directory.parent())
-                        .map(|parent| parent.join(&path))
-                        .unwrap_or(path)
+            Command::Retrieve {
+                path,
+                kind,
+                show_parameters,
+            } => {
+                if kind == archive::Kind::Fid {
+                    ensure!(
+                        self.inova_job.is_none() && self.acquisition_task.is_none(),
+                        "Cannot retrieve a FID while acquisition is active"
+                    );
+                }
+                let path = archive::locate(self.current_procpar().as_deref(), &path, kind)?
+                    .with_context(|| format!("VNMR archive {} does not exist", path.display()))?;
+                ensure!(
+                    !archive::requires_record_restore(&path)?,
+                    "VFS and regulated record retrieval require the original restore path"
+                );
+                let directory = path.is_dir();
+                let parameter_only = kind == archive::Kind::Parameters
+                    || path.file_name().is_some_and(|name| name == "procpar")
+                    || path.extension().is_some_and(|ext| ext == "par")
+                    || (directory && !path.join("fid").try_exists()?);
+                if parameter_only {
+                    self.recall_parameters(
+                        if directory {
+                            path.join("procpar")
+                        } else {
+                            path
+                        },
+                        show_parameters,
+                    )
                 } else {
-                    path
-                };
-                self.open_dataset(path, 0);
-                Ok("Opening experiment…".into())
+                    if directory {
+                        for name in ["fid", "procpar"] {
+                            let file = path.join(name);
+                            ensure!(
+                                !file.try_exists()? || !archive::requires_record_restore(&file)?,
+                                "VFS and regulated record retrieval require the original restore path"
+                            );
+                        }
+                    }
+                    self.load_view(path, 0, None, None, true, true);
+                    Ok("Opening experiment…".into())
+                }
             }
             Command::Fid | Command::Spectrum => {
                 let loaded = self.loaded.as_ref().context("Open an experiment first")?;
@@ -1268,11 +1475,8 @@ impl App {
                         .is_some_and(two_d::Spectrum::is_phase_sensitive),
                     "Run ft2d on a phase-sensitive experiment before using dc2d"
                 );
-                let mut params = self
-                    .current_parameters()
-                    .context("Open a 2D experiment first")?
-                    .clone();
-                self.apply_recipe(&mut params);
+                let loaded = self.loaded.as_ref().context("Open a 2D experiment first")?;
+                let mut params = self.processing_parameters(&loaded.dataset.params);
                 params.set("rp", self.phase.to_string());
                 params.set("lp", self.first_order_phase.to_string());
                 self.update_2d(move |spectrum| spectrum.remove_spectral_drift(axis, &params))
@@ -1336,18 +1540,30 @@ impl App {
                     !loaded.dataset.header.is_spectrum(),
                     "The current file already contains processed data"
                 );
+                let mut params = self.processing_parameters(&loaded.dataset.params);
                 let points = self
                     .fourier_points
-                    .or_else(|| fourier_size(&loaded.dataset))
+                    .or_else(|| fourier_size(&params))
                     .filter(|size| *size > 0);
-                let mut params = loaded.dataset.params.clone();
-                self.apply_recipe(&mut params);
                 if let Some(lb) = self.line_broadening {
                     params.set("lb", lb.to_string());
                 }
-                for (name, enabled) in &self.recipe_active {
-                    params.set_active(name, *enabled);
-                }
+                let updated_current = if let Some(current) = &self.inova_template {
+                    let acquired = loaded.dataset.parameter_bytes.as_deref().context(
+                        "Processing after parameter recall needs the acquired VNMR parameters",
+                    )?;
+                    let bytes =
+                        fid::overlay_archive_parameters(&current.bytes, acquired, |group| {
+                            group == 2
+                        })?;
+                    Some(RecalledParameters::from_bytes(
+                        current.path.clone(),
+                        bytes,
+                        current.notes.clone(),
+                    )?)
+                } else {
+                    None
+                };
                 let path = loaded.dataset.data_path.clone();
                 let index = loaded.index;
                 self.load_view(
@@ -1360,7 +1576,9 @@ impl App {
                         dc,
                     }),
                     false,
+                    false,
                 );
+                self.current_after_fourier = updated_current;
                 Ok(if weighted {
                     "Processing a 1D trace with native VNMR weighting.".into()
                 } else {
@@ -1395,17 +1613,26 @@ impl App {
                     self.current_parameters().is_some(),
                     "Open an experiment first"
                 );
-                if self.loaded.is_none() {
+                if parameter == "lp" {
+                    ensure!((value as f32).is_finite(), "lp is too large");
+                }
+                let value = if parameter == "rp" {
+                    f64::from(zero_order_phase(value))
+                } else {
+                    value
+                };
+                if self.loaded.is_none() || self.inova_template.is_some() {
                     self.recipe.insert(parameter.clone(), Value::Real(value));
-                    return Ok(format!("{parameter} = {value}"));
+                    if self.loaded.is_none() {
+                        return Ok(format!("{parameter} = {value}"));
+                    }
                 }
                 match parameter.as_str() {
                     "rp" => {
-                        self.phase = ((value + 180.0).rem_euclid(360.0) - 180.0) as f32;
+                        self.phase = value as f32;
                         self.component = Component::Real;
                     }
                     "lp" => {
-                        ensure!((value as f32).is_finite(), "lp is too large");
                         self.first_order_phase = value as f32;
                         self.component = Component::Real;
                     }
@@ -1700,6 +1927,26 @@ impl App {
     }
 }
 
+fn zero_order_phase(angle: f64) -> f32 {
+    ((angle.rem_euclid(360.0) + 180.0).rem_euclid(360.0) - 180.0) as f32
+}
+
+fn experiment_notes(directory: &Path) -> String {
+    let mut notes = Vec::new();
+    if let Ok(file) = std::fs::File::open(directory.join("text")).or_else(|error| {
+        if directory.ends_with("acqfil")
+            && let Some(parent) = directory.parent()
+        {
+            std::fs::File::open(parent.join("text"))
+        } else {
+            Err(error)
+        }
+    }) {
+        let _ = file.take(64 * 1024).read_to_end(&mut notes);
+    }
+    String::from_utf8_lossy(&notes).trim().to_owned()
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if ctx.input(|input| input.viewport().close_requested()) && self.inova_job.is_some() {
@@ -1775,8 +2022,8 @@ fn section() -> Frame {
         .inner_margin(10)
 }
 
-fn fourier_size(dataset: &Dataset) -> Option<usize> {
-    let value = dataset.params.number("fn")?;
+fn fourier_size(parameters: &fid::Parameters) -> Option<usize> {
+    let value = parameters.number("fn")?;
     ((2.0..=1_048_576.0).contains(&value)
         && value.fract() == 0.0
         && (value as usize).is_power_of_two())
@@ -1786,4 +2033,265 @@ fn fourier_size(dataset: &Dataset) -> Option<usize> {
 fn example_path() -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
     path.is_dir().then_some(path)
+}
+
+#[cfg(test)]
+mod retrieval_tests {
+    use super::*;
+
+    fn settle(app: &mut App, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.processing() || app.macro_task.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "VNMR command did not finish"
+            );
+            app.poll(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn recalling_parameters_preserves_acquired_data_and_uses_the_new_acquisition_template() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common");
+        let acquired = root.path().join("acquired.fid");
+        let recall = root.path().join("recall.fid");
+        let backing = root.path().join("backing-procpar");
+        std::fs::create_dir(&acquired).unwrap();
+        std::fs::create_dir(&recall).unwrap();
+        for file in ["fid", "procpar"] {
+            std::fs::copy(
+                source.join("fidlib/fid1d.fid").join(file),
+                acquired.join(file),
+            )
+            .unwrap();
+        }
+        std::fs::write(acquired.join("log"), b"Original acquisition log\n").unwrap();
+        std::fs::write(acquired.join("sampling.sch"), b"0\n2\n4\n").unwrap();
+        std::fs::copy(acquired.join("fid"), recall.join("fid")).unwrap();
+        std::fs::copy(source.join("par400/tests/H1sn.par/procpar"), &backing).unwrap();
+        std::os::unix::fs::symlink(&backing, recall.join("procpar")).unwrap();
+        std::fs::write(recall.join("text"), b"Recalled notes\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                console: ConsoleFamily::Mr,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        app.run_command(&format!("RT('{}')", acquired.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let trace = app.loaded.as_ref().unwrap().fid.points.clone();
+        assert_eq!(app.read_parameter("nt", 1).unwrap(), Value::Real(8.0));
+        app.run_command("sw=5000", false);
+        settle(&mut app, &ctx);
+        assert_eq!(app.read_parameter("sw", 1).unwrap(), Value::Real(5000.0));
+        app.run_command("lb=0.25", false);
+        let loaded = app.loaded.as_ref().unwrap();
+        let mut processing = loaded.dataset.params.clone();
+        processing.set("lb", "0.25".into());
+        let expected_before_recall = fid::Processing {
+            params: processing,
+            weighted: true,
+            dc: None,
+        }
+        .transform(
+            &loaded.fid,
+            Some(131072),
+            loaded.dataset.header.status & 0x80 != 0,
+        )
+        .unwrap();
+        app.run_command("wft", false);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.read_parameter("sw", 1).unwrap(),
+            Value::Real(8012.82051282)
+        );
+        assert_eq!(
+            app.loaded.as_ref().unwrap().spectrum.as_deref(),
+            Some(expected_before_recall.as_slice())
+        );
+
+        app.run_command(&format!("RTP('{}','nomenu')", recall.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(
+            app.current_procpar().unwrap(),
+            recall.canonicalize().unwrap().join("procpar")
+        );
+        assert_eq!(app.read_parameter("nt", 1).unwrap(), Value::Real(1.0));
+        assert_eq!(app.read_parameter("lb", 1).unwrap(), Value::Real(1.06));
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, trace);
+        assert_eq!(
+            app.loaded.as_ref().unwrap().dataset.directory,
+            acquired.canonicalize().unwrap()
+        );
+
+        let recall_parameters = std::fs::read(recall.join("procpar")).unwrap();
+        app.run_command(&format!("svf('{}','force')", recall.display()), false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("outside the currently recalled parameter set")
+        );
+        assert_eq!(
+            std::fs::read(recall.join("procpar")).unwrap(),
+            recall_parameters
+        );
+
+        std::fs::copy(acquired.join("procpar"), &backing).unwrap();
+        std::fs::copy(
+            source.join("par400/tests/H1sn.par/procpar"),
+            acquired.join("procpar"),
+        )
+        .unwrap();
+        assert_eq!(app.read_parameter("nt", 1).unwrap(), Value::Real(1.0));
+        app.run_command("rp=52", false);
+        assert_eq!(app.phase, 52.0);
+        assert_eq!(app.read_parameter("rp", 1).unwrap(), Value::Real(52.0));
+        let lp = app.read_parameter("lp", 1).unwrap();
+        app.run_command("lp=1e39", false);
+        assert_eq!(app.read_parameter("lp", 1).unwrap(), lp);
+
+        let saved_parameters = root.path().join("saved.par");
+        app.run_command(&format!("svp('{}')", saved_parameters.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(
+            fid::Parameters::open(&saved_parameters.join("procpar"))
+                .unwrap()
+                .number("nt"),
+            Some(1.0)
+        );
+        assert!(!saved_parameters.join("fid").exists());
+        assert_eq!(
+            std::fs::read(saved_parameters.join("text")).unwrap(),
+            b"Recalled notes\n"
+        );
+
+        let svf = root.path().join("preserved.fid");
+        app.run_command(&format!("svf('{}')", svf.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let merged = fid::Parameters::open(&svf.join("procpar")).unwrap();
+        assert_eq!(merged.number("nt"), Some(8.0));
+        assert_eq!(merged.number("sw"), Some(8012.82051282));
+        assert_eq!(merged.number("lb"), Some(1.06));
+        assert_eq!(merged.number("fn"), Some(131072.0));
+        assert_eq!(merged.number("rp"), Some(52.0));
+        for file in ["fid", "log", "sampling.sch"] {
+            assert_eq!(
+                std::fs::read(svf.join(file)).unwrap(),
+                std::fs::read(acquired.join(file)).unwrap()
+            );
+        }
+        assert_eq!(
+            std::fs::read(svf.join("text")).unwrap(),
+            b"Recalled notes\n"
+        );
+
+        let loaded = app.loaded.as_ref().unwrap();
+        let expected = fid::Processing {
+            params: merged,
+            weighted: true,
+            dc: None,
+        }
+        .transform(
+            &loaded.fid,
+            Some(65536),
+            loaded.dataset.header.status & 0x80 != 0,
+        )
+        .unwrap();
+        app.run_command("wft", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(
+            app.loaded.as_ref().unwrap().spectrum.as_deref(),
+            Some(expected.as_slice())
+        );
+        assert_eq!(app.read_parameter("nt", 1).unwrap(), Value::Real(8.0));
+        assert_eq!(
+            app.read_parameter("sw", 1).unwrap(),
+            Value::Real(8012.82051282)
+        );
+        assert_eq!(app.read_parameter("lb", 1).unwrap(), Value::Real(1.06));
+        assert_eq!(app.phase, 52.0);
+        let synchronized =
+            fid::Parameters::load_bytes(&app.inova_template.as_ref().unwrap().bytes).unwrap();
+        assert_eq!(synchronized.number("tpwr"), Some(58.0));
+        assert_eq!(synchronized.number("sw"), Some(8012.82051282));
+        app.run_command("rp=1e39", false);
+        app.run_command("wft", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(app.phase, zero_order_phase(1e39));
+        app.run_command("rp=52", false);
+
+        let invalid = root.path().join("invalid.fid");
+        std::fs::create_dir(&invalid).unwrap();
+        std::fs::copy(acquired.join("fid"), invalid.join("fid")).unwrap();
+        std::fs::write(invalid.join("procpar"), b"incomplete parameter header").unwrap();
+        app.run_command(&format!("rt('{}')", invalid.display()), false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_ref()
+                .unwrap()
+                .contains("Incomplete procpar header")
+        );
+        assert_eq!(
+            app.current_procpar().unwrap(),
+            recall.canonicalize().unwrap().join("procpar")
+        );
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, trace);
+
+        let protected = root.path().join("confidential.REC/acqfil");
+        let alias = root.path().join("alias.fid");
+        std::fs::create_dir_all(&protected).unwrap();
+        for name in ["fid", "procpar"] {
+            std::fs::copy(acquired.join(name), protected.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&protected, &alias).unwrap();
+        for name in [protected, alias] {
+            app.run_command(&format!("rt('{}')", name.display()), false);
+            settle(&mut app, &ctx);
+            assert!(
+                app.last_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("regulated record retrieval")
+            );
+            assert_eq!(app.loaded.as_ref().unwrap().fid.points, trace);
+            assert_eq!(app.read_parameter("rp", 1).unwrap(), Value::Real(52.0));
+        }
+
+        let path = acquired.join("fid");
+        let replacement = acquired.join("new-fid");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        app.run_command("wft", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("VNMR data changed")
+        );
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, trace);
+        let replaced = root.path().join("replaced.fid");
+        app.run_command(&format!("svf('{}')", replaced.display()), false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("VNMR data changed")
+        );
+        assert!(!replaced.exists());
+    }
 }

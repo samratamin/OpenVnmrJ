@@ -155,7 +155,7 @@ impl App {
             if let Some(value) = self.recipe.get(name) {
                 return Ok(value.clone());
             }
-            if self.loaded.is_some() {
+            if self.loaded.is_some() && self.inova_template.is_none() {
                 let updated = match name {
                     "rp" => Some(self.phase as f64),
                     "lp" => Some(self.first_order_phase as f64),
@@ -348,15 +348,7 @@ impl App {
             }
             "ft" | "wft" => native::fourier(name, args)?,
             "ft2d" | "wft2d" | "ft2da" | "wft2da" => native::two_d(name, args)?,
-            "rt" | "rtp" | "RTP" => {
-                let path = one()?.text()?;
-                ensure!(!path.is_empty(), "Provide an experiment path");
-                let mut path = PathBuf::from(path);
-                if path.extension().is_none() && !path.exists() {
-                    path.set_extension(if name == "rt" { "fid" } else { "par" });
-                }
-                Command::Retrieve(path)
-            }
+            "rt" | "RT" | "rtp" | "RTP" => native::retrieve(name, args)?,
             "svf" | "SVF" | "svp" | "SVP" => {
                 ensure!(wanted <= 1, "{name} returns one archive name");
                 let kind = if matches!(name, "svf" | "SVF") {
@@ -399,6 +391,7 @@ impl App {
                     index as u64 - 1,
                     self.fourier_points.filter(|n| *n > 0),
                     None,
+                    false,
                     false,
                 );
                 return Ok(Some(Vec::new()));

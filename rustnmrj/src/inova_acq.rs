@@ -74,8 +74,9 @@ impl Job {
     pub fn start(
         address: Ipv4Addr,
         console: ConsoleFamily,
-        source: Source,
+        mut source: Source,
         folder: PathBuf,
+        recalled_parameters: Option<Arc<[u8]>>,
     ) -> Self {
         let (send, progress) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -106,6 +107,29 @@ impl Job {
                 log(format!("{family} log {}", path.display()));
                 let result = (|| {
                     crate::instrument::require_native_simulator(address)?;
+                    let source_procpar = match &mut source {
+                        Source::Experiment { procpar, .. } => Some(procpar),
+                        Source::DdsExperiment(experiment) => Some(&mut experiment.procpar),
+                        Source::Bundle(_) => None,
+                    };
+                    let _snapshot = if let (Some(procpar), Some(bytes)) =
+                        (source_procpar, recalled_parameters)
+                    {
+                        log(format!(
+                            "Using recalled VNMR parameters from {}",
+                            procpar.display()
+                        ));
+                        let mut snapshot = tempfile::Builder::new()
+                            .prefix("rustnmrj-current-")
+                            .tempfile()?;
+                        snapshot
+                            .write_all(&bytes)
+                            .context("Write recalled VNMR parameters for compilation")?;
+                        *procpar = snapshot.path().to_owned();
+                        Some(snapshot)
+                    } else {
+                        None
+                    };
                     let observe = |snapshot| {
                         let _ = send.send(Event::Status(snapshot));
                     };

@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -25,8 +26,41 @@ pub struct Dataset {
     pub directory: PathBuf,
     pub data_path: PathBuf,
     pub params: Parameters,
+    pub parameter_bytes: Option<std::sync::Arc<[u8]>>,
     pub metadata_error: Option<String>,
     pub header: Header,
+    pub(crate) data_identity: DataIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DataIdentity {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl DataIdentity {
+    fn from_file(file: &File) -> Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    pub(crate) fn verify(self, file: &File, path: &Path) -> Result<()> {
+        ensure!(
+            self == Self::from_file(file)?,
+            "VNMR data changed since opening {}. Reopen the experiment.",
+            path.display()
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -67,6 +101,7 @@ pub struct Parameters {
     strings: BTreeSet<String>,
     pulses: BTreeSet<String>,
     limits: BTreeMap<String, (f64, f64, Option<f64>, bool)>,
+    groups: BTreeMap<String, u8>,
 }
 
 fn i32_at(bytes: &[u8], offset: usize) -> i32 {
@@ -149,6 +184,7 @@ impl Dataset {
         };
         let mut file =
             File::open(&data_path).with_context(|| format!("Opening {}", data_path.display()))?;
+        let data_identity = DataIdentity::from_file(&file)?;
         let header = Header::read(&mut file)?;
         let parameter_root = if directory.file_name().is_some_and(|name| name == "datdir") {
             directory.parent().unwrap_or(&directory)
@@ -156,16 +192,24 @@ impl Dataset {
             &directory
         };
         let parameter_path = parameter_root.join("procpar");
-        let (params, metadata_error) = match Parameters::open(&parameter_path) {
-            Ok(params) => (params, None),
-            Err(error) => (Parameters::default(), Some(format!("{error:#}"))),
+        let metadata = Parameters::read_bytes(&parameter_path).and_then(|bytes| {
+            let params = Parameters::load_bytes(&bytes)
+                .with_context(|| format!("Reading {}", parameter_path.display()))?;
+            Ok((params, bytes))
+        });
+        let (params, parameter_bytes, metadata_error) = match metadata {
+            Ok((params, bytes)) => (params, Some(bytes.into()), None),
+            Err(error) => (Parameters::default(), None, Some(format!("{error:#}"))),
         };
+        data_identity.verify(&file, &data_path)?;
         Ok(Self {
             directory,
             data_path,
             params,
+            parameter_bytes,
             metadata_error,
             header,
+            data_identity,
         })
     }
 
@@ -173,6 +217,7 @@ impl Dataset {
         let info = &self.header;
         ensure!(index < info.trace_count(), "Trace number is out of range");
         let mut file = File::open(&self.data_path)?;
+        self.data_identity.verify(&file, &self.data_path)?;
         let block_offset = FILE_HEADER_BYTES + index / info.traces_per_block * info.block_bytes;
         file.seek(SeekFrom::Start(block_offset))?;
         let mut block = [0; BLOCK_HEADER_BYTES as usize];
@@ -197,6 +242,7 @@ impl Dataset {
         file.seek(SeekFrom::Start(trace_offset))?;
         let mut bytes = vec![0; info.trace_bytes as usize];
         file.read_exact(&mut bytes)?;
+        self.data_identity.verify(&file, &self.data_path)?;
         let mut values = bytes.chunks_exact(info.element_bytes as usize).map(|part| {
             match (info.element_bytes, status & FLOAT != 0) {
                 (4, true) => f32::from_be_bytes(part.try_into().unwrap()),
@@ -225,15 +271,18 @@ impl Dataset {
 
 impl Parameters {
     pub fn open(path: &Path) -> Result<Self> {
-        ensure!(
-            fs::metadata(path)
-                .with_context(|| format!("Opening {}", path.display()))?
-                .len()
-                <= 8 * 1024 * 1024,
-            "Parameter file is too large"
-        );
-        let text = fs::read(path)?;
+        let text = Self::read_bytes(path)?;
         Self::load_bytes(&text).with_context(|| format!("Reading {}", path.display()))
+    }
+
+    pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+        use std::io::Read;
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let file = fs::File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+        let mut text = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut text)?;
+        ensure!(text.len() as u64 <= LIMIT, "Parameter file is too large");
+        Ok(text)
     }
 
     pub(crate) fn load_bytes(text: &[u8]) -> Result<Self> {
@@ -250,6 +299,7 @@ impl Parameters {
         let mut strings = BTreeSet::new();
         let mut pulses = BTreeSet::new();
         let mut limits = BTreeMap::new();
+        let mut groups = BTreeMap::new();
         while let Some(name) = tokens.next()? {
             let (mut min, mut max, mut step, mut indexed) = (None, None, None, false);
             for index in 0..10 {
@@ -266,6 +316,11 @@ impl Parameters {
                     2 => max = value.parse::<f64>().ok(),
                     3 => min = value.parse::<f64>().ok(),
                     4 => step = value.parse::<f64>().ok(),
+                    5 => {
+                        if let Ok(group) = value.parse() {
+                            groups.insert(name.clone(), group);
+                        }
+                    }
                     7 => indexed = value.parse::<u32>().is_ok_and(|bits| bits & 8192 != 0),
                     _ => {}
                 }
@@ -297,6 +352,7 @@ impl Parameters {
             strings,
             pulses,
             limits,
+            groups,
         })
     }
 
@@ -376,6 +432,118 @@ impl Parameters {
             .iter()
             .map(|(name, values)| (name.as_str(), values.as_slice()))
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub(crate) fn group(&self, name: &str) -> Option<u8> {
+        self.groups.get(name).copied()
+    }
+
+    pub(crate) fn overlay_processing(&mut self, current: &Self) {
+        for name in current
+            .groups
+            .keys()
+            .filter(|name| current.group(name).is_some_and(processing_group))
+        {
+            self.values
+                .insert(name.clone(), current.values[name].clone());
+            self.groups.insert(name.clone(), current.groups[name]);
+            self.set_active(name, current.is_active(name));
+            self.strings.remove(name);
+            if current.is_string(name) {
+                self.strings.insert(name.clone());
+            }
+            self.pulses.remove(name);
+            if current.is_pulse(name) {
+                self.pulses.insert(name.clone());
+            }
+            self.limits.remove(name);
+            if let Some(limits) = current.limits.get(name) {
+                self.limits.insert(name.clone(), *limits);
+            }
+        }
+    }
+}
+
+pub(crate) fn processing_group(group: u8) -> bool {
+    matches!(group, 3 | 4)
+}
+
+pub(crate) fn overlay_archive_parameters(
+    base: &[u8],
+    overlay: &[u8],
+    accepts: impl Fn(u8) -> bool,
+) -> Result<Vec<u8>> {
+    fn decode(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => (text.into(), false),
+            Err(_) => (
+                bytes
+                    .iter()
+                    .copied()
+                    .map(char::from)
+                    .collect::<String>()
+                    .into(),
+                true,
+            ),
+        }
+    }
+    let (acquired, legacy_encoding) = decode(base);
+    let (current, _) = decode(overlay);
+    let mut acquired = acquired.into_owned();
+    let mut records = parameter_records(&current)?;
+    records.retain(|_, (group, _)| accepts(*group));
+    let mut replacements = parameter_records(&acquired)?
+        .into_iter()
+        .filter_map(|(name, (_, acquired))| {
+            let (_, current) = records.remove(&name)?;
+            Some((acquired, current))
+        })
+        .collect::<Vec<_>>();
+    replacements.sort_by_key(|(acquired, _)| acquired.start);
+    for (destination, source) in replacements.into_iter().rev() {
+        acquired.replace_range(destination, &current[source]);
+    }
+    for (_, source) in records.into_values() {
+        acquired.push('\n');
+        acquired.push_str(&current[source]);
+        acquired.push('\n');
+    }
+    if legacy_encoding
+        && acquired
+            .chars()
+            .all(|character| u32::from(character) <= 255)
+    {
+        Ok(acquired.chars().map(|character| character as u8).collect())
+    } else {
+        Ok(acquired.into_bytes())
+    }
+}
+
+fn parameter_records(text: &str) -> Result<BTreeMap<String, (u8, std::ops::Range<usize>)>> {
+    let mut tokens = Tokens::new(text);
+    let mut records = BTreeMap::new();
+    while let Some(name) = tokens.next()? {
+        let start = tokens.range.start;
+        let mut group = 0;
+        for index in 0..10 {
+            let value = tokens
+                .next()?
+                .with_context(|| format!("Incomplete procpar header for {name}"))?;
+            if index == 5 {
+                group = value.parse().unwrap_or_default();
+            }
+        }
+        for section in ["value", "enumeration"] {
+            for _ in 0..tokens.count(&name)? {
+                ensure!(tokens.next()?.is_some(), "Missing {section} for {name}");
+            }
+        }
+        records.insert(name, (group, start..tokens.range.end));
+    }
+    Ok(records)
 }
 
 pub(crate) fn apply_numeric_overrides(

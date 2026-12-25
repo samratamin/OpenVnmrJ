@@ -58,7 +58,9 @@ pub(crate) struct Save {
 
 pub(crate) struct Source {
     pub procpar: PathBuf,
-    pub fid: Option<PathBuf>,
+    pub parameter_bytes: Option<std::sync::Arc<[u8]>>,
+    pub fid: Option<(PathBuf, crate::fid::DataIdentity)>,
+    pub current: Option<(PathBuf, std::sync::Arc<[u8]>)>,
 }
 
 impl Dataset {
@@ -69,7 +71,9 @@ impl Dataset {
         );
         Ok(Source {
             procpar: self.directory.join("procpar"),
-            fid: Some(self.data_path.clone()),
+            parameter_bytes: self.parameter_bytes.clone(),
+            fid: Some((self.data_path.clone(), self.data_identity)),
+            current: None,
         })
     }
 }
@@ -101,10 +105,20 @@ impl Source {
                         && !source_directory.canonicalize()?.starts_with(&archive),
                     "Choose an archive outside the currently opened experiment"
                 );
-                if let Some(fid) = &self.fid {
+                if let Some((fid, _)) = &self.fid {
                     ensure!(
                         !fid.canonicalize()?.starts_with(&archive),
                         "Choose an archive outside the currently opened experiment"
+                    );
+                }
+                if let Some((current, _)) = &self.current {
+                    let directory = current
+                        .parent()
+                        .context("Missing recalled parameter directory")?;
+                    ensure!(
+                        !current.canonicalize()?.starts_with(&archive)
+                            && !directory.canonicalize()?.starts_with(&archive),
+                        "Choose an archive outside the currently recalled parameter set"
                     );
                 }
                 true
@@ -126,8 +140,14 @@ impl Source {
                 }
             }
         }
-        if let Some(fid) = &self.fid {
-            copy_file(fid, &staging_path.join("fid"))?;
+        if let Some((fid, identity)) = &self.fid {
+            let mut source = File::open(fid).with_context(|| format!("Open {}", fid.display()))?;
+            identity.verify(&source, fid)?;
+            let mut copy = File::create(staging_path.join("fid"))?;
+            io::copy(&mut source, &mut copy)?;
+            identity.verify(&source, fid)?;
+            copy.set_permissions(source.metadata()?.permissions())?;
+            copy.sync_all()?;
         }
         for name in kind
             .files()
@@ -135,25 +155,49 @@ impl Source {
             .copied()
             .filter(|name| matches!(*name, "text" | "log" | "sampling.sch"))
         {
-            let source = source_directory.join(name);
-            let alternate = source_directory.parent().map(|parent| parent.join(name));
-            let source =
-                if name == "text" && source_directory.ends_with("acqfil") && !source.is_file() {
-                    alternate.unwrap_or(source)
-                } else {
-                    source
-                };
+            let directory = if name == "text" {
+                self.current
+                    .as_ref()
+                    .and_then(|(path, _)| path.parent())
+                    .unwrap_or(source_directory)
+            } else {
+                source_directory
+            };
+            let source = directory.join(name);
+            let source = if name == "text" && directory.ends_with("acqfil") && !source.is_file() {
+                directory
+                    .parent()
+                    .map_or(source, |parent| parent.join(name))
+            } else {
+                source
+            };
             if source.is_file() && !(options.omit_log && name == "log") {
                 copy_file(&source, &staging_path.join(name))?;
             }
         }
-        let original =
-            fs::read(&self.procpar).with_context(|| format!("Read {}", self.procpar.display()))?;
+        let base_parameters = || {
+            self.parameter_bytes.as_ref().map_or_else(
+                || crate::fid::Parameters::read_bytes(&self.procpar),
+                |bytes| Ok(bytes.to_vec()),
+            )
+        };
+        let original = match (&self.current, kind) {
+            (Some((_, current)), Kind::Parameters) => current.to_vec(),
+            (Some((_, current)), Kind::Fid) => crate::fid::overlay_archive_parameters(
+                &base_parameters()?,
+                current,
+                crate::fid::processing_group,
+            )?,
+            (None, _) => base_parameters()?,
+        };
         let procpar =
             crate::fid::edit_archive_parameters(original, edits, active, kind == Kind::Fid)?;
         let mut file = File::create(staging_path.join("procpar"))?;
         file.write_all(&procpar)?;
         file.sync_all()?;
+        if let Some((fid, identity)) = &self.fid {
+            identity.verify(&File::open(fid)?, fid)?;
+        }
         File::open(staging_path)?.sync_all()?;
         publish(staging_path, &archive, exists)
             .with_context(|| format!("Publish VNMR data to {}", archive.display()))?;
@@ -187,6 +231,50 @@ pub(crate) fn destination(path: &Path, kind: Kind) -> Result<PathBuf> {
     Ok(parent.join(basename))
 }
 
+pub(crate) fn locate(current: Option<&Path>, path: &Path, kind: Kind) -> Result<Option<PathBuf>> {
+    let nearby = current
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|_| path.is_relative())
+        .map(|directory| directory.join(path));
+    let explicit = path
+        .extension()
+        .is_some_and(|ext| matches!(ext.to_str(), Some("fid" | "par" | "vfs" | "REC" | "rec")));
+    let extensions = match kind {
+        Kind::Fid => ["fid", "par", "vfs"],
+        Kind::Parameters => ["par", "fid", "vfs"],
+    };
+    for base in std::iter::once(path.to_owned()).chain(nearby) {
+        if base.try_exists()? {
+            return Ok(Some(base));
+        }
+        if explicit {
+            continue;
+        }
+        for extension in extensions {
+            let mut name = base.as_os_str().to_owned();
+            name.push(".");
+            name.push(extension);
+            let candidate = PathBuf::from(name);
+            if candidate.try_exists()? {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn requires_record_restore(path: &Path) -> Result<bool> {
+    fn special_path(path: &Path) -> bool {
+        path.ancestors().any(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|ext| matches!(ext.to_str(), Some("vfs" | "REC" | "rec")))
+        })
+    }
+    Ok(special_path(path) || special_path(&path.canonicalize()?))
+}
+
 pub(crate) fn read_values(
     current: Option<&Path>,
     arguments: &[Value],
@@ -211,29 +299,7 @@ pub(crate) fn read_values(
     let name = name.text()?;
     ensure!(!name.is_empty(), "Provide a VNMR parameter archive path");
     let path = Path::new(name);
-    let local_path = current
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .filter(|_| path.is_relative())
-        .map(|directory| directory.join(path));
-    let candidates = std::iter::once(path.to_path_buf())
-        .chain(local_path)
-        .flat_map(|path| {
-            let suffixed = ["par", "fid", "vfs"]
-                .into_iter()
-                .filter(|_| path.extension().is_none())
-                .map(|extension| path.with_extension(extension))
-                .collect::<Vec<_>>();
-            std::iter::once(path).chain(suffixed)
-        });
-    let mut archive = None;
-    for candidate in candidates {
-        if candidate.try_exists()? {
-            archive = Some(candidate);
-            break;
-        }
-    }
-    let Some(archive) = archive else {
+    let Some(archive) = locate(current, path, Kind::Parameters)? else {
         ensure!(noabort, "VNMR archive {} does not exist", path.display());
         return Ok(Vec::new());
     };
@@ -255,13 +321,10 @@ pub(crate) fn read_values(
         } else {
             1
         };
-        let Some(items) = params.values(key) else {
-            ensure!(noabort, "No {key} in {}", procpar.display());
+        let Some(value) = params.values(key).and_then(|items| items.get(index - 1)) else {
+            ensure!(noabort, "No {key}[{index}] in {}", procpar.display());
             return Ok(Vec::new());
         };
-        let value = items
-            .get(index - 1)
-            .with_context(|| format!("No {key}[{index}] in {}", procpar.display()))?;
         let value = if params.is_string(key) {
             Value::Text(value.clone())
         } else {
@@ -369,6 +432,29 @@ mod tests {
     }
 
     #[test]
+    fn retrieval_prefers_the_requested_kind_and_appends_to_nonarchive_suffixes() {
+        let root = tempfile::tempdir().unwrap();
+        let fid = root.path().join("sample.1.fid");
+        let par = root.path().join("sample.1.par");
+        fs::create_dir(&fid).unwrap();
+        fs::create_dir(&par).unwrap();
+        let base = root.path().join("sample.1");
+        assert_eq!(locate(None, &base, Kind::Fid).unwrap(), Some(fid.clone()));
+        assert_eq!(
+            locate(None, &base, Kind::Parameters).unwrap(),
+            Some(par.clone())
+        );
+        assert_eq!(
+            locate(None, &fid, Kind::Parameters).unwrap(),
+            Some(fid.clone())
+        );
+        assert_eq!(locate(None, &par, Kind::Fid).unwrap(), Some(par.clone()));
+        fs::remove_dir(&fid).unwrap();
+        assert_eq!(locate(None, &base, Kind::Fid).unwrap(), Some(par));
+        assert_eq!(locate(None, &fid, Kind::Parameters).unwrap(), None);
+    }
+
+    #[test]
     fn svf_round_trip_saves_the_fid_settings_and_associated_files() {
         let root = tempfile::tempdir().unwrap();
         let data = source(root.path());
@@ -427,7 +513,9 @@ mod tests {
         let data = source(root.path());
         let params = Source {
             procpar: data.directory.join("procpar"),
+            parameter_bytes: data.parameter_bytes.clone(),
             fid: None,
+            current: None,
         };
         let edits = BTreeMap::from([("nt".into(), Value::Real(32.0))]);
         let active = BTreeMap::from([("phase".into(), false)]);
@@ -450,7 +538,9 @@ mod tests {
         }
         let template = Source {
             procpar: saved.join("procpar"),
+            parameter_bytes: None,
             fid: None,
+            current: None,
         };
         let copy = template
             .save(

@@ -342,11 +342,12 @@ mod tests {
         let fid = dataset.trace(0).unwrap();
         let spectrum = fid::transform_with(&fid, Some(131_072), None).unwrap();
         let trace = LoadedTrace {
-            dataset,
+            dataset: dataset.into(),
             spectrum: Some(spectrum),
             fid,
             index: 0,
             new_archive: true,
+            transformed: false,
             notes: String::new(),
         };
         let axis = Axis::for_trace(&trace, Domain::Spectrum);

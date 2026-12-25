@@ -983,9 +983,10 @@ impl App {
             ],
         );
         if let Some(notes) = self
-            .loaded
+            .inova_template
             .as_ref()
-            .map(|data| &data.notes)
+            .map(|current| &current.notes)
+            .or_else(|| self.loaded.as_ref().map(|data| &data.notes))
             .filter(|notes| !notes.is_empty())
         {
             ui.add_space(5.0);

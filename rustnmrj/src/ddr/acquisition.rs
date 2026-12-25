@@ -1253,7 +1253,7 @@ pub(crate) fn run_dds_experiment(
         "Discovering {} on {interface} before generating controller records",
         family.label()
     ));
-    let mut monitor = Monitor::open(participant(0, interface)?)?;
+    let mut monitor = Monitor::open(participant(native_experiment_domain(), interface)?)?;
     let (master, status) = monitor.initial_status()?;
     let console_id = ready_console(&status, family)?;
     monitor.verify_master(master)?;
@@ -1315,6 +1315,14 @@ fn ready_console(status: &wire::ConsoleStatus, family: ConsoleFamily) -> Result<
         status.state
     );
     Ok(console_id)
+}
+
+fn native_experiment_domain() -> u16 {
+    #[cfg(test)]
+    if let Ok(domain) = std::env::var("RUSTNMRJ_TEST_DDS_DOMAIN") {
+        return domain.parse().expect("Invalid test DDS domain");
+    }
+    0
 }
 
 impl Acquisition<'_> {
@@ -2946,9 +2954,16 @@ mod tests {
             let (done, stop) = mpsc::channel();
             let (start_peer, wait_for_start) = mpsc::channel();
             let delayed_peer = profile.is_some() && fixture_name.contains("-host");
+            let isolated = native_experiment_domain();
+            let peer_domain = match (isolated, domain) {
+                (0, _) => domain,
+                (_, 0) => isolated,
+                (_, 117..=120) => isolated + (domain - 116),
+                _ => panic!("No isolated DDS domain assigned for scenario {domain}"),
+            };
             let peer = thread::spawn(move || {
                 wait_for_start.recv_timeout(scenario_timeout).unwrap();
-                let simulator = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
+                let simulator = participant(peer_domain, Ipv4Addr::LOCALHOST).unwrap();
                 let qos = reliable();
                 let listener = simulator.status_listener();
                 let pub_ = simulator.create_publisher(&qos).unwrap();
@@ -3284,7 +3299,10 @@ mod tests {
                     log: &log,
                     observe: &|_| {},
                 }
-                .run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family)
+                .run(
+                    participant(peer_domain, Ipv4Addr::LOCALHOST).unwrap(),
+                    family,
+                )
             } else if rust_psg {
                 use crate::inova::acquisition::{Event, Job, Source};
                 let (procpar, edited, decoupling): (&str, &[&str], Option<&str>) =
@@ -3342,6 +3360,19 @@ mod tests {
                 } else {
                     procpar
                 };
+                let (procpar, recalled) = if fixture_name == "400mr-cosy-five.par" {
+                    let original = fs::read(&procpar).unwrap();
+                    let changed = crate::fid::apply_numeric_overrides(
+                        original.clone(),
+                        &BTreeMap::from([("tpwr".into(), 1000.0)]),
+                    )
+                    .unwrap();
+                    let replacement = synthetic.path().join("changed-procpar");
+                    fs::write(&replacement, changed).unwrap();
+                    (replacement, Some(Arc::from(original)))
+                } else {
+                    (procpar, None)
+                };
                 let job = Job::start(
                     Ipv4Addr::LOCALHOST,
                     family,
@@ -3369,6 +3400,7 @@ mod tests {
                         },
                     }),
                     destination.path().into(),
+                    recalled,
                 );
                 loop {
                     match job.progress.recv_timeout(scenario_timeout).unwrap() {
@@ -3396,7 +3428,10 @@ mod tests {
                     log: &log,
                     observe: &|_| {},
                 }
-                .run(participant(domain, Ipv4Addr::LOCALHOST).unwrap(), family)
+                .run(
+                    participant(peer_domain, Ipv4Addr::LOCALHOST).unwrap(),
+                    family,
+                )
             };
             let _ = done.send(());
             let result = result.unwrap();

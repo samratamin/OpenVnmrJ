@@ -824,11 +824,12 @@ mod tests {
         let command = format!(
             "$phase=10 rtv('{0}','phase',2):$phase \
              rtv('{0}','noabort','missing'):$phase echo($phase) \
+             rtv('{0}','noabort','phase',3):$phase echo($phase) \
              rtv('{0}/missing.par','noabort','phase'):$phase echo($phase)",
             archive.display()
         );
         run(&command, &[], &mut host).unwrap();
-        assert_eq!(host.outputs, ["2", "2"]);
+        assert_eq!(host.outputs, ["2", "2", "2"]);
     }
 
     #[test]

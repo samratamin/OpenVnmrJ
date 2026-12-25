@@ -63,10 +63,19 @@ Use the usual spelling for the native commands currently available:
   changing the current experiment. Append a one-based index after a parameter
   name to read an array element. Use `rtv('path','noabort','name'):$value`
   to leave the return variable untouched when the archive or value is missing.
+- `rtp('path')` recalls parameters and experiment text while retaining the
+  opened FID. The optional `'nomenu'` leaves the current parameter page open.
+  `rt('path')` opens the FID when present and accepts parameter-only archives.
+  `RT` and `RTP` are accepted too. `svp` uses CURRENT, and `svf` combines the
+  acquired data and acquisition settings with CURRENT display and processing
+  settings. Regulated and VFS archives use their original restore procedures.
 - `df` displays the FID.
 - `ft` processes the selected trace. `wft` supports exponential
   and Gaussian weighting and reports weighting functions that are still
   missing. Both use saved FID point shifts, FID phase, and frequency shifts.
+  Transforms use the acquired sweep width and point count. A successful 1D
+  transform restores the acquired group to CURRENT while keeping the current
+  processing settings.
   `ft('dodc')` and `ft('nodc')` select the direct time-domain DC correction.
   Set `proc='lp'` to use the saved forward or backward linear prediction
   recipe. As in OpenVnmrJ, the transform uses the first saved value of arrayed LP parameters.

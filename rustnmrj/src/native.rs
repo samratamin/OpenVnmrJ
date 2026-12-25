@@ -18,10 +18,17 @@ pub enum Command {
     Go(Option<PathBuf>),
     Abort,
     Clear,
-    Retrieve(PathBuf),
+    Retrieve {
+        path: PathBuf,
+        kind: Kind,
+        show_parameters: bool,
+    },
     SaveArchive(Kind),
     Fid,
-    Fourier { weighted: bool, dc: Option<bool> },
+    Fourier {
+        weighted: bool,
+        dc: Option<bool>,
+    },
     Spectrum,
     Full,
     Contour,
@@ -33,7 +40,10 @@ pub enum Command {
     FitBaseline(Option<usize>),
     CancelBaseline,
     Query(String),
-    Set { parameter: String, value: f64 },
+    Set {
+        parameter: String,
+        value: f64,
+    },
 }
 
 pub fn parse(line: &str) -> Result<Command> {
@@ -72,23 +82,19 @@ pub fn parse(line: &str) -> Result<Command> {
                         .context("Use rotate(theta) in degrees")?,
                 ));
             }
-            if let Some(argument) = line.strip_prefix("rt(").and_then(|s| s.strip_suffix(')')) {
-                let argument = argument.trim();
-                let quote = argument
+            if let Some((name, argument)) = line.split_once('(')
+                && matches!(name, "rt" | "RT" | "rtp" | "RTP")
+                && let Some(argument) = argument.strip_suffix(')').map(str::trim)
+                && let Some(quote) = argument
                     .chars()
                     .next()
                     .filter(|ch| matches!(ch, '\'' | '"'))
-                    .context("Use rt('path') to retrieve a saved experiment")?;
-                let path = argument
+                && let Some(path) = argument
                     .strip_prefix(quote)
                     .and_then(|s| s.strip_suffix(quote))
-                    .context("The VNMR path needs opening and closing quotes")?;
-                ensure!(!path.is_empty(), "Enter an experiment path");
-                let mut path = PathBuf::from(path);
-                if !path.exists() && path.extension().is_none() {
-                    path.set_extension("fid");
-                }
-                return Ok(Command::Retrieve(path));
+                && !path.contains([quote, '\\'])
+            {
+                return retrieve(name, &[Value::Text(path.to_owned())]);
             }
             if let Some(parameter) = line.strip_suffix('?') {
                 let parameter = parameter.trim();
@@ -133,6 +139,24 @@ pub fn parse(line: &str) -> Result<Command> {
             );
         }
     }
+}
+
+pub(crate) fn retrieve(name: &str, arguments: &[Value]) -> Result<Command> {
+    let (path, show_parameters) = match arguments {
+        [path] => (path.text()?, true),
+        [path, Value::Text(flag)] if flag == "nomenu" => (path.text()?, false),
+        _ => bail!("Use {name}('path') or {name}('path','nomenu')"),
+    };
+    ensure!(!path.is_empty(), "Enter an experiment path");
+    Ok(Command::Retrieve {
+        path: PathBuf::from(path),
+        kind: if matches!(name, "rt" | "RT") {
+            Kind::Fid
+        } else {
+            Kind::Parameters
+        },
+        show_parameters,
+    })
 }
 
 pub(crate) fn drift(argument: &str) -> Result<Command> {
@@ -234,8 +258,21 @@ mod tests {
     fn parses_common_vnmr_spellings_without_shell_interpretation() {
         assert_eq!(
             parse("rt('/data/series (first).fid')").unwrap(),
-            Command::Retrieve("/data/series (first).fid".into())
+            Command::Retrieve {
+                path: "/data/series (first).fid".into(),
+                kind: Kind::Fid,
+                show_parameters: true,
+            }
         );
+        assert_eq!(
+            parse("RTP('pulse.1')").unwrap(),
+            Command::Retrieve {
+                path: "pulse.1".into(),
+                kind: Kind::Parameters,
+                show_parameters: true,
+            }
+        );
+        assert!(parse("rt('pulse.1','nomenu')").is_err()); // MAGICAL parses the whole call.
         assert_eq!(parse("sw?").unwrap(), Command::Query("sw".into()));
         assert_eq!(
             parse("rp = -30").unwrap(),
