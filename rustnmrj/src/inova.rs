@@ -17,6 +17,50 @@ const BROKER_PORT: u16 = 5000;
 const FRAME_SIZE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Alert {
+    done: i32,
+    event: i32,
+}
+
+impl Alert {
+    fn decode(frame: &[u8; FRAME_SIZE]) -> Option<Self> {
+        // phandler and monitor send CASE followed by the signed done and
+        // event codes in three big-endian words. The host heartbeat also
+        // uses CASE, but its acknowledgement is handled separately.
+        let done = i32_at(frame, 4);
+        (i32_at(frame, 0) == 2 && matches!(done, 7 | 8 | 13..=18 | 90)).then(|| Self {
+            done,
+            event: i32_at(frame, 8),
+        })
+    }
+
+    fn stops_acquisition(self) -> bool {
+        matches!(self.done, 7 | 8 | 15 | 16 | 18)
+    }
+}
+
+impl std::fmt::Display for Alert {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self.done {
+            7 => "halted",
+            8 | 18 => "stopped",
+            13 => "soft error",
+            14 => "warning",
+            15 => "hard error",
+            16 => "abort notice",
+            17 => "setup complete",
+            90 => "system ready",
+            _ => unreachable!(),
+        };
+        write!(
+            output,
+            "channel 1 {label} (done {}, event {})",
+            self.done, self.event
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Status {
     state: i16,
     transients: i32,
@@ -31,7 +75,18 @@ pub(crate) fn diagnose(
     console: crate::instrument::ConsoleFamily,
 ) -> Result<String> {
     let broker = SocketAddr::new(IpAddr::V4(address), BROKER_PORT);
-    let status = heartbeat(broker, Duration::from_secs(3))?;
+    let mut alerts = Vec::new();
+    let status = heartbeat(broker, Duration::from_secs(3), |alert| {
+        if alerts.len() < 32 {
+            alerts.push(alert);
+        }
+    });
+    let notices = alerts
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let status = status.with_context(|| format!("Console heartbeat at {broker}\n{notices}"))?;
     let mut report = format!(
         "{} TCP broker {broker}\nExperiment channel connected\nHeartbeat reply received",
         console.label()
@@ -41,6 +96,10 @@ pub(crate) fn diagnose(
             "\nAcquisition state {}\nCompleted transients {}\nFID {}\nLock level {}\nSpin reading {}\nTemperature reading {} (console units)",
             status.state, status.transients, status.fid, status.lock, status.spin, status.temperature,
         ));
+    }
+    if !notices.is_empty() {
+        report.push('\n');
+        report.push_str(&notices);
     }
     Ok(report)
 }
@@ -54,6 +113,7 @@ fn open(address: SocketAddr, timeout: Duration, stage: &str) -> Result<TcpStream
 }
 
 struct Channel {
+    broker: SocketAddr,
     input: TcpStream,
     output: TcpStream,
 }
@@ -78,13 +138,16 @@ impl Channel {
         Ok(frame)
     }
 
-    fn status(&mut self, timeout: Duration) -> Result<Status> {
+    fn status(&mut self, timeout: Duration, mut observe: impl FnMut(Alert)) -> Result<Status> {
         self.frame("15\n")?;
         let deadline = Instant::now() + timeout;
         loop {
             let frame = self.read_frame(deadline)?;
             if i32_at(&frame, 0) == 3 {
                 return Ok(Status::decode(&frame));
+            }
+            if let Some(alert) = Alert::decode(&frame) {
+                observe(alert);
             }
         }
     }
@@ -132,10 +195,18 @@ fn connect_channel(broker: SocketAddr, channel: u8, timeout: Duration) -> Result
         timeout,
         &format!("Console channel {channel} host-to-console stream"),
     )?;
-    Ok(Channel { input, output })
+    Ok(Channel {
+        broker,
+        input,
+        output,
+    })
 }
 
-fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
+fn heartbeat(
+    broker: SocketAddr,
+    timeout: Duration,
+    mut observe: impl FnMut(Alert),
+) -> Result<Option<Status>> {
     let mut channel = connect_channel(broker, 1, timeout)?;
     channel
         .frame("14\n2\n11")
@@ -149,7 +220,11 @@ fn heartbeat(broker: SocketAddr, timeout: Duration) -> Result<Option<Status>> {
         match i32_at(&frame, 0) {
             2 if i32_at(&frame, 4) == 11 => return Ok(status),
             3 => status = Some(Status::decode(&frame)),
-            _ => {}
+            _ => {
+                if let Some(alert) = Alert::decode(&frame) {
+                    observe(alert);
+                }
+            }
         }
     }
 }
@@ -258,7 +333,9 @@ mod tests {
             heartbeat[4..8].copy_from_slice(&11_i32.to_be_bytes());
             output.write_all(&heartbeat).unwrap();
         });
-        let status = heartbeat(address, Duration::from_secs(2)).unwrap().unwrap();
+        let status = heartbeat(address, Duration::from_secs(2), |_| {})
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (status.state, status.transients, status.temperature),
             (10, 8, 256)

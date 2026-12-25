@@ -479,10 +479,51 @@ fn run_at(
     spinner_limit: u16,
 ) -> Result<Response> {
     let mut channel = connect_channel(broker, 1, TIMEOUT)?;
+    let mut alerts = Vec::new();
+    let result = run_on_channel(
+        &mut channel,
+        request,
+        runtime,
+        experiment,
+        mas_port,
+        spinner_limit,
+        |alert| {
+            if alerts.len() < 32 {
+                alerts.push(alert);
+            }
+        },
+    );
+    if alerts.is_empty() {
+        return result;
+    }
+    let alerts = alerts
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    result
+        .map(|mut response| {
+            response.message.push('\n');
+            response.message.push_str(&alerts);
+            response
+        })
+        .map_err(|error| anyhow::anyhow!("{error:#}\nINOVA {broker}\n{alerts}"))
+}
+
+fn run_on_channel(
+    channel: &mut Channel,
+    request: Request,
+    runtime: &Path,
+    experiment: Option<&Parameters>,
+    mas_port: Option<&Path>,
+    spinner_limit: u16,
+    mut observe: impl FnMut(super::Alert),
+) -> Result<Response> {
+    let broker = channel.broker;
     // Establish ordering with the console monitor before requesting a snapshot.
     // Status updates are unsolicited too, so hold the latest counter we saw
     // before issuing the status request.
-    let before = baseline(&mut channel).context("Read INOVA hardware status")?;
+    let before = baseline(channel, &mut observe).context("Read INOVA hardware status")?;
     let mut response = Response {
         snapshot: before,
         fresh: true,
@@ -615,8 +656,15 @@ fn run_at(
                 response.values.push(Value::Real(1.0));
                 return Ok(response);
             }
-            let after = next_snapshot(&mut channel, start + TIMEOUT, Some(before.operations))
-                .context("INOVA did not acknowledge the hardware request. Read hardware before retrying.")?;
+            let after = next_snapshot(
+                channel,
+                start + TIMEOUT,
+                Some(before.operations),
+                &mut observe,
+            )
+            .context(
+                "INOVA did not acknowledge the hardware request. Read hardware before retrying.",
+            )?;
             for write in &writes {
                 let observed = after.value(write.readback);
                 ensure!(
@@ -641,7 +689,7 @@ fn run_at(
     Ok(response)
 }
 
-fn baseline(channel: &mut Channel) -> Result<Snapshot> {
+fn baseline(channel: &mut Channel, observe: &mut impl FnMut(super::Alert)) -> Result<Snapshot> {
     channel.frame("14\n2\n11")?;
     let deadline = Instant::now() + TIMEOUT;
     let mut operations = None;
@@ -652,14 +700,23 @@ fn baseline(channel: &mut Channel) -> Result<Snapshot> {
         match i32_at(&frame, 0) {
             2 if i32_at(&frame, 4) == 11 => break,
             3 => operations = Some(Snapshot::decode(&frame).operations),
-            _ => {}
+            _ => {
+                if let Some(alert) = super::Alert::decode(&frame) {
+                    observe(alert);
+                }
+            }
         }
     }
     channel.frame("15\n")?;
-    next_snapshot(channel, Instant::now() + TIMEOUT, operations)
+    next_snapshot(channel, Instant::now() + TIMEOUT, operations, observe)
 }
 
-fn next_snapshot(channel: &mut Channel, deadline: Instant, after: Option<u16>) -> Result<Snapshot> {
+fn next_snapshot(
+    channel: &mut Channel,
+    deadline: Instant,
+    after: Option<u16>,
+    observe: &mut impl FnMut(super::Alert),
+) -> Result<Snapshot> {
     loop {
         let frame = channel.read_frame(deadline)?;
         if i32_at(&frame, 0) == 3 {
@@ -669,6 +726,8 @@ fn next_snapshot(channel: &mut Channel, deadline: Instant, after: Option<u16>) -
             {
                 return Ok(snapshot);
             }
+        } else if let Some(alert) = super::Alert::decode(&frame) {
+            observe(alert);
         }
     }
 }
@@ -1016,6 +1075,12 @@ mod tests {
             input.set_read_timeout(Some(TIMEOUT)).unwrap();
 
             assert_eq!(message(&mut input), "14\n2\n11");
+            let mut warning = [0; FRAME_SIZE];
+            warning[0..4].copy_from_slice(&2_i32.to_be_bytes());
+            warning[4..8].copy_from_slice(&14_i32.to_be_bytes());
+            warning[8..12].copy_from_slice(&107_i32.to_be_bytes());
+            output.write_all(&warning[..5]).unwrap();
+            output.write_all(&warning[5..]).unwrap();
             output.write_all(&initial).unwrap();
             let mut echo = [0; FRAME_SIZE];
             echo[..4].copy_from_slice(&2_i32.to_be_bytes());
@@ -1024,6 +1089,8 @@ mod tests {
             for (expected, reply) in requests {
                 assert_eq!(message(&mut input), expected);
                 output.write_all(&initial).unwrap();
+                warning[8..12].copy_from_slice(&201_i32.to_be_bytes());
+                output.write_all(&warning).unwrap();
                 output.write_all(&reply[..50]).unwrap();
                 output.write_all(&reply[50..]).unwrap();
             }
@@ -1059,6 +1126,8 @@ mod tests {
         .unwrap();
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
         let result = run_at(address, request, &runtime, None, None, 0).unwrap();
+        assert!(result.message.contains("warning (done 14, event 107)"));
+        assert!(result.message.contains("warning (done 14, event 201)"));
         assert_eq!(result.snapshot.lock_state(), "Locked");
         assert!(result.snapshot.sample_detected());
         assert!(!result.snapshot.eject_air());

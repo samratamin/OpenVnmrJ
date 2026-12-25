@@ -487,13 +487,14 @@ impl Program {
         log(format!("Connecting to {family} broker {broker}"));
         let mut control = connect_channel(broker, 1, TIMEOUT)?;
         let status = control
-            .status(TIMEOUT)
+            .status(TIMEOUT, |alert| log(format!("{family} {alert}")))
             .context("Check the console state before go")?;
         ensure!(
             status.state == ACQ_IDLE,
             "{family} console is not idle (state {})",
             status.state
         );
+        let mut monitor = ControlMonitor::start(&mut control.input, family, log);
         log("Console reports idle".into());
         let mut receiver = connect_channel(broker, 2, TIMEOUT)?;
         let downloader = connect_channel(broker, 3, TIMEOUT)?;
@@ -536,7 +537,8 @@ impl Program {
                 ))?
                 .context("Missing INOVA A-code buffer count")?;
             ensure!(available > 0, "INOVA reports no free A-code buffers");
-            if cancel.load(Ordering::Acquire) {
+            monitor.drain(&mut control.input, family, log, observe);
+            if monitor.stop.is_some() || cancel.load(Ordering::Acquire) {
                 download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
                 return Ok(());
             }
@@ -551,6 +553,11 @@ impl Program {
             ));
             let zeros = vec![0; self.buffer_size];
             for block in &self.acodes {
+                monitor.drain(&mut control.input, family, log, observe);
+                if monitor.stop.is_some() {
+                    download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                    return Ok(());
+                }
                 if cancel.load(Ordering::Acquire) {
                     abort_console(&mut control, &mut abort_sent, log)?;
                     download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
@@ -567,6 +574,11 @@ impl Program {
                     .write_all(&zeros[..self.buffer_size - block.len()])
                     .context("Pad compiled INOVA A-code buffer")?;
             }
+            monitor.drain(&mut control.input, family, log, observe);
+            if monitor.stop.is_some() {
+                download.terminal(self.buffer_size, DOWNLOAD_ABORTED)?;
+                return Ok(());
+            }
             download.terminal(self.buffer_size, DOWNLOAD_COMPLETE)?;
             log(format!(
                 "Sent {} compiled A-code buffers; waiting for FIDs",
@@ -575,7 +587,13 @@ impl Program {
             Ok(())
         })();
         if let Err(error) = transfer {
-            if parser_sent {
+            if let Some((alert, _)) = monitor.stop {
+                if !parser_sent {
+                    return Err(error)
+                        .context(format!("{family} reported {alert} before parsing began"));
+                }
+                log(format!("{family} stopped the transfer: {error:#}"));
+            } else if parser_sent {
                 if let Err(abort_error) = abort_console(&mut control, &mut abort_sent, log) {
                     return Err(error).context(format!(
                         "INOVA transfer failed and abort could not be confirmed: {abort_error:#}"
@@ -584,29 +602,30 @@ impl Program {
                 return Err(error).context(
                     "INOVA transfer failed. Abort was sent; its acknowledgement was not received",
                 );
+            } else {
+                let _ = download.command("endExp none none 0 1 0");
+                return Err(error).context("Prepare the INOVA experiment");
             }
-            let _ = download.command("endExp none none 0 1 0");
-            return Err(error).context("Prepare the INOVA experiment");
         }
         if !parser_sent {
+            if let Some((alert, _)) = monitor.stop {
+                bail!("{family} reported {alert} before parsing began");
+            }
             download.command("endExp none none 0 1 0")?;
             return Ok(cancelled_before_start());
         }
 
         receiver.input.set_read_timeout(Some(RECEIVE_POLL))?;
-        let monitor = control.input.set_nonblocking(true).is_ok();
         let mut reader = AcquisitionInput {
             stream: &mut receiver.input,
             control: &mut control,
             cancel,
             abort_sent,
             abort_deadline: abort_sent.then(|| Instant::now() + ABORT_ACK_TIMEOUT),
+            monitor,
+            family,
             log,
             observe,
-            status_frames: monitor.then_some(StatusFrames {
-                bytes: [0; FRAME_SIZE],
-                filled: 0,
-            }),
         };
         let upload = upload::receive(
             BufReader::new(&mut reader),
@@ -622,20 +641,25 @@ impl Program {
         let (completed, message, failed) = match upload {
             Ok(upload) => {
                 let completed = upload.completed;
-                match upload.early_end {
-                    Some((16, _)) if reader.abort_sent => (
+                match (upload.early_end, reader.monitor.stop) {
+                    (Some((16, 16)), _) if reader.abort_sent => (
                         completed,
                         format!("{family} confirmed abort (16); saved {completed} complete FIDs"),
                         false,
                     ),
-                    Some((done, error)) => (
+                    (Some((done, error)), _) => (
                         completed,
                         format!(
-                            "INOVA stopped with done code {done}, error {error}; saved {completed} complete FIDs"
+                            "{family} stopped with done code {done}, error {error}; saved {completed} complete FIDs"
                         ),
                         true,
                     ),
-                    None => (
+                    (None, Some((alert, _))) => (
+                        completed,
+                        format!("{family} reported {alert}; saved {completed} complete FIDs"),
+                        true,
+                    ),
+                    (None, None) => (
                         completed,
                         format!("{family} acquisition complete; saved {completed} FIDs"),
                         false,
@@ -643,11 +667,17 @@ impl Program {
                 }
             }
             Err(error) => {
-                let abort = abort_console(reader.control, &mut reader.abort_sent, log);
-                let error = error.context(match abort {
-                    Ok(()) => "The INOVA data stream failed. Abort was sent; its acknowledgement was not received".into(),
-                    Err(error) => format!("The INOVA data stream failed and abort could not be sent: {error:#}"),
-                });
+                let error = if let Some((alert, _)) = reader.monitor.stop {
+                    error.context(format!(
+                        "{family} reported {alert}; no terminal FID status was received"
+                    ))
+                } else {
+                    let abort = abort_console(reader.control, &mut reader.abort_sent, log);
+                    error.context(match abort {
+                        Ok(()) => "The INOVA data stream failed. Abort was sent; its acknowledgement was not received".into(),
+                        Err(error) => format!("The INOVA data stream failed and abort could not be sent: {error:#}"),
+                    })
+                };
                 // The receiver writes full VNMR blocks in order. Discard an
                 // unfinished tail and recover the complete preceding blocks.
                 let length = fid
@@ -709,7 +739,7 @@ impl StatusFrames {
     fn drain(
         &mut self,
         stream: &mut TcpStream,
-        observe: &impl Fn(control::Snapshot),
+        mut observe: impl FnMut(&[u8; FRAME_SIZE]),
     ) -> io::Result<()> {
         // Limit work here so unsolicited status can never starve FID reads.
         for _ in 0..16 {
@@ -718,9 +748,7 @@ impl StatusFrames {
                 Ok(count) => {
                     self.filled += count;
                     if self.filled == FRAME_SIZE {
-                        if i32_at(&self.bytes, 0) == 3 {
-                            observe(control::Snapshot::decode(&self.bytes));
-                        }
+                        observe(&self.bytes);
                         self.filled = 0;
                     }
                 }
@@ -739,28 +767,76 @@ struct AcquisitionInput<'a, F, S> {
     cancel: &'a AtomicBool,
     abort_sent: bool,
     abort_deadline: Option<Instant>,
+    monitor: ControlMonitor,
+    family: &'a str,
     log: &'a F,
     observe: &'a S,
-    status_frames: Option<StatusFrames>,
+}
+
+struct ControlMonitor {
+    frames: Option<StatusFrames>,
+    stop: Option<(super::Alert, Instant)>,
+}
+
+impl ControlMonitor {
+    fn start(stream: &mut TcpStream, family: &str, log: &impl Fn(String)) -> Self {
+        let frames = match stream.set_nonblocking(true) {
+            Ok(()) => Some(StatusFrames {
+                bytes: [0; FRAME_SIZE],
+                filled: 0,
+            }),
+            Err(error) => {
+                log(format!(
+                    "{family} channel 1 monitoring could not start: {error}"
+                ));
+                None
+            }
+        };
+        Self { frames, stop: None }
+    }
+
+    fn drain(
+        &mut self,
+        stream: &mut TcpStream,
+        family: &str,
+        log: &impl Fn(String),
+        observe: &impl Fn(control::Snapshot),
+    ) {
+        if let Some(frames) = &mut self.frames
+            && let Err(error) = frames.drain(stream, |frame| {
+                if i32_at(frame, 0) == 3 {
+                    observe(control::Snapshot::decode(frame));
+                } else if let Some(alert) = super::Alert::decode(frame) {
+                    log(format!("{family} {alert}"));
+                    if alert.stops_acquisition() && self.stop.is_none() {
+                        self.stop = Some((alert, Instant::now() + ABORT_ACK_TIMEOUT));
+                    }
+                }
+            })
+        {
+            self.frames = None;
+            log(format!(
+                "{family} channel 1 closed during acquisition: {error}"
+            ));
+        }
+    }
 }
 
 impl<F: Fn(String), S: Fn(control::Snapshot)> AcquisitionInput<'_, F, S> {
     fn drain_status(&mut self) {
-        if let Some(frames) = &mut self.status_frames
-            && let Err(error) = frames.drain(&mut self.control.input, self.observe)
-        {
-            self.status_frames = None;
-            (self.log)(format!(
-                "INOVA status stream closed during FID upload: {error}"
-            ));
-        }
+        self.monitor
+            .drain(&mut self.control.input, self.family, self.log, self.observe);
     }
 }
 
 impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.cancel.load(Ordering::Acquire) && !self.abort_sent {
+            self.drain_status();
+            if self.cancel.load(Ordering::Acquire)
+                && !self.abort_sent
+                && self.monitor.stop.is_none()
+            {
                 abort_console(self.control, &mut self.abort_sent, self.log)
                     .map_err(io::Error::other)?;
                 self.abort_deadline = Some(Instant::now() + ABORT_ACK_TIMEOUT);
@@ -774,7 +850,16 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S
                     "The INOVA abort acknowledgement did not arrive",
                 ));
             }
-            self.drain_status();
+            if self
+                .monitor
+                .stop
+                .is_some_and(|(_, limit)| Instant::now() >= limit)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The console stopped without a terminal FID status",
+                ));
+            }
             match self.stream.read(bytes) {
                 Err(error)
                     if matches!(
@@ -1199,13 +1284,27 @@ mod tests {
         Complete,
         Abort,
         Interrupted,
+        DownloadError,
+        FirmwareError,
+        FirmwareErrorWithoutTerminal,
         Busy,
         Reject,
+    }
+
+    fn send_alert(stream: &mut TcpStream, done: i32, event: i32) {
+        stream.set_nodelay(true).unwrap();
+        let mut message = [0; FRAME_SIZE];
+        for (index, value) in [2, done, event].into_iter().enumerate() {
+            message[index * 4..(index + 1) * 4].copy_from_slice(&value.to_be_bytes());
+        }
+        stream.write_all(&message[..7]).unwrap();
+        stream.write_all(&message[7..]).unwrap();
     }
 
     fn simulate(broker: TcpListener, scenario: Scenario, after_first: mpsc::Sender<()>) {
         let (mut exp_in, mut exp_out) = Ports::new().accept(&broker, 1);
         assert_eq!(text(&fixed::<512>(&mut exp_in)), "15\n");
+        send_alert(&mut exp_out, 14, 107);
         let mut status = [0; 512];
         status[..4].copy_from_slice(&3_i32.to_be_bytes());
         let state = if scenario == Scenario::Busy {
@@ -1272,6 +1371,16 @@ mod tests {
             text(&fixed::<512>(&mut exp_in)),
             format!("3\nPARSE_ACODE {label}, 2, 1, 0;")
         );
+        if scenario == Scenario::DownloadError {
+            send_alert(&mut exp_out, 15, 201);
+            after_first.send(()).unwrap();
+            let terminal = fixed::<12>(&mut down_in);
+            assert_eq!(&terminal[..4], &ACODE_STATUS.to_be_bytes());
+            assert_eq!(&terminal[4..8], &DOWNLOAD_ABORTED.to_be_bytes());
+            send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 201, 0]);
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
+            return;
+        }
         assert_eq!(fixed::<12>(&mut down_in), FIRST_CODE);
         assert_eq!(fixed::<12>(&mut down_in), SECOND_CODE);
         let terminal = fixed::<12>(&mut down_in);
@@ -1283,8 +1392,23 @@ mod tests {
         if scenario == Scenario::Abort {
             after_first.send(()).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
+            send_alert(&mut exp_out, 16, 16);
+            send_alert(&mut exp_out, 90, 0);
             send_end_status(&mut fid_out, [2, 0, 8, 8, 4, 8, 0, 0, 0, 14, 104, 0]);
             send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 0]);
+        } else if matches!(
+            scenario,
+            Scenario::FirmwareError | Scenario::FirmwareErrorWithoutTerminal
+        ) {
+            send_alert(&mut exp_out, 14, 303);
+            send_alert(&mut exp_out, 15, 201);
+            send_alert(&mut exp_out, 90, 0);
+            if scenario == Scenario::FirmwareError {
+                send_end_status(&mut fid_out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 201, 0]);
+            } else {
+                fid_out.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(exp_in.read(&mut [0]).unwrap(), 0);
         } else if scenario == Scenario::Interrupted {
             fid_out.write_all(b"UPLINK").unwrap();
             for word in [2, 0, 8, 8, 4, 8, 0, 0, 0, 11, 0, 0_u32] {
@@ -1294,6 +1418,8 @@ mod tests {
             fid_out.shutdown(std::net::Shutdown::Write).unwrap();
             assert_eq!(text(&fixed::<512>(&mut exp_in)), "4\n");
         } else {
+            send_alert(&mut exp_out, 13, 201);
+            send_alert(&mut exp_out, 14, 201);
             send_fid(&mut fid_out, 2, 11, [9, 8, 7, -6]);
         }
     }
@@ -1306,30 +1432,51 @@ mod tests {
         let address = broker.local_addr().unwrap();
         let (first_tx, first_rx) = mpsc::channel();
         let simulator = thread::spawn(move || simulate(broker, scenario, first_tx));
+        let first_rx = std::sync::Mutex::new(first_rx);
         let cancel = AtomicBool::new(false);
         let cancellation = &cancel;
         let warnings = std::sync::Mutex::new(Vec::new());
+        let notices = std::sync::Mutex::new(Vec::new());
         let log = |line: String| {
+            if scenario == Scenario::DownloadError && line.contains("requested PARSE_ACODE") {
+                first_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
             if let Some(code) = line.strip_prefix("INOVA warning ") {
                 warnings.lock().unwrap().push(code.parse::<u32>().unwrap());
+            }
+            if line.contains("channel 1 ") {
+                notices.lock().unwrap().push(line);
             }
         };
         let result = thread::scope(|scope| {
             let run = scope
                 .spawn(|| program.run(address, destination.path(), cancellation, &log, &|_| {}));
             if scenario == Scenario::Abort {
-                first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+                first_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap();
                 cancel.store(true, Ordering::Release);
             }
             run.join().unwrap()
         });
         simulator.join().unwrap();
+        let notices = notices.into_inner().unwrap().join("\n");
+        assert!(notices.contains("warning (done 14, event 107)"));
         assert_eq!(
             warnings.into_inner().unwrap(),
             match scenario {
                 Scenario::Abort => &[103, 104][..],
-                Scenario::Complete | Scenario::Interrupted => &[103],
-                Scenario::Busy | Scenario::Reject => &[],
+                Scenario::Complete
+                | Scenario::Interrupted
+                | Scenario::FirmwareError
+                | Scenario::FirmwareErrorWithoutTerminal => &[103],
+                Scenario::Busy | Scenario::Reject | Scenario::DownloadError => &[],
             }
         );
         match scenario {
@@ -1351,6 +1498,14 @@ mod tests {
                 assert_eq!(trace.points[0].re, -6.0);
                 if scenario == Scenario::Complete {
                     assert_eq!(dataset.trace(1).unwrap().points[0].re, 9.0);
+                    assert!(
+                        notices.contains("soft error (done 13, event 201)"),
+                        "{notices}"
+                    );
+                    assert!(
+                        notices.contains("warning (done 14, event 201)"),
+                        "{notices}"
+                    );
                 }
             }
             Scenario::Interrupted => {
@@ -1367,6 +1522,40 @@ mod tests {
                     32 + 28 + 8
                 );
             }
+            Scenario::FirmwareError | Scenario::FirmwareErrorWithoutTerminal => {
+                let result = result.unwrap();
+                assert!(result.failed);
+                assert!(
+                    notices.contains("warning (done 14, event 303)"),
+                    "{notices}"
+                );
+                assert!(
+                    notices.contains("hard error (done 15, event 201)"),
+                    "{notices}"
+                );
+                assert!(
+                    notices.contains("system ready (done 90, event 0)"),
+                    "{notices}"
+                );
+                assert!(
+                    result
+                        .message
+                        .contains(if scenario == Scenario::FirmwareError {
+                            "done code 15, error 201"
+                        } else {
+                            "no terminal FID status was received"
+                        })
+                );
+                let dataset = Dataset::open(&result.archive.unwrap()).unwrap();
+                assert_eq!(dataset.header.trace_count(), 1);
+                assert_eq!(dataset.trace(0).unwrap().points[0].re, -6.0);
+            }
+            Scenario::DownloadError => {
+                let result = result.unwrap();
+                assert!(result.failed);
+                assert!(result.message.contains("done code 15, error 201"));
+                assert!(result.archive.is_none());
+            }
             Scenario::Busy | Scenario::Reject => {
                 let error = format!("{:#}", result.err().unwrap());
                 assert!(error.contains(if scenario == Scenario::Busy {
@@ -1382,6 +1571,13 @@ mod tests {
     #[test]
     fn go_sends_the_psg_buffers_and_saves_the_returned_fids() {
         run_scenario(Scenario::Complete);
+    }
+
+    #[test]
+    fn firmware_alerts_preserve_data_and_do_not_substitute_for_terminal_fid_status() {
+        run_scenario(Scenario::FirmwareError);
+        run_scenario(Scenario::FirmwareErrorWithoutTerminal);
+        run_scenario(Scenario::DownloadError);
     }
 
     #[test]
