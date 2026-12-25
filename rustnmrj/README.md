@@ -369,6 +369,9 @@ in the new acquisition's parameter copy.
   decoupling or inversion modes, proton homonuclear decoupling, and
   constant-time balancing after acquisition. The proton TPPM and SPINAL
   reference captures use the corrected width-array index from the Hahn-echo oracle.
+  `hh2dhdec` uses the original proton-detected States-TPPI phase cycling,
+  optional FSLG, PMLG, SAM, TPPM, or SPINAL homonuclear evolution, and the
+  saved Z-filter and acquisition decoupling settings.
   `wdumbo1d` and `wdumbot1d` use the original nested 64-step RF phase
   loop and raw receiver windows, including the two tilt pulses in
   `wdumbot1d`.

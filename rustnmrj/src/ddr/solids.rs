@@ -40,6 +40,8 @@ mod diagnostics;
 mod exsy;
 #[path = "solids/hetcor.rs"]
 mod hetcor;
+#[path = "solids/hh2dhdec.rs"]
+mod hh2dhdec;
 #[path = "solids/homoecho.rs"]
 mod homoecho;
 #[path = "solids/lgcp.rs"]
@@ -100,8 +102,8 @@ pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
             .is_some()
 }
 
-pub(super) fn proton_homoecho(params: &Parameters) -> bool {
-    params.text("seqfil") == Some("ssecho1dhdec")
+pub(super) fn proton_homodecoupling(params: &Parameters) -> bool {
+    matches!(params.text("seqfil"), Some("ssecho1dhdec" | "hh2dhdec"))
         && params.text("tn") == Some("H1")
         && params.text("dn") == Some("C13")
 }
@@ -451,6 +453,7 @@ pub(super) struct Onepul {
     shaped_jmas: Option<pboxpulse::Jmas>,
     seac7: Option<seac7::Seac7>,
     tancpxhdec: Option<tancpxhdec::HeteronuclearDecoupling>,
+    proton_correlation: Option<hh2dhdec::ProtonCorrelation>,
     rotational_resonance: Option<pboxpulse::RotationalResonance>,
     moist: Option<moist::Moist>,
     rfdr: Option<rfdr::Rfdr>,
@@ -592,6 +595,7 @@ pub(super) struct IndirectAssets {
     pisema: Option<Arc<pisema::Settings>>,
     shaped_jmas: Option<Arc<pboxpulse::JmasSettings>>,
     tancpxhdec: Option<Arc<tancpxhdec::Settings>>,
+    proton_correlation: Option<Arc<hh2dhdec::Settings>>,
 }
 
 impl IndirectAssets {
@@ -614,6 +618,9 @@ impl IndirectAssets {
                     )
                 })
                 .map(|name| pisema::Settings::read(params, name).map(Arc::new))
+                .transpose()?,
+            proton_correlation: (params.text("seqfil") == Some("hh2dhdec"))
+                .then(|| hh2dhdec::Settings::read(params).map(Arc::new))
                 .transpose()?,
             tancpxhdec: (params.text("seqfil") == Some("tancpxhdec"))
                 .then(|| tancpxhdec::Settings::read(params, maximum).map(Arc::new))
@@ -681,6 +688,7 @@ impl Onepul {
             pisema: pisema_settings,
             shaped_jmas: jmas_settings,
             tancpxhdec: hdec_settings,
+            proton_correlation: hh_settings,
         } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
@@ -698,7 +706,7 @@ impl Onepul {
                         .is_some())
                 && params.text("dn") == Some("H1")
                 || inverse_trapdor(params)
-                || proton_homoecho(params))
+                || proton_homodecoupling(params))
                 && params.text("homo") == Some("n")
                 && matches!(params.text("dm"), Some("n" | "nnn"))
                 && (!params.is_active("rof3") || sequence == Some("qcpmgsh1d")),
@@ -778,7 +786,7 @@ impl Onepul {
         }
         let decoupling = if sequence == Some("rotorsynctest") {
             AcquisitionDecoupling::Cpm(cpm::Cpm::Off)
-        } else if homoecho.is_some() {
+        } else if homoecho.is_some() || hh_settings.is_some() {
             qmas::decoupling_on(params, "X")?
         } else if quadrupolar_sequence
             || cpmg_sequence
@@ -858,6 +866,7 @@ impl Onepul {
         let (observe_power, observe_width) = if presto_name.is_some()
             || lg_fm.is_some()
             || homoecho.is_some()
+            || hh_settings.is_some()
             || shaped_two.is_some()
         {
             (0, 0.0)
@@ -1111,10 +1120,18 @@ impl Onepul {
         let mut pisema = None;
         let mut shaped_jmas = None;
         let mut tancpxhdec = None;
+        let mut proton_correlation = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(settings) = hdec_settings {
+            if let Some(settings) = hh_settings {
+                let experiment =
+                    hh2dhdec::ProtonCorrelation::new(settings, evolution, increment, quadrature);
+                let (active, inactive) = experiment.duty_times();
+                tx += active;
+                off += inactive;
+                proton_correlation = Some(experiment);
+            } else if let Some(settings) = hdec_settings {
                 let experiment = tancpxhdec::HeteronuclearDecoupling::new(
                     settings, evolution, maximum, increment, quadrature,
                 );
@@ -1465,6 +1482,7 @@ impl Onepul {
             shaped_jmas,
             seac7,
             tancpxhdec,
+            proton_correlation,
             rotational_resonance,
             moist,
             rfdr,
@@ -1531,6 +1549,10 @@ impl Onepul {
             + self.observe_width
             + self.transfer.as_ref().map_or(0, transfers::Transfer::ticks)
             + self.seac7.as_ref().map_or(0, seac7::Seac7::ticks)
+            + self
+                .proton_correlation
+                .as_ref()
+                .map_or(0, hh2dhdec::ProtonCorrelation::ticks)
             + self
                 .tancpxhdec
                 .as_ref()
@@ -1695,6 +1717,9 @@ impl Onepul {
             records.extend(experiment.pattern(self, node));
         }
         if node == "rf1" {
+            if let Some(experiment) = &self.proton_correlation {
+                records.extend(experiment.pattern());
+            }
             if let Some(repeat) = &self.repeated_sweep {
                 records.push(repeat.pattern(self));
             }
@@ -1843,6 +1868,9 @@ impl Onepul {
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
+        if let Some(experiment) = &self.proton_correlation {
+            return experiment.acquisition_id();
+        }
         if let Some(experiment) = &self.tancpxhdec {
             return experiment.acquisition_id(self);
         }
@@ -1930,6 +1958,7 @@ impl Onepul {
                 && self.shaped_jmas.is_none()
                 && self.seac7.is_none()
                 && self.tancpxhdec.is_none()
+                && self.proton_correlation.is_none()
                 && self.rotational_resonance.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
@@ -1996,6 +2025,11 @@ impl Onepul {
         if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let Some(experiment) = &self.proton_correlation {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(experiment) = &self.gradient {
             experiment.emit(self, &mut fifo, node, receive)?;

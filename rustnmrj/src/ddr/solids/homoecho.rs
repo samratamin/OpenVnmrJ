@@ -161,6 +161,16 @@ impl HomoProgram {
         );
     }
 
+    pub(super) fn finish_observe(&self, fifo: &mut Fifo, id: u32, duration: u64) {
+        decoupling::stop_on_channel(
+            fifo,
+            id,
+            self.state_ticks,
+            duration,
+            [0x0803_f03f, 0x0800_f000, AMP_OBSERVE],
+        );
+    }
+
     fn ticks(&self) -> u64 {
         u64::from(self.state_ticks) * u64::from(self.states)
     }
