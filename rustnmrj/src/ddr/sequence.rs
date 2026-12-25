@@ -900,13 +900,8 @@ impl Sequence {
                 }
             }
             Self::SolidIndirect(plan, fslg) => {
-                let sweeps = self
-                    .is_quadrupolar(params)
-                    .then(|| solids::QuadrupolarSweeps::read(params))
-                    .transpose()?;
                 let maximum = plan.delay(plan.increments - 1);
-                let lg_programs = solids::lg_programs(params, maximum)?;
-                let recoupling = solids::recoupling_programs(params)?;
+                let assets = solids::IndirectAssets::read(params, maximum, fslg.clone())?;
                 for index in 0..plan.increments {
                     let evolution = plan.delay(index);
                     for phase in 1..=plan.phases {
@@ -916,10 +911,7 @@ impl Sequence {
                             maximum,
                             index,
                             phase == 2,
-                            fslg.clone(),
-                            sweeps.clone(),
-                            lg_programs.clone(),
-                            recoupling.clone(),
+                            assets.clone(),
                         )?;
                         elements.push(Element {
                             events: Vec::new(),

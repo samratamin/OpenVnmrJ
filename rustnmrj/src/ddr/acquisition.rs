@@ -122,6 +122,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-sc14inad2d.par", 6),
     ("400mr-spc5inad2d.par", 6),
     ("400mr-tancp2dspc5.par", 6),
+    ("400mr-super2d.par", 6),
+    ("400mr-super2d-offset.par", 6),
     ("400mr-tancpxblew.par", 1),
     ("400mr-tancpxdumbo.par", 1),
     ("400mr-tancpxpmlg.par", 1),

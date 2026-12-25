@@ -521,15 +521,17 @@ fn same_gate_class(first: &AcquisitionDecoupling, second: &AcquisitionDecoupling
     )
 }
 
-fn read_mixing(
+pub(super) fn read_mixing(
     params: &Parameters,
     value: impl Fn(&str, f64, f64) -> Result<f64>,
     seconds: impl Fn(&str, f64, f64) -> Result<f64>,
 ) -> Result<AcquisitionDecoupling> {
-    let mode = params.text("Hmixseq").context("Missing J-MAS Hmixseq")?;
+    let mode = params
+        .text("Hmixseq")
+        .context("Missing Solidspack Hmixseq")?;
     ensure!(
         matches!(mode, "tppm" | "spinal"),
-        "J-MAS mixing needs TPPM or SPINAL"
+        "Solidspack mixing needs TPPM or SPINAL"
     );
     let power = value(&format!("aHmix{mode}"), 0.0, 4095.0)?;
     if power == 0.0 {

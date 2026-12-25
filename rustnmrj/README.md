@@ -293,6 +293,8 @@ in the new acquisition's parameter copy.
   use the saved pulse amplitudes, offsets, repeat counts, and rotor timing
   for double-quantum recoupling. `tancp2dspc5` uses the same SPC5 pulse block
   after cross-polarization.
+  `super2d` uses the saved SUPER waveform during F1 and its rotor-delay
+  table and TOSS4 train during readout.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

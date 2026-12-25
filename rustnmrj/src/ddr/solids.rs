@@ -39,7 +39,7 @@ mod hetcor;
 #[path = "solids/lgcp.rs"]
 mod lgcp;
 pub(super) use hetcor::Fslg;
-pub(super) use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
+use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
 #[path = "solids/inad.rs"]
 mod inad;
 #[path = "solids/inversion.rs"]
@@ -48,7 +48,7 @@ mod inversion;
 mod multipulse;
 #[path = "solids/qmas.rs"]
 mod qmas;
-pub(super) use qmas::Sweeps as QuadrupolarSweeps;
+use qmas::Sweeps as QuadrupolarSweeps;
 pub(super) fn inverse_trapdor(params: &Parameters) -> bool {
     params.text("seqfil") == Some("trapdor1d")
         && params.text("tn") == Some("H1")
@@ -80,12 +80,14 @@ mod saturation;
 mod toss;
 #[path = "solids/toss5.rs"]
 mod toss5;
-pub(super) use recoupling::{Programs as RecouplingPrograms, programs as recoupling_programs};
+use recoupling::{Programs as RecouplingPrograms, programs as recoupling_programs};
+#[path = "solids/super2d.rs"]
+mod super2d;
 #[path = "solids/transfers.rs"]
 mod transfers;
 
 pub(super) fn is_carbon_transfer(name: &str) -> bool {
-    transfers::NAMES.contains(&name) || recoupling::NAMES.contains(&name)
+    transfers::NAMES.contains(&name) || recoupling::NAMES.contains(&name) || name == "super2d"
 }
 
 #[path = "solids/wise.rs"]
@@ -239,6 +241,12 @@ pub(super) const PARAMETERS: &[&str] = &[
     "pwXspc5",
     "qXspc5",
     "ofXspc5",
+    "aXsuper",
+    "pwXsuper",
+    "qXsuper",
+    "ofXsuper",
+    "t1Xsuper",
+    "t2Xsuper",
     "ipap",
     "aHmixspinal",
     "pwHmixspinal",
@@ -321,6 +329,7 @@ pub(super) struct Onepul {
     gradient: Option<gradients::Experiment>,
     transfer: Option<transfers::Transfer>,
     recoupling: Option<recoupling::Recoupling>,
+    super2d: Option<super2d::Super>,
 }
 
 enum AcquisitionDecoupling {
@@ -448,6 +457,33 @@ fn echo_table(fifo: &mut Fifo, index: u32, echo: &Echo) {
     table(fifo, index, echo.phases);
 }
 
+#[derive(Clone, Default)]
+pub(super) struct IndirectAssets {
+    fslg: Option<Arc<Fslg>>,
+    sweeps: Option<Arc<QuadrupolarSweeps>>,
+    lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
+    recoupling_programs: Option<Arc<RecouplingPrograms>>,
+    super2d: Option<Arc<super2d::Settings>>,
+}
+
+impl IndirectAssets {
+    pub fn read(params: &Parameters, maximum: f64, fslg: Option<Arc<Fslg>>) -> Result<Self> {
+        Ok(Self {
+            fslg,
+            sweeps: params
+                .text("seqfil")
+                .filter(|name| is_quadrupolar(name))
+                .map(|_| QuadrupolarSweeps::read(params))
+                .transpose()?,
+            lg_programs: lg_programs(params, maximum)?,
+            recoupling_programs: recoupling_programs(params)?,
+            super2d: (params.text("seqfil") == Some("super2d"))
+                .then(|| super2d::Settings::read(params).map(Arc::new))
+                .transpose()?,
+        })
+    }
+}
+
 impl Onepul {
     pub fn read(params: &Parameters) -> Result<Self> {
         let sweeps = params
@@ -455,7 +491,15 @@ impl Onepul {
             .filter(|name| is_quadrupolar(name))
             .map(|_| QuadrupolarSweeps::read(params))
             .transpose()?;
-        Self::read_for_scan(params, None, None, None, sweeps, None, None)
+        Self::read_for_scan(
+            params,
+            None,
+            None,
+            IndirectAssets {
+                sweeps,
+                ..IndirectAssets::default()
+            },
+        )
     }
 
     pub fn read_indirect(
@@ -464,35 +508,33 @@ impl Onepul {
         maximum: f64,
         increment: u32,
         quadrature: bool,
-        fslg: Option<Arc<Fslg>>,
-        sweeps: Option<Arc<QuadrupolarSweeps>>,
-        lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
-        recoupling_programs: Option<Arc<RecouplingPrograms>>,
+        assets: IndirectAssets,
     ) -> Result<Self> {
         Self::read_for_scan(
             params,
             Some((evolution, maximum, increment, quadrature)),
             None,
-            fslg,
-            sweeps,
-            lg_programs,
-            recoupling_programs,
+            assets,
         )
     }
 
     pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay), None, None, None, None)
+        Self::read_for_scan(params, None, Some(delay), IndirectAssets::default())
     }
 
     fn read_for_scan(
         params: &Parameters,
         indirect: Option<(f64, f64, u32, bool)>,
         relaxation: Option<f64>,
-        fslg: Option<Arc<Fslg>>,
-        sweeps: Option<Arc<QuadrupolarSweeps>>,
-        lg_programs: Option<Arc<[LgOffsetPattern; 2]>>,
-        recoupling_programs: Option<Arc<RecouplingPrograms>>,
+        assets: IndirectAssets,
     ) -> Result<Self> {
+        let IndirectAssets {
+            fslg,
+            sweeps,
+            lg_programs,
+            recoupling_programs,
+            super2d: super_settings,
+        } = assets;
         let sequence = params.text("seqfil");
         let quadrupolar_sequence = sequence.is_some_and(is_quadrupolar);
         let cpmg_sequence = matches!(sequence, Some("qcpmg1d" | "cpcpmg1d" | "tancpechocpmg1d"));
@@ -544,6 +586,7 @@ impl Onepul {
             || gradient_name.is_some()
             || transfer_name.is_some()
             || uses_recoupling
+            || super_settings.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -557,6 +600,7 @@ impl Onepul {
         };
         let cross_polarization = transfer_name.is_some()
             || uses_recoupling
+            || super_settings.is_some()
             || sequence.and_then(multipulse::method).is_some()
             || matches!(
                 sequence,
@@ -756,10 +800,16 @@ impl Onepul {
         let mut lg_evolution = None;
         let mut transfer = None;
         let mut recoupling = None;
+        let mut super2d = None;
         if let Some((evolution, maximum, increment, quadrature)) =
             indirect.filter(|_| !quadrupolar_sequence)
         {
-            if let Some(programs) = recoupling_programs {
+            if let Some(settings) = super_settings {
+                let experiment = super2d::Super::new(settings, evolution, quadrature);
+                let active = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
+                tx += experiment.duty_time(maximum, active);
+                super2d = Some(experiment);
+            } else if let Some(programs) = recoupling_programs {
                 let decoupled = !matches!(&decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off));
                 let (program, active, inactive) = recoupling::Recoupling::read(
                     params, programs, evolution, maximum, quadrature, increment, decoupled,
@@ -1063,6 +1113,7 @@ impl Onepul {
             gradient,
             transfer,
             recoupling,
+            super2d,
         })
     }
 
@@ -1107,6 +1158,7 @@ impl Onepul {
                 .recoupling
                 .as_ref()
                 .map_or(0, recoupling::Recoupling::ticks)
+            + self.super2d.as_ref().map_or(0, super2d::Super::ticks)
             + self.lg_tilt.unwrap_or(0)
             + self
                 .gradient
@@ -1239,6 +1291,15 @@ impl Onepul {
         {
             records.push(ramp.record(self.contact_pattern_id()));
         }
+        if let Some(super2d) = &self.super2d {
+            let base = self.contact_pattern_id()
+                + u32::from(
+                    self.contact
+                        .as_ref()
+                        .is_some_and(|contact| contact.ramp.is_some()),
+                );
+            super2d.patterns(node, base, records);
+        }
         if node == "rf1"
             && let Some(recoupling) = &self.recoupling
         {
@@ -1284,6 +1345,9 @@ impl Onepul {
         });
         let first =
             1 + u32::from(ramp || saturation || matches!(self.spin, Some(spin::Spin::Lock { .. })));
+        if let Some(super2d) = &self.super2d {
+            return super2d.acquisition_id(first);
+        }
         if let Some(recoupling) = &self.recoupling {
             return recoupling.decoupler_pattern_id(first);
         }
@@ -1307,7 +1371,8 @@ impl Onepul {
                 && self.lg_evolution.is_none()
                 && self.gradient.is_none()
                 && self.transfer.is_none()
-                && self.recoupling.is_none(),
+                && self.recoupling.is_none()
+                && self.super2d.is_none(),
             "This 400-MR solids sequence requires --inspect-mr-site"
         );
 
@@ -1470,7 +1535,9 @@ impl Onepul {
             return Ok(fifo.code);
         }
         if let Some(contact) = &self.contact {
-            if let Some(recoupling) = &self.recoupling {
+            if let Some(super2d) = &self.super2d {
+                super2d.emit(self, contact, &mut fifo, node, receive)?;
+            } else if let Some(recoupling) = &self.recoupling {
                 recoupling.emit(self, contact, &mut fifo, node);
                 match node {
                     "rf1" => self.observe_acquire(&mut fifo),

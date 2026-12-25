@@ -279,3 +279,6 @@ capacity reply and requires the host to retry the query before download.
   RF1 tangent ramp, and a descending RF2 linear ramp from custom C.
 - `400mr-hostvdelay.par` compares variable delays in 400-MR ticks and
   microseconds, with a table-driven and a fixed real-time register.
+- The two SUPER cases compare the native time-synchronous F1 waveform,
+  rotor-delay table and TOSS4 train with and without a saved transmitter
+  offset. Each case acquires six States FIDs.
