@@ -290,3 +290,5 @@ capacity reply and requires the host to retry the query before download.
 - The aluminum-27 DIPSHIFT fixtures compare DFS, R12 or offset SR4
   evolution, and the transition to programmed or CW acquisition
   decoupling over six FIDs.
+- The XX and XmX fixtures compare the raw 5 MHz sampling windows,
+  receiver recovery, pulse phase, and all six hardware loop records.

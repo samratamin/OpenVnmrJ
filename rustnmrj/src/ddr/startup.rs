@@ -804,6 +804,7 @@ fn tuning(mhz: f64) -> Result<[u32; TUNING_WORDS]> {
 pub(super) struct Receiver {
     pub acquire: u64,
     pub alfa: u64,
+    recovery: u64,
     sample_rate: f64,
     sw1: f64,
     sw2: f64,
@@ -843,7 +844,10 @@ impl Receiver {
                 && params.text("interp").is_none_or(|value| value == "n")
                 && params.text("expargs").is_none_or(str::is_empty)
                 && site.text("clr_at_blksize").is_none_or(|value| value == "n")
-                && !params.is_active("rof3"),
+                && (!params.is_active("rof3")
+                    || params
+                        .text("seqfil")
+                        .is_some_and(super::solid_windows::supports)),
             "Unsupported custom 400-MR DDR filtering or receiver timing setup"
         );
         let sweep = bounded(params, "sw", 1_000.0, 50_000.0)?;
@@ -911,6 +915,15 @@ impl Receiver {
         Ok(Self {
             acquire: delay_ticks(at),
             alfa: delay_ticks(alfa),
+            recovery: if params
+                .text("seqfil")
+                .is_some_and(super::solid_windows::supports)
+            {
+                let scale = if params.is_pulse("rof3") { 1e-6 } else { 1.0 };
+                delay_ticks(bounded(params, "rof3", 0.05e-6 / scale, 5e-6 / scale)? * scale)
+            } else {
+                160
+            },
             sample_rate,
             sw1,
             sw2,
@@ -982,9 +995,10 @@ impl Receiver {
             .extend([NEXTSCANDDR, 9, index, 0, 0x42, MIN_DELAY as u32]);
         fifo.code.extend(double(self.sample_offset));
         fifo.code.extend(double(self.phase_step));
-        fifo.pending
-            .extend([0x0804_7000, DURATION | (160 - 4), 0x0800_9009]);
-        fifo.delay(delay - 160);
+        fifo.pending.push(0x0804_7000);
+        fifo.delay(self.recovery.saturating_sub(MIN_DELAY));
+        fifo.pending.push(0x0800_9009);
+        fifo.delay(delay.saturating_sub(self.recovery));
     }
 
     pub fn explicit_segment(&self, fifo: &mut Fifo, ticks: u64, first: bool) {

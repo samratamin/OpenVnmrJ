@@ -303,6 +303,8 @@ in the new acquisition's parameter copy.
   of programmed decoupling in PRESTO2.
   `dipshftr12dfs` and `dipshftsr4dfs` use the saved DFS excitation,
   R12 or SR4 F1 waveform, and spin echo before sampling.
+  `xx` and `xmx` use the saved receiver recovery and windowed
+  sampling settings with the native hardware loop.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

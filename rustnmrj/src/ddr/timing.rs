@@ -16,6 +16,8 @@ mod native;
 mod pattern;
 #[path = "sequence.rs"]
 mod sequence;
+#[path = "solid_windows.rs"]
+mod solid_windows;
 #[path = "solids.rs"]
 mod solids;
 #[path = "startup.rs"]
@@ -2040,6 +2042,27 @@ mod tests {
             )
             .err()
             .expect("unsafe DIPSHIFT setting must fail before download");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn rejects_400mr_windowed_receiver_and_rf_timing_errors() {
+        let globals = fixture("global");
+        for (name, value, diagnostic) in [
+            ("rof3", 0.4, "matching rof3 and r3 recovery"),
+            ("pwXxx", 0.000011, "timings do not fit"),
+            ("npaXxx", 9.0, "even raw sample count"),
+        ] {
+            let error = Program::from_mr_site(
+                &fixture("400mr-xx.par/procpar"),
+                &fixture(""),
+                &globals,
+                &BTreeMap::from([(name.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("unsafe windowed acquisition must fail before download");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
         }
     }

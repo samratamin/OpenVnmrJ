@@ -38,6 +38,7 @@ mod wet;
 use wet::Wet4;
 
 pub(super) enum Sequence {
+    Windowed(super::solid_windows::Windowed),
     S2pul,
     Cosy(Cosy),
     Gdqc(Gdqc),
@@ -595,6 +596,9 @@ impl Sequence {
             {
                 Ok(Self::Onepul)
             }
+            Some(name) if super::solid_windows::supports(name) => Ok(Self::Windowed(
+                super::solid_windows::Windowed::read(params, name)?,
+            )),
             Some(name) if solids::is_carbon_transfer(name) => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
@@ -787,6 +791,7 @@ impl Sequence {
 
     pub fn allows_parameter(&self, name: &str) -> bool {
         name == "seqfil"
+            || matches!(self, Self::Windowed(_)) && super::solid_windows::PARAMETERS.contains(&name)
             || self.is_solid() && solids::PARAMETERS.contains(&name)
             || matches!(self, Self::SolidIndirect(..))
                 && solids::QUADRUPOLAR_PARAMETERS.contains(&name)
@@ -886,6 +891,7 @@ impl Sequence {
                     }
                 }
             }
+            Self::Windowed(window) => elements.push(window.element()),
             Self::Onepul => {
                 let solid = Onepul::read(params)?;
                 elements.push(Element {
