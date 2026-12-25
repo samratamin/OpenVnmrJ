@@ -694,7 +694,7 @@ With `spintype='liquids'` in the site globals, `eject`, `insert`, and
 `sethw('eject','xoff')` send the original firmware operations. Sample changes
 require an idle console and zero measured and target spin. An insertion can
 take ten seconds as the firmware lowers eject air and seats the sample. The
-workstation waits for the reported eject-air state. `readhw('eject','sample')`
+workstation waits for the reported eject-air state. `readhw('eject','sampledetected')`
 reports the eject air and physical sample sensor separately.
 
 ### INOVA live console controls
