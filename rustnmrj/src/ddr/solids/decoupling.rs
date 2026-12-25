@@ -112,8 +112,23 @@ impl Decoupler {
     }
 
     pub(super) fn start(&self, fifo: &mut Fifo, id: u32, scans: u32) {
+        self.begin(fifo, id, scans, 0x0802_8028);
+    }
+
+    pub(super) fn observe_window(&self, fifo: &mut Fifo, id: u32, scans: u32, ticks: u64) {
+        self.begin(fifo, id, scans, 0x0802_9029);
+        stop_on_channel(
+            fifo,
+            id,
+            self.state,
+            ticks,
+            [0x0803_f03f, 0x0800_f000, 0x0802_9029],
+        );
+    }
+
+    fn begin(&self, fifo: &mut Fifo, id: u32, scans: u32, unblank: u32) {
         fifo.pending
-            .extend([0x0802_8028, 0x0800_6006, 0x1c00_0000 | self.power]);
+            .extend([unblank, 0x0800_6006, 0x1c00_0000 | self.power]);
         start_program(
             fifo,
             id,
@@ -163,14 +178,30 @@ pub(super) fn start_program(
 }
 
 pub(super) fn stop_program(fifo: &mut Fifo, id: u32, state: u32, ticks: u64) {
+    stop_on_channel(
+        fifo,
+        id,
+        state,
+        ticks,
+        [0x0803_e03e, 0x0800_e000, 0x0802_8028],
+    );
+}
+
+fn stop_on_channel(
+    fifo: &mut Fifo,
+    id: u32,
+    state: u32,
+    ticks: u64,
+    [latch, idle, unblank]: [u32; 3],
+) {
     if ticks == 0 {
         fifo.code.extend([DECPROGOFF, 0, 3, 0, 0, 1, 0]);
     } else {
-        fifo.pending.extend([0x0803_e03e, 0x0400_0000 | state]);
+        fifo.pending.extend([latch, 0x0400_0000 | state]);
         fifo.flush();
         fifo.code
             .extend([DECPROGOFF, id, 2, (ticks >> 32) as u32, ticks as u32, 1, 0]);
     }
     fifo.pending
-        .extend([0x0800_e000, 0x1800_ffff, 0x0800_6000, 0x0802_8028]);
+        .extend([idle, 0x1800_ffff, 0x0800_6000, unblank]);
 }

@@ -240,3 +240,9 @@ capacity reply and requires the host to retry the query before download.
 - `400mr-hostxgate.par` verifies the master external trigger count, the
   other controllers' FIFO hold and resume, and acquisition and abort.
   The fixture exercises the original rounding of a fractional trigger count.
+- `400mr-wiselgcp2d.par`, `400mr-wiselgcp2d-spinal.par`,
+  `400mr-wiselgcp2d-cw.par`, and `400mr-wiselgcp2d-off.par` cover a saved
+  six-FID States experiment with RF1 TPPM, SPINAL, CW, and off settings.
+  The cases compare both CP waveform channels, the zero first evolution
+  delay, and the optional proton tilt. They also exercise 2D processing
+  and abort with the first complete FID preserved.

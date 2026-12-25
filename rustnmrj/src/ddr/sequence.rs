@@ -583,7 +583,7 @@ impl Sequence {
                 Indirect::read_quadrupolar(params, solids::whole_echo(name))?,
                 None,
             )),
-            Some("exsy2d" | "wisetancp2d" | "cpinad2d") => {
+            Some("exsy2d" | "wisetancp2d" | "wiselgcp2d" | "cpinad2d") => {
                 Ok(Self::SolidIndirect(Indirect::saved(params, true)?, None))
             }
             Some("hetcortancp2d" | "hetcorlgcp2d") => Ok(Self::SolidIndirect(

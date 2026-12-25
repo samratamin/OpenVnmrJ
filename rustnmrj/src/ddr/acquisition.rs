@@ -109,6 +109,10 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-wiselgcp2d.par", 6),
+    ("400mr-wiselgcp2d-spinal.par", 6),
+    ("400mr-wiselgcp2d-cw.par", 6),
+    ("400mr-wiselgcp2d-off.par", 6),
     ("400mr-lgcp.par", 1),
     ("400mr-lgcp-zero-tilt.par", 1),
     ("400mr-rotorsynctest.par", 1),
@@ -2114,6 +2118,10 @@ mod tests {
                         .unwrap()
                         .contains("Compiled 400-MR s2pul")
                 );
+            }
+            if fixture_name == "400mr-wiselgcp2d.par" {
+                assert_eq!(dataset.params.number("d2acqret"), Some(0.000185));
+                assert_eq!(dataset.params.number("d2dwret"), Some(0.000083));
             }
             if fixture_name == "400mr-exsy-spinal.par" {
                 assert_eq!(dataset.params.number("d2acqret"), Some(0.000889));

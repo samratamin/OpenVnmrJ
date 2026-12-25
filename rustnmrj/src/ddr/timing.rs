@@ -1246,6 +1246,13 @@ mod tests {
             ),
             ("400mr-qcpmg1d.par", "aXcpmg", 4096.0, "aXcpmg=4096"),
             ("400mr-lgcp.par", "pwHtilt", 101.0, "solids pwHtilt"),
+            ("400mr-wiselgcp2d.par", "aXtppm", 4096.0, "WISE aXtppm"),
+            (
+                "400mr-wiselgcp2d.par",
+                "d1",
+                0.01,
+                "above the original 10% limit",
+            ),
             (
                 "400mr-rotorsynctest.par",
                 "periods",

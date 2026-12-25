@@ -267,7 +267,9 @@ in the new acquisition's parameter copy.
   TPPM or SPINAL during F1 evolution and acquisition, and optional
   proton irradiation during mixing. `wisetancp2d` supports proton
   wideline evolution, States phase pairing, the saved proton mixing delay
-  and carbon CP readout with TPPM or SPINAL. `tancpxt1` uses the two
+  and carbon CP readout with TPPM or SPINAL. `wiselgcp2d` adds the saved
+  carbon decoupling during F1 and the proton tilt before the offset contact.
+  `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct
   carbon and proton CP inversion recovery respectively. `satrec1d` uses

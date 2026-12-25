@@ -196,6 +196,12 @@ pub(super) const PARAMETERS: &[&str] = &[
     "aHmix",
     "tXmix",
     "tHmix",
+    "aXtppm",
+    "pwXtppm",
+    "phXtppm",
+    "aXspinal",
+    "pwXspinal",
+    "phXspinal",
     "srate",
     "nHrr",
     "tlock",
@@ -464,6 +470,7 @@ impl Onepul {
                     | "lgcp"
                     | "tancpxhahnecho"
                     | "wisetancp2d"
+                    | "wiselgcp2d"
                     | "hetcortancp2d"
                     | "hetcorlgcp2d"
                     | "cpinad2d"
@@ -669,15 +676,36 @@ impl Onepul {
                     inad::Inad::read(params, evolution, maximum, increment, quadrature)?;
                 tx += rf_window;
                 inad = Some(experiment);
-            } else if sequence == Some("wisetancp2d") {
+            } else if matches!(sequence, Some("wisetancp2d" | "wiselgcp2d")) {
                 let mixing = seconds("tHmix", 0.0, 600.0)?;
                 tx += 2.0 * seconds("pwH90", 0.05e-6, 100e-6)?;
-                // Check each scan with its own RF-off interval.
-                off += evolution + mixing;
+                off += mixing;
+                let lg = if sequence == Some("wiselgcp2d") {
+                    let tilt = seconds("pwHtilt", 0.0, 100e-6)?;
+                    ensure!(
+                        tilt == 0.0 || tilt >= 0.05e-6,
+                        "400-MR wiselgcp2d tilt must reach four ticks"
+                    );
+                    let decoupling = wise::ObserveDecoupling::read(params)?;
+                    tx += tilt;
+                    if decoupling.active() {
+                        tx += maximum;
+                    } else {
+                        off += evolution;
+                    }
+                    Some(wise::LeeGoldburg {
+                        tilt: delay_ticks(tilt),
+                        decoupling,
+                    })
+                } else {
+                    off += evolution;
+                    None
+                };
                 wise = Some(wise::Wise {
                     evolution: delay_ticks(evolution),
                     mixing: delay_ticks(mixing),
                     quadrature,
+                    lg,
                 });
             } else {
                 let mixing = seconds("tXmix", 0.0, 600.0)?;
@@ -929,7 +957,10 @@ impl Onepul {
                 .as_ref()
                 .zip(self.contact.as_ref())
                 .map_or(0, |(wise, contact)| {
-                    2 * contact.proton_width + wise.evolution + wise.mixing
+                    2 * contact.proton_width
+                        + wise.evolution
+                        + wise.mixing
+                        + wise.lg.as_ref().map_or(0, |lg| lg.tilt)
                 })
             + self
                 .relaxation
@@ -980,6 +1011,9 @@ impl Onepul {
     }
 
     pub fn preparation_patterns(&self, node: &str, records: &mut Vec<Record>) {
+        if node == "rf1" {
+            records.extend(self.wise.as_ref().and_then(wise::Wise::pattern));
+        }
         if node == "rf1"
             && let Some(quadrupolar) = &self.quadrupolar
         {
@@ -1017,7 +1051,9 @@ impl Onepul {
     }
 
     fn contact_pattern_id(&self) -> u32 {
-        if self.hetcor.is_some() { 2 } else { 1 }
+        1 + u32::from(
+            self.hetcor.is_some() || self.wise.as_ref().is_some_and(wise::Wise::has_program),
+        )
     }
 
     fn decoupler_pattern_id(&self) -> u32 {
@@ -1029,7 +1065,11 @@ impl Onepul {
             matches!(inversion.preparation, inversion::Preparation::Saturation(_))
         });
         1 + u32::from(ramp || saturation || matches!(self.spin, Some(spin::Spin::Lock { .. })))
-            + u32::from(self.hetcor.is_some() || self.inad.is_some())
+            + u32::from(
+                self.hetcor.is_some()
+                    || self.inad.is_some()
+                    || self.wise.as_ref().is_some_and(wise::Wise::has_program),
+            )
     }
 
     pub fn instructions(&self, node: &str, reference: &[u32]) -> Result<Vec<u32>> {
@@ -1197,7 +1237,7 @@ impl Onepul {
                 self.finish_contact(&mut fifo, node, contact, hetcor.contact_tables(), receive)?;
             } else if let Some(wise) = &self.wise {
                 wise.prepare(self, &mut fifo, node, contact);
-                self.finish_contact(&mut fifo, node, contact, [3, 4], receive)?;
+                self.finish_contact(&mut fifo, node, contact, wise.contact_tables(), receive)?;
             } else {
                 self.emit_contact(&mut fifo, node, contact, receive)?;
             }
