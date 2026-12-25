@@ -103,6 +103,21 @@ impl Program {
             bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
         }
+        if params.text("seqfil") == Some("trapdorycpx") {
+            // The stock sequence sets these before copying acquisition parameters
+            // to PROCESSED. The archive must identify the channels actually used.
+            for (name, channel) in [
+                ("frHX", "dec"),
+                ("toHX", "obs"),
+                ("chHtppm", "dec"),
+                ("chHspinal", "dec"),
+            ] {
+                if params.text(name) != Some(channel) {
+                    bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
+                }
+            }
+            params = Parameters::load_bytes(&bytes)?;
+        }
         let sequence = Sequence::open(&params, runtime)?;
         Ok(PreparedExperiment {
             bytes,
@@ -253,6 +268,9 @@ impl Program {
         if sequence.checks_cosy_thermal_load() {
             super::power::check_cosy(&params, &site_globals, &startup, scan, &elements, &patterns)?;
         }
+        if matches!(sequence, Sequence::Trapdor(_)) {
+            super::power::check_trapdor(&params, &site_globals, &startup, scan, &elements)?;
+        }
         if sequence.allows_custom_adc() && params.is_active("rof3") {
             ensure!(
                 elements.iter().all(Element::uses_adc_windows),
@@ -283,7 +301,8 @@ impl Program {
         );
         let mut controllers = BTreeMap::new();
         let mut used = 0;
-        for node in CONTROLLERS {
+        let third_rf = (startup.channels.len() == 3).then_some("rf3");
+        for node in CONTROLLERS.into_iter().chain(third_rf) {
             let mut records = vec![low_core.clone(), startup.initialize(node, scan, count)?];
             if let Some(index) = rf_channel(node) {
                 records.append(&mut waveforms[index]);
@@ -316,6 +335,14 @@ impl Program {
                     || element.uses_decoupler()
                 {
                     active |= 4;
+                }
+                if element
+                    .solid
+                    .as_ref()
+                    .and_then(Onepul::trapdor_power)
+                    .is_some()
+                {
+                    active |= 8;
                 }
                 let words = scan_words(
                     &startup,
@@ -436,6 +463,7 @@ fn scan_words(
     let rf = match node {
         "rf1" => Some((&startup.channels[0], 0x0802_9000)),
         "rf2" => Some((&startup.channels[1], 0x0802_8000)),
+        "rf3" => Some((&startup.channels[2], 0x0802_8000)),
         _ => None,
     };
     if node != "lock1" {
@@ -501,8 +529,21 @@ fn scan_words(
         }
         fifo.flush();
     }
-    fifo.code
-        .extend([ENDOFSCAN, 0, scan.nt, scan.block(), 0, 0x206, 2, active, 0]);
+    fifo.code.extend([
+        ENDOFSCAN,
+        0,
+        scan.nt,
+        scan.block(),
+        0,
+        if startup.channels.len() == 3 {
+            0x20e
+        } else {
+            0x206
+        },
+        2,
+        active,
+        0,
+    ]);
     if number < count {
         fifo.code.push(NEXTCODESET);
     } else {
@@ -531,6 +572,7 @@ fn rf_channel(node: &str) -> Option<usize> {
     match node {
         "rf1" => Some(0),
         "rf2" => Some(1),
+        "rf3" => Some(2),
         _ => None,
     }
 }
@@ -549,7 +591,11 @@ fn scan_events(
     } else {
         0x0802_9000
     };
-    let rf_gates = [[0x0803_9039, observe_post], [0x0803_8038, 0x0802_8000]];
+    let rf_gates = [
+        [0x0803_9039, observe_post],
+        [0x0803_8038, 0x0802_8000],
+        [0x0803_8038, 0x0802_8000],
+    ];
     let mut compiler = Timeline {
         startup,
         node,
@@ -589,7 +635,7 @@ struct Timeline<'a> {
     startup: &'a Startup,
     node: &'a str,
     channel: Option<usize>,
-    rf_gates: [[u32; 2]; 2],
+    rf_gates: [[u32; 2]; 3],
     scans: u32,
     number: u32,
     sampled: bool,

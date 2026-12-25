@@ -15,6 +15,10 @@ pub(in super::super) struct Decoupler {
 }
 
 impl Decoupler {
+    pub(super) fn power_word(&self) -> u32 {
+        self.power
+    }
+
     pub(super) fn read(params: &Parameters, suffix: &str) -> Result<Self> {
         let scheme = format!("{suffix}seq");
         let mode = params

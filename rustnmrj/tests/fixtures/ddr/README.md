@@ -56,6 +56,18 @@ The compatibility test for the legacy bundle inspection command uses
   simulator. The compiler tests also reject missing WET shapes and RF1
   heat that exceeds the site limit within a pulse, across scans or
   across FIDs before opening the transfer.
+- `400mr-rf3-passive.par` and `400mr-rf3-trapdorycpx-*.par` were compiled
+  using stock NVPSG and the synthetic site in `sites/400mr-rf3`. The site
+  uses three VARDDS transmitters, one DDR, and explicit logical mapping `123`.
+  The passive startup uses H1, C13 and N15. The solid-state capture uses
+  C13 on RF1, H1 on RF2 and N15 on RF3 from the 400-MHz nucleus table.
+  The two-element continuous-decoupling capture arrays RF3 fine power
+  through a 240 µs gate, followed by the saved 300 µs recovery. Single-FID
+  captures use TPPM, SPINAL or a disabled proton decoupler. Tests compare
+  all seven controller streams, including startup routing and waveform
+  records, and exercise completion, abort and controller discovery. The
+  site is an offline fixture. Physical RF and probe qualification require
+  the instrument's site configuration and calibration.
 - `400mr-hostecho.par`, `400mr-hostshape.par`, and `400mr-hostloop.par`
   come from the source in `psglib` and applicable waveform in `shapelib`.
   The loop fixture covers scalar C declarations, a branch, and repeated

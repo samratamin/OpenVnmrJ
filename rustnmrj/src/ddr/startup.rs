@@ -33,11 +33,12 @@ pub(super) struct Startup {
     pub points: u32,
     pub receiver: Receiver,
     pub pad: u64,
-    pub channels: [Rf; 2],
+    pub channels: Vec<Rf>,
+    pub(super) system: Parameters,
     lock: [u32; 8],
     vt: [u32; 5],
     vt_wait: Option<u32>,
-    tune: [u32; 7],
+    tune: [u32; 4],
     lock_interlock: u32,
     probe_interlock: u32,
     gain: u32,
@@ -61,20 +62,69 @@ impl Startup {
             .with_context(|| format!("Read the 400-MR conpar at {}", conpar.display()))?;
 
         let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
+        let trapdor = params.text("seqfil") == Some("trapdorycpx");
+        let mapping = (params.text("tn"), params.text("dn"));
+        let third = rf == Some(3.0)
+            && console_id == ConsoleId::Mr
+            && params.text("rfchannel") == Some("123")
+            && ((params.text("seqfil") == Some("s2pul") && mapping == (Some("H1"), Some("C13")))
+                || (trapdor && mapping == (Some("C13"), Some("H1"))))
+            && params.text("dn2") == Some("N15")
+            && params
+                .text("dm2")
+                .is_some_and(|flags| flags.bytes().all(|flag| flag == b'n'));
         let display_setting = |number: Option<f64>| {
             number.map_or_else(|| "missing or invalid".into(), |value| value.to_string())
         };
         ensure!(
-            rf == Some(2.0) && receivers == Some(1.0),
-            "400-MR conpar at {} has numrfch={} and numrcvrs={}. The verified startup profile requires numrfch=2 and numrcvrs=1.",
+            (rf == Some(2.0) || third) && receivers == Some(1.0),
+            "400-MR conpar at {} has numrfch={} and numrcvrs={}. Use a supported two-transmitter profile or a validated three-transmitter sequence with one receiver.",
             conpar.display(),
             display_setting(rf),
             display_setting(receivers)
+        );
+        ensure!(
+            !trapdor || third,
+            "trapdorycpx requires the three-transmitter RF1 C13 / RF2 H1 / RF3 N15 400-MR profile"
         );
         let site = Site {
             system: &system,
             globals: site_globals,
         };
+        if third {
+            ensure!(
+                site.text("rcvrstype")
+                    .is_none_or(|value| value.starts_with('s'))
+                    && site
+                        .text("imgwlock")
+                        .is_none_or(|value| !value.is_empty() && !value.starts_with('y')),
+                "Three-transmitter 400-MR requires the standard receiver type and lock route"
+            );
+            ensure!(
+                ["presig", "hblock"].into_iter().all(|name| params
+                    .text(name)
+                    .is_none_or(|value| !value.starts_with('h')))
+                    && params
+                        .text("volumercv")
+                        .is_none_or(|value| value.is_empty() || value.starts_with('y')),
+                "Three-transmitter 400-MR requires the standard pre-signal and receiver routing"
+            );
+            ensure!(
+                params.text("ampmode").is_none_or(|mode| mode.len() >= 2),
+                "Three-transmitter 400-MR ampmode must define RF1 and RF2 when present"
+            );
+            for name in ["probeConnect", "preAmpConfig"] {
+                ensure!(
+                    site.text(name).is_none_or(|value| value.trim().is_empty()),
+                    "Three-transmitter 400-MR site has an unverified {name} routing override"
+                );
+            }
+            ensure!(
+                site.text("rfGroupMap")
+                    .is_none_or(|value| value.trim().bytes().all(|byte| byte == b'0')),
+                "Three-transmitter 400-MR site has an unverified rfGroupMap override"
+            );
+        }
         let family_name = system
             .text("consoletype")
             .unwrap_or_default()
@@ -89,21 +139,25 @@ impl Startup {
                 "vnmrs" | "dd2" | "vnmrs dd2" | "vnmrs/dd2" | "vnmrsdd2"
             ),
         };
+        let transmitter_codes = if third { "ddd" } else { "dd" };
+        let amplifier_codes = if third { "aaa" } else { "aa" };
+        let synthesizers = if third { 3 } else { 2 };
         ensure!(
             family_matches
                 && system.number("h1freq") == Some(400.0)
                 && system.number("rfinterface") == Some(1.0)
-                && system.text("rftype") == Some("dd")
-                && system.text("amptype") == Some("aa")
+                && system.text("rftype") == Some(transmitter_codes)
+                && system.text("amptype") == Some(amplifier_codes)
                 && system.text("gradtype") == Some("nnl")
                 && system
                     .values("ptsval")
-                    .is_some_and(|values| values.starts_with(&["600".into(), "600".into()])),
-            "Native console ID {} requires matching conpar, two 400 MHz RF channels, one DDR and the standard z-only PFG",
+                    .is_some_and(|values| values.len() >= synthesizers
+                        && values[..synthesizers].iter().all(|value| value == "600")),
+            "Native console ID {} requires matching conpar, the supported RF topology, one DDR and the standard z-only PFG",
             console_id as i16
         );
         ensure!(
-            params.text("rfchannel").is_none_or(|v| v == "12")
+            (third || params.text("rfchannel").is_none_or(|v| v == "12"))
                 && params.text("rcvrs").is_none_or(|v| v == "y")
                 && params.text("il").is_none_or(|v| v == "n")
                 && params
@@ -152,8 +206,8 @@ impl Startup {
         let has_amp_tables = std::iter::once(runtime.join("amptables"))
             .chain(user_amptables)
             .any(|root| {
-                ["rf1", "rf2"]
-                    .into_iter()
+                ["rf1", "rf2", "rf3"][..synthesizers]
+                    .iter()
                     .any(|channel| root.join(channel).is_dir())
             });
         ensure!(
@@ -174,10 +228,13 @@ impl Startup {
                 || super::solids::inverse_trapdor(params),
             "Unsupported 400-MR observe and decoupler nuclei {observe}/{decouple}"
         );
-        let channels = [
+        let mut channels = vec![
             Rf::read(params, &site, 0, observe, console_id)?,
             Rf::read(params, &site, 1, decouple, console_id)?,
         ];
+        if third {
+            channels.push(Rf::read(params, &site, 2, "N15", console_id)?);
+        }
         let shared_rf = channels[1].high_amp;
         let gain = integral(params, "gain", 0, 60)?;
         ensure!(gain.is_multiple_of(2), "400-MR receiver gain must be even");
@@ -246,9 +303,6 @@ impl Startup {
             "Invalid 400-MR VT flow range"
         );
         let tune = [
-            2,
-            1,
-            1,
             site.word_or("liqbear", 0xa000, 0xffff)?,
             site.word_or("vtairflow", 10, 50)? * 25 / flow_range.round() as u32,
             site.word_or(
@@ -283,6 +337,7 @@ impl Startup {
             rectangular_gradient: site.text("gradientdisable").is_none_or(|v| v != "y")
                 && site.text("gradientshaping").is_none_or(|v| v != "y")
                 && params.number("gradalt").is_none_or(|v| v == 1.0),
+            system,
         })
     }
 
@@ -293,8 +348,19 @@ impl Startup {
         };
         fifo.code.extend([FRTINIT, 0, 76]);
         if node == "master1" {
-            fifo.code.extend([0xacd0_0136, 0, 0, 0xacd0_0208, 5]);
-            for chunk in b"rf1 rf2 ddr1 pfg1 \0\0".as_chunks::<4>().0 {
+            let controllers = if self.channels.len() == 3 {
+                b"rf1 rf2 rf3 ddr1 pfg1 \0\0".as_slice()
+            } else {
+                b"rf1 rf2 ddr1 pfg1 \0\0".as_slice()
+            };
+            fifo.code.extend([
+                0xacd0_0136,
+                0,
+                0,
+                0xacd0_0208,
+                (controllers.len() / 4) as u32,
+            ]);
+            for chunk in controllers.as_chunks::<4>().0 {
                 fifo.code.push(u32::from_be_bytes(*chunk));
             }
             fifo.code.extend([
@@ -307,7 +373,14 @@ impl Startup {
                 0xacd0_0190,
             ]);
             fifo.code.extend(self.lock);
-            fifo.code.push(TINFO);
+            // MasterController::TINFO carries a mixer-band word for each
+            // logical RF channel before the shared tune and spinner settings.
+            fifo.code.extend([TINFO, self.channels.len() as u32]);
+            fifo.code.extend(
+                self.channels
+                    .iter()
+                    .map(|channel| u32::from(channel.frequency_base <= 405.0)),
+            );
             fifo.code.extend(self.tune);
             fifo.code.extend([0xacd0_0135, self.probe_interlock]);
         }
@@ -350,9 +423,9 @@ impl Startup {
                     self.lock_interlock,
                 ]);
             }
-            "rf1" | "rf2" => {
-                let primary = node == "rf1";
-                self.channels[usize::from(!primary)].initialize(primary, self.shared_rf, &mut fifo);
+            "rf1" | "rf2" | "rf3" => {
+                let index = (node.as_bytes()[2] - b'1') as usize;
+                self.channels[index].initialize(index == 0, self.shared_rf, &mut fifo);
             }
             "pfg1" => fifo.code.extend([
                 0xacd0_0155,
@@ -555,6 +628,7 @@ impl Site<'_> {
 }
 
 pub(super) struct Rf {
+    index: usize,
     fine: u32,
     gate: u32,
     flags: u32,
@@ -580,10 +654,10 @@ impl Rf {
         console_id: ConsoleId,
     ) -> Result<Self> {
         let observe = index == 0;
-        let [freq, offset, power, fine, legacy_fine, tune] = if observe {
-            ["sfrq", "tof", "tpwr", "tpwrf", "tpwrm", "tupwr"]
-        } else {
-            ["dfrq", "dof", "dpwr", "dpwrf", "dpwrm", "dutupwr"]
+        let [freq, offset, power, fine, legacy_fine, tune] = match index {
+            0 => ["sfrq", "tof", "tpwr", "tpwrf", "tpwrm", "tupwr"],
+            1 => ["dfrq", "dof", "dpwr", "dpwrf", "dpwrm", "dutupwr"],
+            _ => ["dfrq2", "dof2", "dpwr2", "dpwrf2", "dpwrm2", "dpwrt2"],
         };
         let parked = !observe
             && params.text("tn") == Some("H1")
@@ -592,7 +666,11 @@ impl Rf {
                 .is_some_and(|frequency| (98.0..=103.0).contains(&frequency));
         let (low, high) = if nucleus == "H1" && !parked {
             (395.0, 405.0)
-        } else if let Some(nominal) = quadrupolar_frequency(nucleus) {
+        } else if let Some(nominal) = if index == 2 && nucleus == "N15" {
+            Some(40.5434)
+        } else {
+            quadrupolar_frequency(nucleus)
+        } {
             (nominal * 0.9875, nominal * 1.0125)
         } else {
             (98.0, 103.0)
@@ -633,11 +711,13 @@ impl Rf {
         let fine = (fine * (65535.0 / 4095.0)) as u32;
         let mixer_high = frequency_base > 150.0;
         let high_amp = frequency_base > site.number("amphbmin").unwrap_or(310.0);
-        let mode = params
-            .text("ampmode")
-            .and_then(|modes| modes.as_bytes().get(index))
-            .copied()
-            .unwrap_or(b'd');
+        // NVPSG treats the terminator of a two-character value as pulse mode
+        // for RF3. The all-default string is used only when ampmode is missing.
+        let mode = match params.text("ampmode") {
+            Some(modes) if index == 2 && modes.len() == 2 => b'p',
+            Some(modes) => modes.as_bytes().get(index).copied().unwrap_or(b'd'),
+            None => b'd',
+        };
         ensure!(
             matches!(mode, b'd' | b'c' | b'p' | b'i'),
             "Unsupported 400-MR amplifier mode on RF{}",
@@ -663,6 +743,7 @@ impl Rf {
             .map_or(u32::MAX, |power| power as i32 as u32);
         let system_if = site.range("iffreq", 20.0, 20.0)?;
         Ok(Self {
+            index,
             fine: 0x1c00_0000 | fine,
             gate,
             flags,
@@ -713,7 +794,8 @@ impl Rf {
         let upper = power.max(programmed);
         ensure!(
             upper <= self.max_power,
-            "RF1 coarse power {power} programs {programmed} dB, above the site limit {}",
+            "RF{} coarse power {power} programs {programmed} dB, above the site limit {}",
+            self.index + 1,
             self.max_power
         );
         Ok(upper)
@@ -743,8 +825,12 @@ impl Rf {
         fifo.flush();
         fifo.code.extend([SAFESTATE, self.flags]);
         fifo.pending.extend(self.tuning);
-        fifo.pending
-            .extend([self.attenuator, AUX | 0x700 | u32::from(!observe && shared)]);
+        // The shared low-band receive route uses the RF2 auxiliary state.
+        // RF3 is independently routed on this profile.
+        fifo.pending.extend([
+            self.attenuator,
+            AUX | 0x700 | u32::from(self.index == 1 && shared),
+        ]);
         fifo.flush();
         fifo.code.extend([
             0xacd0_0137,

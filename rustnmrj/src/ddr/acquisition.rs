@@ -170,6 +170,11 @@ fn adjust_original_zero_loop(case: &str, node: &str, record: &mut [u8]) {
 
 #[cfg(test)]
 const SOLIDS_FIXTURES: &[(&str, u32)] = &[
+    ("400mr-rf3-passive.par", 1),
+    ("400mr-rf3-trapdorycpx-cw.par", 2),
+    ("400mr-rf3-trapdorycpx-tppm.par", 1),
+    ("400mr-rf3-trapdorycpx-spinal.par", 1),
+    ("400mr-rf3-trapdorycpx-off.par", 1),
     ("400mr-tancp2drad.par", 6),
     ("400mr-tancp2drad-ramp.par", 6),
     ("400mr-jmascaco2d.par", 6),
@@ -760,6 +765,48 @@ impl Transfer {
         (readers.len() == 1).then(|| *readers.first().unwrap())
     }
 
+    fn advertised_nodes(&self) -> BTreeSet<&str> {
+        self.monitor
+            .endpoints
+            .download_nodes
+            .values()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn verify_controller_set(&self, advertised: &BTreeSet<&str>) -> Result<()> {
+        let expected = self
+            .control
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            *advertised == expected,
+            "Console controller set {advertised:?} differs from the prepared PSG controller set {expected:?}"
+        );
+        Ok(())
+    }
+
+    fn verify_peers(&mut self, controllers: &BTreeMap<String, GUID>, data: GUID) -> Result<()> {
+        self.monitor.poll_discovery();
+        self.verify_controller_set(&self.advertised_nodes())?;
+        let endpoints = &self.monitor.endpoints;
+        ensure!(
+            controllers
+                .iter()
+                .all(|(node, peer)| self.endpoint(self.control[node].guid()) == Some(*peer))
+                && self
+                    .endpoint(self.uplink.guid())
+                    .is_some_and(|uplink| uplink.prefix == data.prefix)
+                && endpoints
+                    .writers
+                    .get(&self.data.guid())
+                    .is_some_and(|writers| writers.len() == 1 && writers.contains(&data)),
+            "DDS download or receiver endpoints changed during preparation"
+        );
+        Ok(())
+    }
+
     fn peers(&mut self, master: GUID) -> Result<(GUID, BTreeMap<String, GUID>)> {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         loop {
@@ -790,23 +837,13 @@ impl Transfer {
                         && uplink.prefix == data.prefix,
                     "Discovery did not identify a single matching master and DDR1 receiver"
                 );
-                let advertised = self
-                    .monitor
-                    .endpoints
-                    .download_nodes
-                    .values()
-                    .map(String::as_str)
-                    .collect::<BTreeSet<_>>();
-                let expected = self
+                let advertised = self.advertised_nodes();
+                if self
                     .control
                     .keys()
-                    .map(String::as_str)
-                    .collect::<BTreeSet<_>>();
-                if expected.is_subset(&advertised) {
-                    ensure!(
-                        advertised == expected,
-                        "Console controller set {advertised:?} differs from the prepared PSG controller set {expected:?}"
-                    );
+                    .all(|node| advertised.contains(node.as_str()))
+                {
+                    self.verify_controller_set(&advertised)?;
                     return Ok((data, nodes));
                 }
             }
@@ -1378,6 +1415,7 @@ impl Acquisition<'_> {
         self.header(&mut output)?;
         let mut progress = FidProgress::default();
         let mut result = (|| -> Result<bool> {
+            transfer.verify_peers(&controllers, data_writer)?;
             let Some(mut plan) = DownloadPlan::prepare(
                 self.program,
                 &label,
@@ -1390,6 +1428,7 @@ impl Acquisition<'_> {
                 return Ok(false);
             };
             transfer.monitor.verify_master(master)?;
+            transfer.verify_peers(&controllers, data_writer)?;
             // Keep the plan visible to cleanup even if a send fails partway.
             let ok = plan.prefill(&transfer, self.cancel, self.log);
             download = plan;
@@ -1405,10 +1444,11 @@ impl Acquisition<'_> {
                 })?
                 .context("No fresh DDS status before go")?;
             ensure!(
-                fresh.state == 10 && fresh.family() == Some(family),
-                "The DDS master left idle state during download"
+                fresh.state == 10 && fresh.console_id == status.console_id,
+                "The DDS master left idle state or reported a different console ID during download"
             );
             transfer.monitor.verify_master(master)?;
+            transfer.verify_peers(&controllers, data_writer)?;
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(false);
             }
@@ -1421,6 +1461,8 @@ impl Acquisition<'_> {
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(false);
             }
+            transfer.monitor.verify_master(master)?;
+            transfer.verify_peers(&controllers, data_writer)?;
             transfer.monitor.send(MonitorCommand {
                 cmd: APARSER,
                 arg1: self.program.elements as i32 + 1,
@@ -1908,6 +1950,295 @@ mod tests {
             .err()
             .expect("excess reads must fail before download");
         assert!(format!("{error:#}").contains("t1 can exceed its firmware bounds"));
+    }
+
+    fn compare_rf3_records(name: &str) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let reference = fixtures.join(name);
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let original = Program::open(&reference).unwrap();
+        let native = Program::from_mr_site(
+            &reference.join("procpar"),
+            &runtime,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            native.controllers.keys().collect::<Vec<_>>(),
+            original.controllers.keys().collect::<Vec<_>>()
+        );
+        let mut matched = true;
+        for (node, records) in &native.controllers {
+            assert_eq!(records.len(), original.controllers[node].len(), "{node}");
+            for (native, original) in records.iter().zip(&original.controllers[node]) {
+                if native.bytes != original.bytes {
+                    let word_index = native
+                        .bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(original.bytes.as_chunks::<4>().0)
+                        .position(|(actual, expected)| actual != expected);
+                    let index = word_index.unwrap_or(0) * 4;
+                    eprintln!(
+                        "{node} record {}:{} sizes {}/{} first diff {:?}\nRust {:02x?}\nNVPSG {:02x?}",
+                        native.kind,
+                        native.number,
+                        native.bytes.len(),
+                        original.bytes.len(),
+                        word_index,
+                        &native.bytes[index..native.bytes.len().min(index + 64)],
+                        &original.bytes[index..original.bytes.len().min(index + 64)]
+                    );
+                    matched = false;
+                }
+            }
+        }
+        assert!(matched);
+    }
+
+    #[test]
+    fn compares_the_passive_rf3_startup_with_original_nvpsg() {
+        compare_rf3_records("400mr-rf3-passive.par");
+    }
+
+    #[test]
+    fn compares_the_active_trapdorycpx_with_original_nvpsg() {
+        compare_rf3_records("400mr-rf3-trapdorycpx-cw.par");
+    }
+
+    #[test]
+    fn compares_the_shaped_trapdorycpx_with_original_nvpsg() {
+        compare_rf3_records("400mr-rf3-trapdorycpx-tppm.par");
+        compare_rf3_records("400mr-rf3-trapdorycpx-spinal.par");
+    }
+
+    #[test]
+    fn trapdorycpx_normalizes_archived_channels_and_handles_short_ampmode() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let reference = fixtures.join("400mr-rf3-trapdorycpx-tppm.par");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let original = Program::open(&reference).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let procpar = temporary.path().join("procpar");
+        let mut saved = fs::read(reference.join("procpar")).unwrap();
+        for (name, value) in [
+            ("ampmode", "dp"),
+            ("frHX", "dec2"),
+            ("toHX", "dec2"),
+            ("chHtppm", "dec2"),
+            ("chHspinal", "dec2"),
+        ] {
+            saved =
+                crate::fid::apply_scalar_overrides(saved, &BTreeMap::new(), Some((name, value)))
+                    .unwrap();
+        }
+        fs::write(&procpar, saved).unwrap();
+        let program = Program::from_mr_site(
+            &procpar,
+            &runtime,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let archived = Parameters::load_bytes(&program.procpar).unwrap();
+        for (name, channel) in [
+            ("frHX", "dec"),
+            ("toHX", "obs"),
+            ("chHtppm", "dec"),
+            ("chHspinal", "dec"),
+        ] {
+            assert_eq!(archived.text(name), Some(channel));
+        }
+        for (node, records) in &original.controllers {
+            let compiled = &program.controllers[node];
+            assert_eq!(compiled.len(), records.len());
+            for (compiled, reference) in compiled.iter().zip(records) {
+                assert_eq!(
+                    compiled.bytes, reference.bytes,
+                    "{node} record {}:{}",
+                    reference.kind, reference.number
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compares_the_trapdorycpx_without_decoupling_with_original_nvpsg() {
+        compare_rf3_records("400mr-rf3-trapdorycpx-off.par");
+    }
+
+    #[test]
+    fn rejects_trapdorycpx_power_and_heating_outside_site_limits() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let reference = fixtures.join("400mr-rf3-trapdorycpx-cw.par");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let temporary = tempfile::tempdir().unwrap();
+        let limits = temporary.path().join("global");
+        for (name, value, expected) in [
+            ("maxattench3", 20.0, "dpwr2=28 exceeds maxattench3=20"),
+            ("rf1elimit", 0.00000001, "RF1 thermal energy"),
+            ("rf2elimit", 0.00000001, "RF2 thermal energy"),
+            ("rf3elimit", 0.00000001, "RF3 thermal energy"),
+        ] {
+            let mut settings = fs::read(fixtures.join("global")).unwrap();
+            settings.extend_from_slice(
+                format!("\n{name} 1 1 63 -37 0.1 1 1 0 1 64\n1 {value}\n0\n").as_bytes(),
+            );
+            fs::write(&limits, settings).unwrap();
+            let error = Program::from_mr_site(
+                &reference.join("procpar"),
+                &runtime,
+                &limits,
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("RF3 limits must be enforced during compilation");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        for (name, value, expected) in [
+            (
+                "probeConnect",
+                "H1 N15 C13",
+                "probeConnect routing override",
+            ),
+            ("rcvrstype", "p", "standard receiver type"),
+            ("imgwlock", "y", "standard receiver type"),
+        ] {
+            let mut settings = fs::read(fixtures.join("global")).unwrap();
+            settings.extend_from_slice(
+                format!("\n{name} 2 2 24 0 0 2 1 0 1 64\n1 \"{value}\"\n0\n").as_bytes(),
+            );
+            fs::write(&limits, settings).unwrap();
+            let error = Program::from_mr_site(
+                &reference.join("procpar"),
+                &runtime,
+                &limits,
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("Unexpected site routes must be rejected during compilation");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+
+        let constrained = temporary.path().join("site");
+        fs::create_dir_all(constrained.join("nuctables")).unwrap();
+        fs::copy(
+            runtime.join("nuctables/lockfreqtab"),
+            constrained.join("nuctables/lockfreqtab"),
+        )
+        .unwrap();
+        let mut conpar = fs::read(runtime.join("conpar")).unwrap();
+        conpar.extend_from_slice(b"\nrf3elimit 1 1 63 0 0.1 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(constrained.join("conpar"), conpar).unwrap();
+        let error = Program::from_mr_site(
+            &reference.join("procpar"),
+            &constrained,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("A thermal limit saved only in conpar must be enforced");
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
+        let mut overrides = fs::read(fixtures.join("global")).unwrap();
+        overrides.extend_from_slice(b"\nrf3elimit 1 1 63 0 0.1 2 1 0 1 64\n1 15\n0\n");
+        fs::write(&limits, overrides).unwrap();
+        Program::from_mr_site(
+            &reference.join("procpar"),
+            &constrained,
+            &limits,
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("GLOBAL overrides SYSTEMGLOBAL limits in the original PSG");
+    }
+
+    #[test]
+    fn rf3_discovery_rejects_missing_or_additional_transmitters() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let program = Program::open(&fixtures.join("400mr-rf3-passive.par")).unwrap();
+        let expected = program
+            .controllers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let without_rf3 = expected
+            .iter()
+            .copied()
+            .filter(|name| *name != "rf3")
+            .collect::<Vec<_>>();
+        let with_rf4 = expected.iter().copied().chain(["rf4"]).collect::<Vec<_>>();
+        let extra = "differs from the prepared PSG controller set";
+        for (domain, nodes, message) in [
+            (144, without_rf3, "\"rf3\": 0"),
+            (145, with_rf4, extra),
+            (146, expected, extra),
+        ] {
+            let peer = participant(domain, Ipv4Addr::LOCALHOST).unwrap();
+            let qos = reliable();
+            let publisher = peer.create_publisher(&qos).unwrap();
+            let subscriber = peer.create_subscriber(&qos).unwrap();
+            let topic = |name: &str, data_type: &str| {
+                peer.create_topic(name.into(), data_type.into(), &qos, TopicKind::WithKey)
+                    .unwrap()
+            };
+            let download_readers: Vec<Reader<CodeDownload>> = nodes
+                .into_iter()
+                .map(|node| {
+                    subscriber
+                        .create_datareader_cdr(
+                            &topic(&format!("h/{node}/dwnld/strm"), "Codes_Downld"),
+                            None,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let _replies: Writer<CodeDownload> = publisher
+                .create_datawriter_cdr(&topic("cntlr/dwnld/reply", "Codes_Downld"), None)
+                .unwrap();
+            let _fid: Writer<DataUpload> = publisher
+                .create_datawriter_cdr(&topic("upload/strm", "Data_Upload"), None)
+                .unwrap();
+            let _uplink: Reader<DataUpload> = subscriber
+                .create_datareader_cdr(&topic("h/ddr1/upload/reply", "Data_Upload"), None)
+                .unwrap();
+            let monitor = Monitor::open(participant(domain, Ipv4Addr::LOCALHOST).unwrap()).unwrap();
+            let mut transfer = Transfer::open(monitor, &program).unwrap();
+            let result = transfer.peers(peer.guid());
+            let error = if domain == 146 {
+                let (data, nodes) = result.unwrap();
+                let mut late: Reader<CodeDownload> = subscriber
+                    .create_datareader_cdr(&topic("h/rf4/dwnld/strm", "Codes_Downld"), None)
+                    .unwrap();
+                let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+                let error = loop {
+                    match transfer.verify_peers(&nodes, data) {
+                        Err(error) => break error,
+                        Ok(()) if Instant::now() < deadline => thread::sleep(POLL),
+                        Ok(()) => {
+                            panic!("Late RF4 discovery must invalidate the prepared controller set")
+                        }
+                    }
+                };
+                assert!(late.take_next_sample().unwrap().is_none());
+                error
+            } else {
+                result.expect_err("Unexpected RF topology must be rejected")
+            };
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+            for mut reader in download_readers {
+                assert!(reader.take_next_sample().unwrap().is_none());
+            }
+        }
     }
 
     #[test]
@@ -2541,14 +2872,24 @@ mod tests {
                 .strip_suffix(":abort")
                 .map_or((selection.as_str(), false), |name| (name, true))
         });
+        let shard = std::env::var("RUSTNMRJ_TEST_DDS_SHARD").ok().map(|value| {
+            let (index, count) = value.split_once('/').expect("DDS shard is index/count");
+            let index: usize = index.parse().expect("Numeric DDS shard index");
+            let count: usize = count.parse().expect("Numeric DDS shard count");
+            assert!(index < count, "DDS shard index must be less than its count");
+            (index, count)
+        });
         let mut tested = 0;
-        for (domain, family, abort, fixture_name) in fixtures
+        for (ordinal, (domain, family, abort, fixture_name)) in fixtures
             .into_iter()
             .chain(native_profiles)
             .chain(solids)
             .chain(with_c)
+            .enumerate()
         {
-            if selection.is_some_and(|case| case != (fixture_name, abort)) {
+            if selection.is_some_and(|case| case != (fixture_name, abort))
+                || shard.is_some_and(|(index, count)| ordinal % count != index)
+            {
                 continue;
             }
             tested += 1;
@@ -2774,7 +3115,10 @@ mod tests {
             let synthetic = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
             let original = fixtures.join(fixture_name);
-            let runtime = if let Some((_, name, _, _)) = profile {
+            let third_rf = fixture_name.starts_with("400mr-rf3-");
+            let runtime = if third_rf {
+                fixtures.join("sites/400mr-rf3")
+            } else if let Some((_, name, _, _)) = profile {
                 let conpar = fs::read_to_string(fixtures.join("conpar"))
                     .unwrap()
                     .replace("\"400-MR DD2\"", &format!("\"{name}\""));
@@ -2890,12 +3234,12 @@ mod tests {
                         }),
                     ),
                 };
-                (
-                    original.as_path(),
-                    &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..],
-                    points,
-                    elements,
-                )
+                let nodes = if third_rf {
+                    &["master1", "rf1", "rf2", "rf3", "pfg1", "lock1", "ddr1"][..]
+                } else {
+                    &["master1", "rf1", "rf2", "pfg1", "lock1", "ddr1"][..]
+                };
+                (original.as_path(), nodes, points, elements)
             } else {
                 fixture(synthetic.path());
                 (synthetic.path(), &["master1", "rf1", "ddr1"][..], 4, 2)

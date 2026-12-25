@@ -23,22 +23,7 @@ pub(super) fn check_cosy(
     elements: &[Element],
     patterns: &Patterns,
 ) -> Result<()> {
-    // Defaults and power reference follow nvpsg/Console.cpp and RFController.cpp.
-    let calibrated = |name, default| -> Result<f64> {
-        if globals.values(name).is_none() {
-            return Ok(default);
-        }
-        let value = globals
-            .number(name)
-            .with_context(|| format!("Invalid RF1 thermal parameter {name}"))?;
-        ensure!(value > 0.0, "RF1 thermal parameter {name} must be positive");
-        Ok(value)
-    };
-    let alarm = Alarm {
-        calibration: calibrated("rf1pcal", 2.0)?,
-        limit: calibrated("rf1elimit", 15.0)?,
-        time_constant: calibrated("rf1ptc", 10.0)?,
-    };
+    let alarm = Alarm::from_site(globals, &startup.system, "rf1")?;
     let base_coarse = params.number("tpwr").context("Missing RF1 coarse power")?;
     let base_fine = params
         .number("tpwrf")
@@ -82,8 +67,43 @@ pub(super) fn check_cosy(
 }
 
 impl Alarm {
+    fn from_site(globals: &Parameters, system: &Parameters, channel: &str) -> Result<Self> {
+        // Defaults and power reference follow nvpsg/Console.cpp and RFController.cpp.
+        let calibrated = |suffix, default| -> Result<f64> {
+            let name = format!("{channel}{suffix}");
+            // SYSTEMGLOBAL arrives first in the original PSG, then GLOBAL can override it.
+            let source = if globals.values(&name).is_some() {
+                globals
+            } else {
+                system
+            };
+            if source.values(&name).is_none() {
+                return Ok(default);
+            }
+            let value = source
+                .number(&name)
+                .filter(|_| !source.is_string(&name))
+                .with_context(|| format!("Invalid thermal parameter {name}"))?;
+            ensure!(value > 0.0, "Thermal parameter {name} must be positive");
+            Ok(value)
+        };
+        Ok(Self {
+            calibration: calibrated("pcal", 2.0)?,
+            limit: calibrated("elimit", 15.0)?,
+            time_constant: calibrated("ptc", 10.0)?,
+        })
+    }
+
     fn cool(&self, energy: f64, seconds: f64) -> f64 {
         energy * (-seconds / self.time_constant).exp()
+    }
+
+    fn pulse_integral(&self, seconds: f64) -> f64 {
+        if self.time_constant < 1000.0 {
+            -self.time_constant * (-seconds / self.time_constant).exp_m1()
+        } else {
+            seconds
+        }
     }
 
     fn scan_energy(
@@ -125,11 +145,7 @@ impl Alarm {
                         * 10.0_f64.powf((coarse - 47.0) / 10.0)
                         * fine.powi(2)
                         * peak_square;
-                    let integral = if self.time_constant < 1000.0 {
-                        -self.time_constant * (-seconds / self.time_constant).exp_m1()
-                    } else {
-                        seconds
-                    };
+                    let integral = self.pulse_integral(seconds);
                     energy = self.cool(energy, seconds) + power * integral;
                     ensure!(
                         energy <= self.limit,
@@ -146,4 +162,50 @@ impl Alarm {
         }
         Ok(self.cool(energy, receiver))
     }
+}
+pub(super) fn check_trapdor(
+    params: &Parameters,
+    globals: &Parameters,
+    startup: &Startup,
+    scan: Scan,
+    elements: &[Element],
+) -> Result<()> {
+    for (channel, name) in ["tpwr", "dpwr", "dpwr2"].into_iter().enumerate() {
+        let number = channel + 1;
+        let alarm = Alarm::from_site(globals, &startup.system, &format!("rf{number}"))?;
+        let requested = params
+            .number(name)
+            .with_context(|| format!("Missing RF{number} {name}"))?;
+        let coarse = startup.channels[channel].upper_coarse_power(requested)?;
+        let full_power = alarm.calibration * 10.0_f64.powf((coarse - 47.0) / 10.0);
+        let mut energy = 0.0;
+        for (index, element) in elements.iter().enumerate() {
+            let solid = element.solid.as_ref().context("Missing trapdorycpx scan")?;
+            let (word, gate) = solid
+                .trapdor_power()
+                .context("Missing trapdorycpx RF timing")?[channel];
+            if gate == 0 {
+                energy = alarm.cool(energy, solid.d1 as f64 / CLOCK * f64::from(scan.nt));
+                continue;
+            }
+            let seconds = gate as f64 / CLOCK;
+            let fine = f64::from((word + 1).min(65535)) / 65535.0;
+            let heat = full_power * fine.powi(2) * alarm.pulse_integral(seconds);
+            // Bound the peak by putting all transmission at the maximum fine
+            // power into one contiguous window. Count only guaranteed D1
+            // cooling between repetitions and carry the heat across FIDs.
+            let cycle = -(solid.d1 as f64 / CLOCK + seconds) / alarm.time_constant;
+            let first = energy * cycle.exp() + heat;
+            let repeat = cycle * f64::from(scan.nt);
+            energy = energy * repeat.exp() + heat * repeat.exp_m1() / cycle.exp_m1();
+            let peak = first.max(energy);
+            ensure!(
+                first.is_finite() && energy.is_finite() && peak <= alarm.limit,
+                "RF{number} thermal energy {peak:.4} exceeds the site limit {:.4} in trapdorycpx FID {}",
+                alarm.limit,
+                index + 1
+            );
+        }
+    }
+    Ok(())
 }

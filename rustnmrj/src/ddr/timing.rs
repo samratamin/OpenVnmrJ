@@ -340,7 +340,7 @@ impl Program {
             .iter()
             .position(|record| (record.kind, record.number) == (2, 1))
             .context("Missing 400-MR observe scan code")?;
-        let [waveforms, _] = patterns.into_records();
+        let [waveforms, _, _] = patterns.into_records();
         observe.splice(start..start, waveforms);
         if let Some(pattern) = elements[0].solid.as_ref().and_then(solids::Onepul::pattern) {
             let decoupler = program
@@ -1263,9 +1263,14 @@ mod tests {
             std::fs::copy(folder.join("procpar"), &procpar).unwrap();
             let globals =
                 super::super::fixture_globals(case, &site.path().join("global"), source.path());
-            let native =
-                Program::from_mr_site(&procpar, site.path(), &globals, &BTreeMap::new(), None)
-                    .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let rf3_site = fixture("sites/400mr-rf3");
+            let runtime = if case.starts_with("400mr-rf3-") {
+                rf3_site.as_path()
+            } else {
+                site.path()
+            };
+            let native = Program::from_mr_site(&procpar, runtime, &globals, &BTreeMap::new(), None)
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
             let original = Program::open(&folder).unwrap();
             for (node, records) in original.controllers {
                 assert_eq!(

@@ -87,6 +87,8 @@ mod inad;
 mod inversion;
 #[path = "solids/multipulse.rs"]
 mod multipulse;
+#[path = "solids/trapdorycpx.rs"]
+mod trapdorycpx;
 pub(super) const DUMBO_PHASES: [f64; 64] = multipulse::DUMBO;
 
 pub(super) fn windowed_c7(
@@ -442,6 +444,7 @@ pub(super) struct Onepul {
     scans: u32,
     echo: Option<Echo>,
     contact: Option<Contact>,
+    trapdor: Option<trapdorycpx::Trapdor>,
     contact_lock: Option<ContactLock>,
     contact_edit: Option<ContactEdit>,
     flipback: Option<Flipback>,
@@ -790,6 +793,13 @@ impl Onepul {
             }
         };
         let d1 = bounded("d1", 0.0, 600.0)?;
+        let trapdor = (sequence == Some("trapdorycpx"))
+            .then(|| trapdorycpx::Trapdor::read(params))
+            .transpose()?;
+        ensure!(
+            trapdor.is_none() || matches!(params.text("Hseq"), Some("tppm" | "spinal")),
+            "400-MR trapdorycpx supports RF2 TPPM or SPINAL decoupling"
+        );
         let diagnostic = diagnostics::Diagnostic::read(params)?;
         let tuning = sequence
             .filter(|name| TUNING_NAMES.contains(name))
@@ -880,6 +890,7 @@ impl Onepul {
             || seac7.is_some()
             || rotational_resonance.is_some()
             || masapt.is_some()
+            || trapdor.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -892,6 +903,7 @@ impl Onepul {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
         let cross_polarization = matches!(sequence, Some("tancpxref" | "r2inv1d" | "seac71d"))
+            || trapdor.is_some()
             || moist.is_some()
             || masapt.is_some()
             || transfer_name.is_some()
@@ -970,6 +982,10 @@ impl Onepul {
             .transpose()?;
         let mut off = d1 + 4e-6;
         let mut tx = observe_width;
+        if let Some(trapdor) = &trapdor {
+            tx += trapdor.duty_ticks() as f64 / super::CLOCK;
+            off += trapdor.recovery as f64 / super::CLOCK;
+        }
         if let Some(tuning) = &tuning {
             tx += tuning.seconds();
         }
@@ -1121,8 +1137,16 @@ impl Onepul {
                 "400-MR contact shape must be c, l, or t"
             );
             let offset = bounded("ofHX", -50_000.0, 50_000.0)?;
+            ensure!(
+                trapdor.is_none() || shape == "c" && offset == 0.0,
+                "400-MR trapdorycpx requires a constant on-carrier contact"
+            );
             let duration = seconds("tHX", 0.2e-6, 0.05)?;
-            let proton_width = seconds("pwH90", 0.05e-6, 100e-6)?;
+            let (proton_width, excitation_power) = if let Some(trapdor) = &trapdor {
+                (0.0, trapdor.proton_fine)
+            } else {
+                (seconds("pwH90", 0.05e-6, 100e-6)?, power("aH90")?)
+            };
             tx += proton_width + duration;
             let step = f64::from(ramp::STEP_TICKS) * ramp::TICK;
             let ticks = delay_ticks((duration / step + 0.5).floor() * step);
@@ -1152,7 +1176,7 @@ impl Onepul {
             };
             Some(Contact {
                 proton_width: delay_ticks(proton_width),
-                excitation_power: power("aH90")?,
+                excitation_power,
                 proton_power: power("aHhx")?,
                 ticks,
                 ramp,
@@ -1560,6 +1584,7 @@ impl Onepul {
             scans: bounded("nt", 1.0, 32_767.0)? as u32,
             echo,
             contact,
+            trapdor,
             contact_lock,
             contact_edit,
             flipback,
@@ -1643,6 +1668,32 @@ impl Onepul {
                 .as_ref()
                 .is_some_and(qmas::Quadrupolar::drives_decoupler)
             || !matches!(self.decoupling, AcquisitionDecoupling::Cpm(cpm::Cpm::Off))
+    }
+
+    pub(super) fn trapdor_power(&self) -> Option<[(u32, u64); 3]> {
+        let trapdor = self.trapdor.as_ref()?;
+        let contact = self.contact.as_ref()?;
+        let acquisition_power = match &self.decoupling {
+            AcquisitionDecoupling::PhaseModulated(decoupler) => decoupler.power_word(),
+            AcquisitionDecoupling::Cpm(cpm::Cpm::Cw(power)) => *power,
+            _ => 0,
+        };
+        let acquisition_ticks = if acquisition_power != 0 {
+            self.receiver_delay + self.acquisition_delay + self.acquisition
+        } else {
+            0
+        };
+        Some([
+            (self.observe_power, contact.ticks),
+            (
+                trapdor
+                    .proton_fine
+                    .max(contact.proton_power)
+                    .max(acquisition_power),
+                trapdor.proton_ticks() + contact.ticks + acquisition_ticks,
+            ),
+            (trapdor.third_fine, trapdor.evolution),
+        ])
     }
 
     pub fn seconds(&self) -> f64 {
@@ -1738,6 +1789,10 @@ impl Onepul {
             + self.spin.as_ref().map_or(0, spin::Spin::ticks)
             + self.contact_lock.as_ref().map_or(0, ContactLock::ticks)
             + self.contact_edit.as_ref().map_or(0, ContactEdit::ticks)
+            + self
+                .trapdor
+                .as_ref()
+                .map_or(0, |trapdor| trapdor.duty_ticks() + trapdor.recovery)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
             + self.hetcor.as_ref().map_or(0, hetcor::Hetcor::extra_ticks)
             + self.inad.as_ref().map_or(0, inad::Inad::ticks)
@@ -2234,6 +2289,11 @@ impl Onepul {
         if node == "rf1" && startup.is_none_or(super::startup::Startup::is_shared_rf) {
             fifo.pending.push(0x0802_9029);
             fifo.flush();
+        }
+        if let (Some(trapdor), Some(contact)) = (&self.trapdor, &self.contact) {
+            trapdor.emit(self, contact, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
         }
         if let Some(experiment) = &self.proton_correlation {
             experiment.emit(self, &mut fifo, node, receive)?;

@@ -564,17 +564,27 @@ console ID when generating and validating controller records.
 Use `rustnmrj --inspect-mr-site EXPERIMENT VNMR_DIRECTORY VNMR_GLOBALS [CONSOLE_ID]`
 or `--inspect-ddr-site` to compile offline. The commands default to console
 IDs 1 and 0 respectively. Use ID 2 for DD2 and ID 3 for 400-MR DD2.
-The 400-MR VARDDS profile has original NVPSG reference fixtures for 142
-of the 162 stock Solidspack sequence names.
+The 400-MR VARDDS compiler has original NVPSG reference fixtures for 143
+of the 162 stock Solidspack sequence names across two tested RF topologies.
 `pboxonepul` follows the original two-transmitter path and generates its
 r-SNOB waveforms from saved settings, including single-parameter arrays. Its original third-channel branch
 needs an RF3 profile.
 The stock 400-MR has two RF transmitters and a separate lock channel. See the
 [Agilent 400-MR specifications](https://www.agilent.com/library/applications/0199933800b.pdf#page=30)
 and [Agilent 400-MR DD2 data sheet](https://www.manuallib.com/download/pdf11/AGILENT-400-MR-DD2-MAGNETIC-RESONANCE-SYSTEM-DATA-SHEET.PDF#page=2).
-The other 20 stock routines require RF3. `go` reports that requirement before
-opening a console connection. `hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`
-also support simultaneous acquisition on two receivers.
+The separate three-transmitter simulator site uses `rfchannel=123`, with
+C13 on RF1, H1 on RF2, N15 on RF3, and one DDR receiver. Plain `go` compiles
+`trapdorycpx` for that site with on-carrier constant cross-polarization and
+RF2 CW, TPPM, SPINAL, or zero-amplitude decoupling. Original controller
+records cover active and inactive RF3 and an array of RF3 amplitudes. The
+simulator runs completion and firmware-confirmed abort. Preflight bounds
+coarse power and peak-weighted thermal exposure on each transmitter and
+checks the discovered controller set again before start. The site fixture
+uses synthetic calibration values for testing.
+
+Nineteen stock RF3 sequences still need a compiler path, including
+`hetcorlgcp2dxyr`, `onepulxyr`, and `tancpxyr`, which also need their
+dual-receiver routing and archive format verified.
 Measured amplifier corrections and additional controller or accessory
 configurations need further validation.
 

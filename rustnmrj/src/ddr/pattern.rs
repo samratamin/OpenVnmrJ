@@ -13,7 +13,7 @@ const AMPLITUDE: u32 = 0x1800_0000;
 const PHASE: u32 = 0x1000_0000;
 
 #[derive(Default)]
-pub(super) struct Patterns([Vec<NamedPattern>; 2]);
+pub(super) struct Patterns([Vec<NamedPattern>; 3]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Decoupling {
@@ -315,7 +315,7 @@ impl Patterns {
         Ok(&patterns[index])
     }
 
-    pub fn into_records(self) -> [Vec<Record>; 2] {
+    pub fn into_records(self) -> [Vec<Record>; 3] {
         self.0.map(|patterns| {
             patterns
                 .into_iter()

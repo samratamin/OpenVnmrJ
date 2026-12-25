@@ -55,6 +55,7 @@ pub(super) enum Sequence {
     Gdqc(Gdqc),
     JResolved(JResolved),
     Onepul,
+    Trapdor(Vec<f64>),
     PboxOnepul(Vec<solids::PboxOnepul>),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
     SolidRecovery {
@@ -795,6 +796,30 @@ impl Sequence {
     pub fn open(params: &Parameters, runtime: &Path) -> Result<Self> {
         match params.text("seqfil") {
             Some("s2pul") => Ok(Self::S2pul),
+            Some("trapdorycpx") => {
+                let values = params.values("aYhytrap").context("Missing aYhytrap")?;
+                let array = params.text("array").unwrap_or_default();
+                ensure!(
+                    params.number("ni").unwrap_or_default() <= 1.0
+                        && ((array.is_empty() && values.len() == 1)
+                            || (array == "aYhytrap" && (2..=32_767).contains(&values.len()))),
+                    "Native trapdorycpx accepts one FID or a single aYhytrap array"
+                );
+                let powers = values
+                    .iter()
+                    .map(|value| {
+                        let power: f64 = value
+                            .parse()
+                            .context("Invalid RF3 trapdorycpx fine power")?;
+                        ensure!(
+                            (0.0..=4095.0).contains(&power),
+                            "RF3 aYhytrap must be between 0 and 4095"
+                        );
+                        Ok(power)
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Self::Trapdor(powers))
+            }
             Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read_elements(params)?)),
             Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
@@ -944,10 +969,10 @@ impl Sequence {
                 name @ ("dcp2tan3drad" | "dcptan" | "dcptan3drad" | "dcptan3dspc5" | "decorcptan2d"
                 | "fsredor" | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp"
                 | "ineptxytancp" | "jmasnca2d" | "jmasnco2d" | "redor1onepul"
-                | "redor1tancp" | "redor2onepul" | "redor2tancp" | "trapdorycpx"),
+                | "redor1tancp" | "redor2onepul" | "redor2tancp"),
             ) => {
                 anyhow::bail!(
-                    "Stock {name} requires a third RF transmitter. The 400-MR profile provides two transmitters and one receiver."
+                    "Stock {name} still needs a verified sequence implementation for the third RF transmitter."
                 )
             }
             Some(name) => {
@@ -996,6 +1021,7 @@ impl Sequence {
         matches!(
             self,
             Self::Onepul
+                | Self::Trapdor(_)
                 | Self::PboxOnepul(_)
                 | Self::SolidIndirect(..)
                 | Self::SolidRecovery { .. }
@@ -1021,6 +1047,7 @@ impl Sequence {
             Self::Heteronuclear(correlation) => correlation.plan.increments,
             Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
+            Self::Trapdor(powers) => powers.len() as u32,
             Self::PboxOnepul(elements) => elements.len() as u32,
             _ => 1,
         };
@@ -1048,6 +1075,7 @@ impl Sequence {
         !matches!(
             self,
             Self::SolidRecovery { uses_d2: false, .. }
+                | Self::Trapdor(_)
                 | Self::PboxOnepul(_)
                 | Self::Custom(Custom {
                     plan: CustomPlan::Array(_),
@@ -1077,6 +1105,10 @@ impl Sequence {
         ensure!(
             !matches!(self, Self::SolidRecovery { .. }),
             "Use --inspect-mr-site for 400-MR inversion recovery"
+        );
+        ensure!(
+            !matches!(self, Self::Trapdor(_)),
+            "Use --inspect-mr-site for 400-MR trapdorycpx"
         );
         Ok(())
     }
@@ -1244,6 +1276,19 @@ impl Sequence {
                     initial_phase: solid.initial_phase(),
                     solid: Some(solid),
                 });
+            }
+            Self::Trapdor(powers) => {
+                let mut selected = params.clone();
+                for power in powers {
+                    selected.set("aYhytrap", power.to_string());
+                    let solid = Onepul::read(&selected)?;
+                    elements.push(Element {
+                        events: Vec::new(),
+                        phase_code: Vec::new(),
+                        initial_phase: solid.initial_phase(),
+                        solid: Some(solid),
+                    });
+                }
             }
             Self::SolidRecovery { delays, .. } => {
                 for &delay in delays {
