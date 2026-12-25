@@ -2,12 +2,14 @@
 """Collect license notices for the locked RustNMRJ app and its built-in fonts."""
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,16 +116,20 @@ def crate_notices(package, overrides):
     return notices
 
 
-def ship_mpl_source(package, folder):
+def ship_mpl_source(package, folder, checksum):
     path = Path(package["manifest_path"]).parent
     filename = f'{package["name"]}-{package["version"]}.crate'
     archive = path.parents[2] / "cache" / path.parent.name / filename
     if not archive.is_file():
         raise SystemExit(f"Missing exact Cargo source archive for {filename}")
+    source = archive.read_bytes()
+    digest = sha256(source).hexdigest()
+    if digest != checksum:
+        raise SystemExit(f"Cargo.lock checksum does not match corresponding source {filename}")
     destination = folder / "source"
     destination.mkdir(exist_ok=True)
-    shutil.copyfile(archive, destination / filename)
-    return f"Corresponding source: source/{filename} (unmodified Cargo archive)"
+    (destination / filename).write_bytes(source)
+    return f"Corresponding source: source/{filename} (Cargo.lock SHA-256 {digest})"
 
 
 def ship_rust_runtime_notices(folder):
@@ -154,10 +160,21 @@ def main():
     parser.add_argument("output", type=Path, help="License directory shipped with the executable")
     parser.add_argument("--zig", type=Path, help="The upstream Zig 0.14.1 compiler directory if bundled")
     args = parser.parse_args()
+    if args.zig:
+        if not (args.zig / "LICENSE").is_file():
+            raise SystemExit("The bundled Zig distribution must include its original LICENSE")
+        version = run(str(args.zig.resolve() / "zig"), "version").strip()
+        if version != "0.14.1":
+            raise SystemExit(f"The bundled compiler is Zig {version}. Supply notices for that version.")
     args.output.mkdir(parents=True, exist_ok=True)
 
     checked_in = json.loads((ROOT / "licenses" / "upstream-notices.json").read_text())
     overrides = {package: entry["files"] for entry in checked_in.values() for package in entry["packages"]}
+    locked = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    checksums = {
+        (package["name"], package["version"], package.get("source")): package.get("checksum")
+        for package in locked["package"]
+    }
     license_texts = {}
     packages = []
     for package in packages_for(args.target):
@@ -171,7 +188,8 @@ def main():
         if authors:
             package_lines.append("Published authors: " + ", ".join(authors))
         if "MPL-2.0" in license:
-            package_lines.append(ship_mpl_source(package, args.output))
+            checksum = checksums.get((name, version, package["source"]))
+            package_lines.append(ship_mpl_source(package, args.output, checksum))
         for origin, text in sorted(crate_notices(package, overrides).items()):
             if text:
                 index = license_texts.setdefault(text, len(license_texts) + 1)
@@ -181,8 +199,6 @@ def main():
     runtime = ship_rust_runtime_notices(args.output)
     content = [f"RustNMRJ third-party notices for {args.target}", runtime]
     if args.zig:
-        if not (args.zig / "LICENSE").is_file():
-            raise SystemExit("The bundled Zig distribution must include its original LICENSE")
         shutil.copytree(ROOT / "licenses" / "compiler", args.output / "compiler", dirs_exist_ok=True)
         content.append("Bundled Zig 0.14.1: ../psg-compiler/LICENSE and compiler/README.md.")
     content.append("The license texts below are indexed by their original components.")

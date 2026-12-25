@@ -32,13 +32,14 @@ private site libraries.
 
 ## Package the notices with the executable
 
-Run the collector with the same Cargo toolchain and target used to build
-the app. It uses the locked dependency tree and the sources in the local
+Run the collector with Python 3.11 or later and the same Cargo toolchain
+and target used to build the app. It uses the locked dependency tree and the sources in the local
 Cargo cache. It writes the Apache license, project attribution, Cargo
 dependency license texts, embedded font notices, and Rust standard-library
 notices into the package. The collector includes the exact unmodified
 Cargo source archive for the MPL-2.0 dependency `option-ext`. The archive
-is linked from the dependency entry in `THIRD_PARTY_NOTICES.txt`.
+is linked from the dependency entry in `THIRD_PARTY_NOTICES.txt` with the
+SHA-256 checksum verified against `Cargo.lock`.
 [MPL 2.0, section 3.2](https://www.mozilla.org/en-US/MPL/2.0/).
 
 ```sh
@@ -71,8 +72,8 @@ developer terms that apply to the intended binary distribution.
 When shipping the bundled Zig 0.14.1 PSG compiler, retain its upstream
 distribution and license files under `psg-compiler`, including code and
 notices under `lib`. The compiler remains a separate executable, and its
-included LLVM and system library material has its own licensing. A release
-using a different compiler build needs the notices for that build.
+included LLVM and system library material has its own licensing. The collector
+checks the bundled version so the distribution includes the notices for that build.
 [Zig 0.14.1 source and license](https://github.com/ziglang/zig/tree/0.14.1).
 [LLVM licensing policy](https://llvm.org/docs/DeveloperPolicy.html#new-llvm-project-license-framework).
 
