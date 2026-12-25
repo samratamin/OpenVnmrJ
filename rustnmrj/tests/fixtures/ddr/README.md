@@ -23,6 +23,17 @@ The simulator compares all seven controller streams and returns or aborts the
 same saved experiment. Shaped pattern identifiers follow NVPSG allocation
 order across channels.
 
+`400mr-rf3-redor*.par` contains original NVPSG programs from the four
+stock Solidspack REDOR1 and REDOR2 pulse sequences. The fixtures cover
+CW or off mixing, the RF3 toggle, symmetric pulse spacing and RF3-inactive
+startup, unequal refocusing widths, and saved arrays. Complete and aborted
+acquisitions run against the local DDS simulator.
+
+`400mr-rf3-ineptxy*.par` captures the stock X/Y INEPT variants on the
+three-RF, single-DDR site. The cases include the original equal-width
+tie, unequal simultaneous widths, refocused variants and a constant HY
+contact. Readout is compared in original NVPSG controller order.
+
 `400mr-s2pul.par` contains unmodified compiled controller records from the
 original OpenVnmrJ NVPSG for stock `s2pul.c` and `conpar.400mr`. The offline
 Ubuntu C PSG build omitted host IPC initialization and queue submission.

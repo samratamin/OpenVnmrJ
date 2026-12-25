@@ -56,6 +56,8 @@ pub(super) enum Sequence {
     JResolved(JResolved),
     Onepul,
     Trapdor(Vec<f64>),
+    Redor(Vec<f64>),
+    Redor2(Option<PulseArray>),
     OnepulXyr(Vec<f64>),
     PboxOnepul(Vec<solids::PboxOnepul>),
     SolidIndirect(Indirect, Option<Arc<solids::Fslg>>),
@@ -81,7 +83,7 @@ enum CustomPlan {
     Array(PulseArray),
 }
 
-struct PulseArray {
+pub(super) struct PulseArray {
     axes: Vec<ArrayAxis>,
     count: u32,
 }
@@ -821,6 +823,57 @@ impl Sequence {
                     .collect::<Result<_>>()?;
                 Ok(Self::Trapdor(powers))
             }
+            Some("redor2onepul" | "redor2tancp") => {
+                let array = params.text("array").unwrap_or_default().trim();
+                ensure!(
+                    params.number("ni").unwrap_or_default() <= 1.0,
+                    "Native REDOR2 accepts a one-dimensional timing and toggle sweep"
+                );
+                let plan = (!array.is_empty())
+                    .then(|| PulseArray::read(params, array))
+                    .transpose()?;
+                ensure!(
+                    plan.as_ref()
+                        .is_none_or(|plan| plan.axes.iter().all(|axis| axis
+                            .names
+                            .iter()
+                            .all(|name| matches!(name.as_str(), "nYxy8" | "onYxy8"))))
+                        && ["nYxy8", "onYxy8"].into_iter().all(|name| {
+                            let arrayed = plan.as_ref().is_some_and(|plan| {
+                                plan.axes
+                                    .iter()
+                                    .any(|axis| axis.names.iter().any(|field| field == name))
+                            });
+                            arrayed || params.values(name).is_some_and(|values| values.len() == 1)
+                        }),
+                    "Native REDOR2 arrays are limited to nYxy8 and onYxy8"
+                );
+                Ok(Self::Redor2(plan))
+            }
+            Some("redor1onepul" | "redor1tancp") => {
+                let gate = "onYxyxy8";
+                let values = params
+                    .values(gate)
+                    .with_context(|| format!("Missing REDOR {gate}"))?;
+                let array = params.text("array").unwrap_or_default();
+                ensure!(
+                    params.number("ni").unwrap_or_default() <= 1.0
+                        && ((array.is_empty() && values.len() == 1)
+                            || (array == gate && (2..=32_767).contains(&values.len()))),
+                    "Native REDOR accepts one FID or a single {gate} array"
+                );
+                let gates = values
+                    .iter()
+                    .map(|value| {
+                        let enabled: f64 = value
+                            .parse()
+                            .with_context(|| format!("Invalid REDOR {gate}"))?;
+                        ensure!(matches!(enabled, 1.0 | 2.0), "REDOR {gate} must be 1 or 2");
+                        Ok(enabled)
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Self::Redor(gates))
+            }
             Some("pboxonepul") => Ok(Self::PboxOnepul(solids::PboxOnepul::read_elements(params)?)),
             Some("HOMO2DJ" | "homo2dj") => Ok(Self::JResolved(JResolved::read(params, false)?)),
             Some("HETERO2DJ" | "hetero2dj") => Ok(Self::JResolved(JResolved::read(params, true)?)),
@@ -837,7 +890,8 @@ impl Sequence {
                 | "hahnechodfs1d" | "phasetest" | "trapdor1d" | "qcpmg1d" | "qcpmgsh1d"
                 | "cpcpmg1d" | "tancpechocpmg1d" | "spsmall" | "lgcp" | "rotorsynctest"
                 | "masapt1d" | "lgfmcp1d" | "moistlkcp" | "ssecho1dhdec" | "onepulhs" | "onepulref"
-                | "tancpxref" | "seac71d" | "dcptan",
+                | "tancpxref" | "seac71d" | "dcptan" | "ineptxyonepul" | "ineptxyrefonepul"
+                | "ineptxytancp" | "ineptxyreftancp",
             ) => Ok(Self::Onepul),
             Some(name)
                 if solids::is_gradient_experiment(name)
@@ -986,10 +1040,8 @@ impl Sequence {
                 )
             }
             Some(
-                name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5" | "fsredor"
-                | "ineptxyonepul" | "ineptxyrefonepul" | "ineptxyreftancp" | "ineptxytancp"
-                | "jmasnca2d" | "jmasnco2d" | "redor1onepul" | "redor1tancp"
-                | "redor2onepul" | "redor2tancp"),
+                name @ ("dcp2tan3drad" | "dcptan3drad" | "dcptan3dspc5" | "fsredor" | "jmasnca2d"
+                | "jmasnco2d"),
             ) => {
                 anyhow::bail!(
                     "Stock {name} still needs a verified sequence implementation for the third RF transmitter."
@@ -1042,6 +1094,8 @@ impl Sequence {
             self,
             Self::Onepul
                 | Self::Trapdor(_)
+                | Self::Redor(_)
+                | Self::Redor2(_)
                 | Self::OnepulXyr(_)
                 | Self::PboxOnepul(_)
                 | Self::SolidIndirect(..)
@@ -1069,6 +1123,8 @@ impl Sequence {
             Self::SolidIndirect(plan, _) | Self::WindowedIndirect(plan, _) => plan.increments,
             Self::SolidRecovery { delays, .. } => delays.len() as u32,
             Self::Trapdor(powers) | Self::OnepulXyr(powers) => powers.len() as u32,
+            Self::Redor(gates) => gates.len() as u32,
+            Self::Redor2(plan) => plan.as_ref().map_or(1, |plan| plan.count),
             Self::PboxOnepul(elements) => elements.len() as u32,
             _ => 1,
         };
@@ -1097,6 +1153,8 @@ impl Sequence {
             self,
             Self::SolidRecovery { uses_d2: false, .. }
                 | Self::Trapdor(_)
+                | Self::Redor(_)
+                | Self::Redor2(_)
                 | Self::OnepulXyr(_)
                 | Self::PboxOnepul(_)
                 | Self::Custom(Custom {
@@ -1129,7 +1187,10 @@ impl Sequence {
             "Use --inspect-mr-site for 400-MR inversion recovery"
         );
         ensure!(
-            !matches!(self, Self::Trapdor(_) | Self::OnepulXyr(_)),
+            !matches!(
+                self,
+                Self::Trapdor(_) | Self::Redor(_) | Self::Redor2(_) | Self::OnepulXyr(_)
+            ),
             "Use --inspect-mr-site for a verified 400-MR third-transmitter profile"
         );
         Ok(())
@@ -1308,6 +1369,34 @@ impl Sequence {
                 let mut selected = params.clone();
                 for power in powers {
                     selected.set(power_parameter, power.to_string());
+                    let solid = Onepul::read(&selected)?;
+                    elements.push(Element {
+                        events: Vec::new(),
+                        phase_code: Vec::new(),
+                        initial_phase: solid.initial_phase(),
+                        solid: Some(solid),
+                    });
+                }
+            }
+            Self::Redor(gates) => {
+                let mut selected = params.clone();
+                for gate in gates {
+                    selected.set("onYxyxy8", gate.to_string());
+                    let solid = Onepul::read(&selected)?;
+                    elements.push(Element {
+                        events: Vec::new(),
+                        phase_code: Vec::new(),
+                        initial_phase: solid.initial_phase(),
+                        solid: Some(solid),
+                    });
+                }
+            }
+            Self::Redor2(plan) => {
+                let mut selected = params.clone();
+                for index in 0..self.count() {
+                    if let Some(plan) = plan {
+                        plan.select(params, &mut selected, index as usize);
+                    }
                     let solid = Onepul::read(&selected)?;
                     elements.push(Element {
                         events: Vec::new(),

@@ -66,7 +66,19 @@ impl Startup {
         let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
         let requires_third_channel = matches!(
             params.text("seqfil"),
-            Some("trapdorycpx" | "decorcptan2d" | "dcptan")
+            Some(
+                "trapdorycpx"
+                    | "decorcptan2d"
+                    | "dcptan"
+                    | "redor1onepul"
+                    | "redor1tancp"
+                    | "redor2onepul"
+                    | "redor2tancp"
+                    | "ineptxyonepul"
+                    | "ineptxyrefonepul"
+                    | "ineptxytancp"
+                    | "ineptxyreftancp"
+            )
         );
         let dual_sequence = params.text("seqfil") == Some("onepulxyr");
         let paired = dual_sequence
@@ -87,7 +99,21 @@ impl Startup {
         );
         let third_channel_solids = matches!(
             params.text("seqfil"),
-            Some("trapdorycpx" | "onepuldec2" | "tancpxdec2" | "decorcptan2d" | "dcptan")
+            Some(
+                "trapdorycpx"
+                    | "onepuldec2"
+                    | "tancpxdec2"
+                    | "decorcptan2d"
+                    | "dcptan"
+                    | "redor1onepul"
+                    | "redor1tancp"
+                    | "redor2onepul"
+                    | "redor2tancp"
+                    | "ineptxyonepul"
+                    | "ineptxyrefonepul"
+                    | "ineptxytancp"
+                    | "ineptxyreftancp"
+            )
         );
         let mapping = (params.text("tn"), params.text("dn"));
         let third = rf == Some(3.0)

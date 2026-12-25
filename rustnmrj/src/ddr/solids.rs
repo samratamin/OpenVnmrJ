@@ -89,6 +89,8 @@ use lgcp::{OffsetPattern as LgOffsetPattern, programs as lg_programs};
 mod idref;
 #[path = "solids/inad.rs"]
 mod inad;
+#[path = "solids/ineptxy.rs"]
+mod ineptxy;
 #[path = "solids/inversion.rs"]
 mod inversion;
 #[path = "solids/multipulse.rs"]
@@ -157,6 +159,10 @@ mod presto;
 pub(super) mod ramp;
 #[path = "solids/recoupling.rs"]
 mod recoupling;
+#[path = "solids/redor.rs"]
+mod redor;
+#[path = "solids/redor2.rs"]
+mod redor2;
 #[path = "solids/relaxation.rs"]
 mod relaxation;
 #[path = "solids/rfdr.rs"]
@@ -447,6 +453,9 @@ pub(super) struct Onepul {
     decor: Option<decorcptan2d::Decor>,
     double_contact: Option<dcptan::DoubleContact>,
     dual_pulse: Option<onepulxyr::DualPulse>,
+    ineptxy: Option<ineptxy::Inept>,
+    redor: Option<redor::Redor>,
+    redor2: Option<redor2::Symmetric>,
     spin: Option<spin::Spin>,
     receiver_delay: u64,
     acquisition_delay: u64,
@@ -853,6 +862,18 @@ impl Onepul {
         let dual_pulse = (sequence == Some("onepulxyr"))
             .then(|| onepulxyr::DualPulse::read(params))
             .transpose()?;
+        let ineptxy = matches!(
+            sequence,
+            Some("ineptxyonepul" | "ineptxyrefonepul" | "ineptxytancp" | "ineptxyreftancp")
+        )
+        .then(|| ineptxy::Inept::read(params))
+        .transpose()?;
+        let redor = matches!(sequence, Some("redor1onepul" | "redor1tancp"))
+            .then(|| redor::Redor::read(params))
+            .transpose()?;
+        let redor2 = matches!(sequence, Some("redor2onepul" | "redor2tancp"))
+            .then(|| redor2::Symmetric::read(params))
+            .transpose()?;
         let diagnostic = diagnostics::Diagnostic::read(params)?;
         let tuning = sequence
             .filter(|name| TUNING_NAMES.contains(name))
@@ -965,7 +986,10 @@ impl Onepul {
             || masapt.is_some()
             || trapdor.is_some()
             || double_contact.is_some()
+            || redor.is_some()
+            || redor2.is_some()
             || dual_pulse.is_some()
+            || ineptxy.is_some()
         {
             qmas::decoupling(params)?
         } else if let Some(name) = sequence.and_then(multipulse::method) {
@@ -978,6 +1002,7 @@ impl Onepul {
             AcquisitionDecoupling::PhaseModulated(Decoupler::read(params, "H")?)
         };
         let cross_polarization = matches!(sequence, Some("tancpxref" | "r2inv1d" | "seac71d"))
+            || matches!(sequence, Some("redor1tancp" | "redor2tancp"))
             || trapdor.is_some()
             || moist.is_some()
             || masapt.is_some()
@@ -1032,6 +1057,8 @@ impl Onepul {
             || shaped_two.is_some()
         {
             (0, 0.0)
+        } else if let Some(experiment) = &ineptxy {
+            (experiment.x_power, 0.0)
         } else if let Some(contact) = &double_contact {
             (contact.x_yx, 0.0)
         } else if let Some(pulse) = &dual_pulse {
@@ -1080,8 +1107,17 @@ impl Onepul {
             tx += trapdor.duty_ticks() as f64 / super::CLOCK;
             off += trapdor.recovery as f64 / super::CLOCK;
         }
+        if let Some(experiment) = &ineptxy {
+            tx += experiment.duty(decoupling.bounded_dseq_power().is_some()) as f64 / super::CLOCK;
+        }
         if let Some(contact) = &double_contact {
             tx += contact.duty_seconds;
+        }
+        if let Some(experiment) = &redor {
+            tx += experiment.duty();
+        }
+        if let Some(experiment) = &redor2 {
+            tx += experiment.duty();
         }
         if let Some(tuning) = &tuning {
             tx += tuning.seconds();
@@ -1235,7 +1271,11 @@ impl Onepul {
             );
             let offset = bounded("ofHX", -50_000.0, 50_000.0)?;
             ensure!(
-                (trapdor.is_none() && !with_third_decoupling) || shape == "c" && offset == 0.0,
+                (trapdor.is_none()
+                    && !with_third_decoupling
+                    && redor.is_none()
+                    && redor2.is_none())
+                    || shape == "c" && offset == 0.0,
                 "400-MR three-channel solids require a constant on-carrier contact"
             );
             let duration = seconds("tHX", 0.2e-6, 0.05)?;
@@ -1689,6 +1729,9 @@ impl Onepul {
             decor,
             double_contact,
             dual_pulse,
+            ineptxy,
+            redor,
+            redor2,
             spin,
             receiver_delay: delay_ticks(receiver_delay),
             acquisition_delay: delay_ticks(acquisition_delay),
@@ -1768,6 +1811,14 @@ impl Onepul {
     pub fn uses_decoupler(&self) -> bool {
         self.contact.is_some()
             || self.double_contact.is_some()
+            || self.ineptxy.as_ref().is_some_and(ineptxy::Inept::mixes)
+            || self.redor.as_ref().is_some_and(|experiment| {
+                experiment.cycles != 0 && experiment.mixing_power.is_some()
+            })
+            || self
+                .redor2
+                .as_ref()
+                .is_some_and(|experiment| experiment.count >= 0 && experiment.mixing.is_some())
             || self.detected_hetcor.is_some()
             || self
                 .shaped_refocused
@@ -1787,6 +1838,15 @@ impl Onepul {
         self.trapdor.is_some()
             || self.double_contact.is_some()
             || self.dual_pulse.is_some()
+            || self.ineptxy.is_some()
+            || self
+                .redor
+                .as_ref()
+                .is_some_and(|experiment| experiment.cycles != 0 && experiment.y_active)
+            || self
+                .redor2
+                .as_ref()
+                .is_some_and(|experiment| experiment.count > 0 && experiment.y_active)
             || self.decor.is_some()
             || self
                 .third_decoupling
@@ -1833,6 +1893,85 @@ impl Onepul {
                 (self.observe_power, self.observe_width),
                 h_acq,
                 (pulse.y_power, pulse.y_width),
+            ]);
+        }
+        if let Some(experiment) = &self.ineptxy {
+            return Some(experiment.power(h_acq));
+        }
+        if let Some(experiment) = &self.redor {
+            let count = u64::from(experiment.cycles);
+            let (x_preparation, h_contact) =
+                self.contact
+                    .as_ref()
+                    .map_or((self.observe_width, (0, 0)), |contact| {
+                        (
+                            contact.ticks,
+                            (
+                                contact.excitation_power.max(contact.proton_power),
+                                contact.proton_width + contact.ticks,
+                            ),
+                        )
+                    });
+            let h_mixing = experiment
+                .mixing_power
+                .map_or((0, 0), |power| (power, experiment.ticks()));
+            return Some([
+                (
+                    self.observe_power.max(experiment.x_power),
+                    x_preparation + count * experiment.x_width,
+                ),
+                (
+                    h_contact.0.max(h_mixing.0).max(h_acq.0),
+                    h_contact.1 + h_mixing.1 + h_acq.1,
+                ),
+                (
+                    experiment.y_power,
+                    if experiment.y_active {
+                        count * experiment.y_width
+                    } else {
+                        0
+                    },
+                ),
+            ]);
+        }
+        if let Some(experiment) = &self.redor2 {
+            let (x_preparation, h_contact) =
+                self.contact
+                    .as_ref()
+                    .map_or((self.observe_width, (0, 0)), |contact| {
+                        (
+                            contact.ticks,
+                            (
+                                contact.excitation_power.max(contact.proton_power),
+                                contact.proton_width + contact.ticks,
+                            ),
+                        )
+                    });
+            let h_mixing = experiment
+                .mixing
+                .map_or((0, 0), |power| (power, experiment.ticks()));
+            return Some([
+                (
+                    self.observe_power.max(experiment.x_power),
+                    x_preparation
+                        + if experiment.count >= 0 {
+                            experiment.x_width
+                        } else {
+                            0
+                        },
+                ),
+                (
+                    h_contact.0.max(h_mixing.0).max(h_acq.0),
+                    h_contact.1 + h_mixing.1 + h_acq.1,
+                ),
+                (
+                    experiment.y_power,
+                    if experiment.y_active {
+                        2 * u64::from(experiment.count.max(0) as u32) * experiment.y_width
+                    } else {
+                        0
+                    },
+                ),
             ]);
         }
         let y_acq = self
@@ -1980,6 +2119,9 @@ impl Onepul {
                 .double_contact
                 .as_ref()
                 .map_or(0, dcptan::DoubleContact::preparation_ticks)
+            + self.ineptxy.as_ref().map_or(0, ineptxy::Inept::ticks)
+            + self.redor.as_ref().map_or(0, redor::Redor::ticks)
+            + self.redor2.as_ref().map_or(0, redor2::Symmetric::ticks)
             + self.flipback.as_ref().map_or(0, |flipback| flipback.width)
             + self.hetcor.as_ref().map_or(0, hetcor::Hetcor::extra_ticks)
             + self.inad.as_ref().map_or(0, inad::Inad::ticks)
@@ -2049,6 +2191,8 @@ impl Onepul {
                     .and_then(qmas::Quadrupolar::initial_phase),
             )
             .chain(self.cpmg.as_ref().map(cpmg::Train::initial_phase))
+            .chain(self.redor.as_ref().map(redor::Redor::initial_phase))
+            .chain(self.redor2.as_ref().map(redor2::Symmetric::initial_phase))
             .chain(self.codex.as_ref().map(codex::Codex::initial_phase))
             .chain(
                 self.tancpxhdec
@@ -2494,6 +2638,21 @@ impl Onepul {
         }
         if let Some(pulse) = &self.dual_pulse {
             pulse.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.ineptxy {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.redor {
+            experiment.emit(self, &mut fifo, node, receive)?;
+            fifo.flush();
+            return Ok(fifo.code);
+        }
+        if let Some(experiment) = &self.redor2 {
+            experiment.emit(self, &mut fifo, node, receive)?;
             fifo.flush();
             return Ok(fifo.code);
         }

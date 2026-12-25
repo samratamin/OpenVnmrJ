@@ -189,6 +189,19 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-dcptan-off.par", 1),
     ("400mr-rf3-dcptan-zero.par", 1),
     ("400mr-rf3-dcptan-spinal.par", 1),
+    ("400mr-rf3-redor1onepul.par", 2),
+    ("400mr-rf3-redor1tancp.par", 2),
+    ("400mr-rf3-redor1onepul-one-off.par", 2),
+    ("400mr-rf3-redor1tancp-one-off.par", 2),
+    ("400mr-rf3-redor2onepul.par", 2),
+    ("400mr-rf3-redor2tancp.par", 2),
+    ("400mr-rf3-redor2onepul-sweep.par", 4),
+    ("400mr-rf3-redor2tancp-sweep.par", 4),
+    ("400mr-rf3-ineptxyonepul.par", 1),
+    ("400mr-rf3-ineptxyonepul-equal.par", 1),
+    ("400mr-rf3-ineptxyrefonepul.par", 1),
+    ("400mr-rf3-ineptxytancp.par", 1),
+    ("400mr-rf3-ineptxyreftancp.par", 1),
     ("400mr-tancp2drad.par", 6),
     ("400mr-tancp2drad-ramp.par", 6),
     ("400mr-jmascaco2d.par", 6),
@@ -2518,6 +2531,72 @@ mod tests {
     }
 
     #[test]
+    fn compares_redor2_symmetric_wings_and_short_counts_with_original() {
+        for sequence in [
+            "redor2onepul",
+            "redor2tancp",
+            "redor2onepul-no-train",
+            "redor2tancp-no-train",
+            "redor2onepul-sweep",
+            "redor2tancp-sweep",
+        ] {
+            eprintln!("REDOR2 reference {sequence}");
+            compare_rf3_records(&format!("400mr-rf3-{sequence}.par"));
+        }
+    }
+
+    #[test]
+    fn compares_redor_refocusing_and_channel_route_with_original() {
+        for sequence in [
+            "redor1onepul",
+            "redor1tancp",
+            "redor1onepul-one-off",
+            "redor1tancp-one-off",
+        ] {
+            eprintln!("REDOR reference {sequence}");
+            compare_rf3_records(&format!("400mr-rf3-{sequence}.par"));
+        }
+    }
+
+    #[test]
+    fn native_redor_rejects_overlapping_pulses_and_unsafe_duty() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let source = fixtures.join("400mr-rf3-redor1onepul.par/procpar");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        for (parameter, value, message) in [
+            ("fXYxy8", 0.995, "pulses overlap"),
+            ("nXYxy8", 3.5, "must be integral"),
+            ("d1", 0.002, "duty"),
+            ("aYxyxy8", 4096.0, "aYxyxy8 is outside"),
+        ] {
+            let error = Program::from_mr_site(
+                &source,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::from([(parameter.to_owned(), value)]),
+                None,
+            )
+            .err()
+            .expect("Unsafe REDOR must fail before DDS transfer");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn compares_ineptxy_centering_and_refocusing_with_original() {
+        for seq in [
+            "ineptxyonepul",
+            "ineptxyonepul-equal",
+            "ineptxyrefonepul",
+            "ineptxytancp",
+            "ineptxyreftancp",
+        ] {
+            eprintln!("INEPT reference {seq}");
+            compare_rf3_records(&format!("400mr-rf3-{seq}.par"));
+        }
+    }
+
+    #[test]
     fn compares_dcptan_with_original_nvpsg() {
         for case in ["tppm", "cw", "off", "zero", "spinal"] {
             eprintln!("Two-contact reference {case}");
@@ -4655,6 +4734,18 @@ mod tests {
                         dataset.trace(index).unwrap().points[0].re,
                         42.0 + (index / 2) as f32 + (index % 2) as f32 * 100.0
                     );
+                }
+            }
+            if fixture_name.starts_with("400mr-rf3-redor2") {
+                assert_eq!(dataset.params.values("onYxy8").unwrap(), ["1", "2"]);
+                if fixture_name.ends_with("-sweep.par") {
+                    assert_eq!(dataset.params.text("array"), Some("nYxy8,onYxy8"));
+                    assert_eq!(dataset.params.values("nYxy8").unwrap(), ["0", "2"]);
+                }
+                assert_eq!(dataset.params.text("chHmixtppm"), Some("mix"));
+                if fixture_name.contains("tancp") {
+                    assert_eq!(dataset.params.text("frHX"), Some("dec"));
+                    assert_eq!(dataset.params.text("toHX"), Some("obs"));
                 }
             }
             if edited_s2pul {

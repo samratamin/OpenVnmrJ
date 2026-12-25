@@ -103,7 +103,29 @@ impl Program {
             bytes = apply_numeric_overrides(bytes, &changes)?;
             params = Parameters::load_bytes(&bytes)?;
         }
-        if matches!(params.text("seqfil"), Some("trapdorycpx" | "dcptan")) {
+        ensure!(
+            params.text("seqfil") != Some("redor1onepul")
+                || params.text("Hmixseq") != Some("spinal")
+                || params.number("nXYxy8") == Some(0.0)
+                || params.number("aHmixspinal") == Some(0.0)
+                || params.text("chHmixspinal") == Some("dec"),
+            "400-MR redor1onepul requires saved SPINAL mixing on logical dec"
+        );
+        if matches!(
+            params.text("seqfil"),
+            Some(
+                "trapdorycpx"
+                    | "dcptan"
+                    | "redor1onepul"
+                    | "redor1tancp"
+                    | "redor2onepul"
+                    | "redor2tancp"
+                    | "ineptxyonepul"
+                    | "ineptxyrefonepul"
+                    | "ineptxytancp"
+                    | "ineptxyreftancp"
+            )
+        ) {
             // The stock sequence sets these before copying acquisition parameters
             // to PROCESSED. The archive must identify the channels actually used.
             let mut channels = vec![("chHtppm", "dec"), ("chHspinal", "dec")];
@@ -114,8 +136,36 @@ impl Program {
                     ("frYX", "dec2"),
                     ("toYX", "obs"),
                 ]);
-            } else {
+            } else if matches!(
+                params.text("seqfil"),
+                Some("trapdorycpx" | "redor1tancp" | "redor2tancp")
+            ) {
                 channels.extend([("frHX", "dec"), ("toHX", "obs")]);
+            } else if matches!(
+                params.text("seqfil"),
+                Some("ineptxyonepul" | "ineptxyrefonepul" | "ineptxytancp" | "ineptxyreftancp")
+            ) {
+                channels.extend([
+                    ("ch1YXinept", "dec2"),
+                    ("ch2YXinept", "obs"),
+                    ("chHmixtppm", "dec"),
+                    ("chHmixspinal", "dec"),
+                ]);
+            }
+            if matches!(
+                params.text("seqfil"),
+                Some("ineptxytancp" | "ineptxyreftancp")
+            ) {
+                channels.extend([("frHY", "dec"), ("toHY", "dec2")]);
+            }
+            match params.text("seqfil") {
+                Some("redor1onepul") => {
+                    channels.extend([("chHmixtppm", "dec"), ("chHmixspinal", "dec")])
+                }
+                Some("redor1tancp" | "redor2onepul" | "redor2tancp") => {
+                    channels.extend([("chHmixtppm", "mix"), ("chHmixspinal", "mix")])
+                }
+                _ => {}
             }
             for (name, channel) in channels {
                 if params.text(name) != Some(channel) {
