@@ -50,7 +50,7 @@ impl Startup {
     pub fn read(
         params: &Parameters,
         runtime: &Path,
-        site_globals: &Path,
+        site_globals: &Parameters,
         status_decoupling: bool,
         quadrupolar: bool,
         custom_adc: bool,
@@ -59,9 +59,7 @@ impl Startup {
         let conpar = runtime.join("conpar");
         let system = Parameters::open(&conpar)
             .with_context(|| format!("Read the 400-MR conpar at {}", conpar.display()))?;
-        let globals = Parameters::open(site_globals).with_context(|| {
-            format!("Read the 400-MR VNMR globals at {}", site_globals.display())
-        })?;
+
         let (rf, receivers) = (system.number("numrfch"), system.number("numrcvrs"));
         let display_setting = |number: Option<f64>| {
             number.map_or_else(|| "missing or invalid".into(), |value| value.to_string())
@@ -75,7 +73,7 @@ impl Startup {
         );
         let site = Site {
             system: &system,
-            globals: &globals,
+            globals: site_globals,
         };
         let family_name = system
             .text("consoletype")

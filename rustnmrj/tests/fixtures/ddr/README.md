@@ -418,3 +418,8 @@ The three- and six-FID experiments cover gradient DQ-COSY, NOESY, ROESY,
 TOCSY and zTOCSY, gHSQC, gHMBC, BIRD HMQC, and the two J-resolved sequences.
 The RTPS tests compare each controller and pattern record and run fresh
 acquisition and firmware-acknowledged abort for every saved experiment.
+
+`400mr-lock-edited.par` was compiled with edited lock gain, phase, power,
+and Z0 in the original site's global tree. The native test applies the
+same calibration as confirmed console readback and compares the entire
+controller download without rewriting its site files.

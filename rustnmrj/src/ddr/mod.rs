@@ -532,6 +532,7 @@ mod tests {
         assert_eq!(result.snapshot.spin_hz, 18);
         assert_eq!(result.snapshot.spin_target, 20);
         assert_eq!(result.snapshot.temp_target, 255);
+        assert_eq!(result.lock_calibration, [("lockgain", 22.0)]);
         let off = change(vec![("vt".into(), Value::Text("off".into()))]).unwrap();
         assert_eq!(off.snapshot.temp_target, 30_000);
         done.send(()).unwrap();

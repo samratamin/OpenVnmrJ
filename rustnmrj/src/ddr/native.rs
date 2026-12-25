@@ -22,7 +22,15 @@ impl Program {
         edits: &BTreeMap<String, f64>,
         decoupling: Option<&str>,
     ) -> Result<Self> {
-        Self::from_dds_site(procpar, runtime, globals, edits, decoupling, ConsoleId::Mr)
+        Self::from_dds_site(
+            procpar,
+            runtime,
+            globals,
+            edits,
+            decoupling,
+            ConsoleId::Mr,
+            &BTreeMap::new(),
+        )
     }
 
     pub(in crate::ddr::acquisition) fn from_dds_site(
@@ -32,6 +40,7 @@ impl Program {
         edits: &BTreeMap<String, f64>,
         decoupling: Option<&str>,
         console_id: ConsoleId,
+        lock_calibration: &BTreeMap<String, f64>,
     ) -> Result<Self> {
         let bytes = read(procpar, 8 * 1024 * 1024)?;
         let mut bytes =
@@ -115,10 +124,19 @@ impl Program {
                 nucleus == "C13" || super::startup::quadrupolar_frequency(nucleus).is_some()
             });
         let quadrupolar = sequence.is_quadrupolar(&params) || low_band_rf_events;
+        let mut site_globals = Parameters::open(globals)
+            .with_context(|| format!("Read the 400-MR VNMR globals at {}", globals.display()))?;
+        for (name, value) in lock_calibration {
+            ensure!(
+                matches!(name.as_str(), "lockpower" | "lockgain" | "lockphase" | "z0"),
+                "Unexpected DDS lock calibration {name}"
+            );
+            site_globals.set(name, value.to_string());
+        }
         let startup = Startup::read(
             &params,
             runtime,
-            globals,
+            &site_globals,
             sequence.allows_status_decoupling(),
             quadrupolar,
             sequence.allows_custom_adc(),

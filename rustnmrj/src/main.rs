@@ -645,6 +645,7 @@ impl App {
                         runtime: self.profile.runtime.clone(),
                         globals: self.profile.vnmr_globals_file()?,
                         edits,
+                        lock_calibration: self.hardware_lock_calibration.clone(),
                         decoupling: self
                             .recipe
                             .get("Hseq")

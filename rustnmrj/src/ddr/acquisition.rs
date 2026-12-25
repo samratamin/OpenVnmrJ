@@ -1176,6 +1176,7 @@ pub(crate) fn inspect_dds_site(
         &BTreeMap::new(),
         None,
         console_id,
+        &BTreeMap::new(),
     )?;
     Ok(describe(&program))
 }
@@ -1258,6 +1259,7 @@ pub(crate) fn run_dds_experiment(
         &experiment.edits,
         experiment.decoupling.as_deref(),
         console_id,
+        &experiment.lock_calibration,
     )?;
     if cancel.load(Ordering::Acquire) {
         return Ok(canceled());
@@ -1285,6 +1287,7 @@ pub(crate) struct DdsExperiment {
     pub globals: PathBuf,
     pub edits: BTreeMap<String, f64>,
     pub decoupling: Option<String>,
+    pub lock_calibration: BTreeMap<String, f64>,
 }
 
 fn ready_console(status: &wire::ConsoleStatus, family: ConsoleFamily) -> Result<ConsoleId> {
@@ -1889,6 +1892,7 @@ mod tests {
             (119, ConsoleFamily::Mr, false, "400mr-cosy.par"),
             (120, ConsoleFamily::Mr, false, "400mr-s2pul.par"),
             (0, ConsoleFamily::Mr, false, "400mr-site-edited.par"),
+            (0, ConsoleFamily::Mr, false, "400mr-lock-edited.par"),
             (0, ConsoleFamily::Mr, false, "400mr-s2pul-mixed.par"),
             (0, ConsoleFamily::Mr, false, "400mr-cosy-five.par"),
             (0, ConsoleFamily::Mr, true, "400mr-cosy-five.par"),
@@ -3154,6 +3158,19 @@ mod tests {
                             .map(|&name| (name.to_owned(), saved.number(name).unwrap()))
                             .collect(),
                         decoupling: decoupling.map(str::to_owned),
+                        lock_calibration: if fixture_name == "400mr-lock-edited.par" {
+                            [
+                                ("lockgain", 22.0),
+                                ("lockphase", 6.0),
+                                ("lockpower", 37.0),
+                                ("z0", -825.0),
+                            ]
+                            .into_iter()
+                            .map(|(name, value)| (name.to_owned(), value))
+                            .collect()
+                        } else {
+                            BTreeMap::new()
+                        },
                     }),
                     destination.path().into(),
                 );

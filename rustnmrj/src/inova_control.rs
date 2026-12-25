@@ -337,6 +337,9 @@ pub(crate) fn run_ddr(
                     "{name} is not a supported {family} write"
                 );
                 let write = Write::new(field, &value, before, &system, experiment, spinner_limit)?;
+                if field == Field::LockPower {
+                    ensure!(write.expected <= 63.0, "The DDS lock power exceeds 63 dB");
+                }
                 ensure!(
                     !writes
                         .iter()
@@ -379,6 +382,14 @@ pub(crate) fn run_ddr(
                         writes.len(),
                         response.snapshot.operations
                     );
+                    response.lock_calibration = writes
+                        .iter()
+                        .filter_map(|write| {
+                            write
+                                .calibration_name()
+                                .map(|name| (name, response.snapshot.value(write.readback)))
+                        })
+                        .collect();
                 }
                 None => {
                     response.fresh = false;
@@ -575,14 +586,7 @@ fn run_at(
                     write.field,
                     write.expected
                 );
-                let global = match write.field {
-                    Field::LockPower => Some("lockpower"),
-                    Field::LockGain => Some("lockgain"),
-                    Field::LockPhase => Some("lockphase"),
-                    Field::Shim(1) => Some("z0"),
-                    _ => None,
-                };
-                if let Some(global) = global {
+                if let Some(global) = write.calibration_name() {
                     response.lock_calibration.push((global, observed));
                 }
             }
@@ -638,6 +642,16 @@ struct Write {
 }
 
 impl Write {
+    fn calibration_name(&self) -> Option<&'static str> {
+        match self.field {
+            Field::LockPower => Some("lockpower"),
+            Field::LockGain => Some("lockgain"),
+            Field::LockPhase => Some("lockphase"),
+            Field::Shim(1) => Some("z0"),
+            _ => None,
+        }
+    }
+
     fn new(
         field: Field,
         value: &Value,
