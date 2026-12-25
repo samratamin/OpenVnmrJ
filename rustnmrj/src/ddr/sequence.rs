@@ -1811,8 +1811,17 @@ impl Custom {
                         }));
                     }
                 }
-                custom::Event::InitialPhase { register, value } => {
-                    let words = [super::RTINIT, value, register as u32];
+                custom::Event::InitialPhase {
+                    register,
+                    value,
+                    force,
+                } => {
+                    let opcode = if force {
+                        super::startup::FRTINIT
+                    } else {
+                        RTINIT
+                    };
+                    let words = [opcode, value, register as u32];
                     if events.is_empty() {
                         phase_code.extend(words);
                     } else {

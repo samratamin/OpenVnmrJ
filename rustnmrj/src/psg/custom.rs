@@ -233,6 +233,7 @@ pub(crate) enum Event {
     InitialPhase {
         register: usize,
         value: u32,
+        force: bool,
     },
     PulsePair {
         shapes: Option<[String; 2]>,

@@ -1,5 +1,11 @@
 # 400-MR compiled program fixture
 
+`400mr-hostforceinit.par` captures a custom C PSG compiled by original NVPSG.
+It exercises `F_initval` with positive and negative fractional operands, a
+clipped positive value, and a real-time loop count, alongside legacy pulse
+spellings and ordinary `initval`. The comparison includes low-core and all
+six controller streams.
+
 `400mr-rf3-onepuldec2-*`, `400mr-rf3-tancpxdec2-*`, and
 `400mr-rf3-decorcptan2d-*` use untouched stock PSG routines with the synthetic
 three-transmitter site. The records cover simultaneous H TPPM and Y SPINAL,
@@ -272,6 +278,10 @@ capacity reply and requires the host to retry the query before download.
   decoupling on or off. The one-window case corrects the original lock
   controller's zero-count jump offset, as for the custom zero-count case.
 - `400mr-hostinterleave.par` tests a custom PSG pulse between receiver windows.
+- `400mr-hostforceinit.par` compares original FRTINIT writes before and after
+  a delay, signed rounding and saturation, and the legacy hard and shaped
+  pulse spellings across all six controllers. It includes a paired loopback
+  completion and abort case.
 
 - `400mr-lgcp.par` and `400mr-lgcp-zero-tilt.par` cover the off-resonance
   Lee–Goldburg contact and the zero-tilt on-resonance setting.

@@ -12,7 +12,7 @@ use std::{fs, path::Path};
 
 const SYNC: u32 = 0xacd0_0004;
 const MSYNC: u32 = 0xacd0_0207;
-const FRTINIT: u32 = 0xacd0_0068;
+pub(super) const FRTINIT: u32 = 0xacd0_0068;
 const IL_MODE: u32 = 0xacd0_00cf;
 const SETVT: u32 = 0xacd0_01fa;
 const WAIT4VT: u32 = 0xacd0_01fb;

@@ -83,6 +83,7 @@ HOST("pulse_pair") void psg_pulse_pair(const char *obs_shape, const char *dec_sh
                                       codeint first, codeint second, double before, double after);
 HOST("rt") void psg_rt(int op, codeint left, codeint right, codeint destination);
 HOST("rt_init") void psg_rt_init(double value, codeint variable);
+HOST("rt_force_init") void psg_rt_force_init(double value, codeint variable);
 HOST("gradient_level") void psg_gradient_level(int axis, double amplitude);
 HOST("gradient") void psg_gradient(double amplitude, double duration);
 HOST("pulse") void psg_pulse(int channel, const char *shape, double width, codeint phase,
@@ -236,6 +237,7 @@ void hlv(codeint source, codeint destination) { psg_rt(23, source, 0, destinatio
 void incr(codeint variable) { psg_rt(2, variable, 0, variable); }
 void decr(codeint variable) { psg_rt(3, variable, 0, variable); }
 void initval(double value, codeint variable) { psg_rt_init(value, variable); }
+void F_initval(double value, codeint variable) { psg_rt_force_init(value, variable); }
 int loop(codeint count, codeint counter) { return psg_loop_begin(count, counter); }
 void endloop(codeint counter) { psg_loop_end(counter); }
 int rlloop(int repetitions, codeint count, codeint counter)

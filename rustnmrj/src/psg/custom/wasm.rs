@@ -309,6 +309,7 @@ impl Program {
         linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
         linker.func_wrap("psg", "rt", real_time)?;
         linker.func_wrap("psg", "rt_init", initial_phase)?;
+        linker.func_wrap("psg", "rt_force_init", force_initial_phase)?;
         linker.func_wrap("psg", "gradient", gradient)?;
         linker.func_wrap("psg", "gradient_level", gradient_level)?;
         linker.func_wrap("psg", "pulse", pulse)?;
@@ -1758,16 +1759,37 @@ fn real_time(
     state.emit(Event::PhaseCode(words))
 }
 
-fn initial_phase(
-    mut caller: Caller<'_, State<'_>>,
+fn initial_phase(caller: Caller<'_, State<'_>>, value: f64, variable: i32) -> Result<(), Error> {
+    initialize_register(caller, value, variable, false)
+}
+
+fn force_initial_phase(
+    caller: Caller<'_, State<'_>>,
     value: f64,
     variable: i32,
 ) -> Result<(), Error> {
-    if !PHASE_VARS.contains(&variable) || !(-2147483648.0..=2147483647.0).contains(&value) {
-        return Err(Error::new("Invalid VNMR initval() value or destination"));
+    initialize_register(caller, value, variable, true)
+}
+
+fn initialize_register(
+    mut caller: Caller<'_, State<'_>>,
+    value: f64,
+    variable: i32,
+    force: bool,
+) -> Result<(), Error> {
+    let range = f64::from(i32::MIN)..=f64::from(i32::MAX);
+    if !PHASE_VARS.contains(&variable) || !value.is_finite() || !force && !range.contains(&value) {
+        return Err(Error::new(
+            "Invalid VNMR initialization value or real-time destination",
+        ));
     }
-    // lc_hdl.c::G_initval adds half a count and a small same-sign guard.
-    let value = (value + 0.5005_f64.copysign(value)) as i32 as u32;
+    // lc_hdl.c::F_initval clips and adds positive 0.5. G_initval instead
+    // adds a signed half-count and guard. Both then truncate toward zero.
+    let value = if force {
+        (value.clamp(*range.start(), *range.end()) + 0.5) as i32
+    } else {
+        (value + 0.5005_f64.copysign(value)) as i32
+    };
     let state = caller.data_mut();
     state.check_loop_write(variable)?;
     if !state.hardware_loops.is_empty() || !state.conditionals.is_empty() {
@@ -1775,14 +1797,13 @@ fn initial_phase(
             "C PSG initval() must be outside hardware loops and real-time conditionals",
         ));
     }
-    state.initial_values.insert(variable, value as i32);
-    state
-        .registers
-        .insert(variable, Bounds::exact(value as i32));
+    state.initial_values.insert(variable, value);
+    state.registers.insert(variable, Bounds::exact(value));
     state.active_phases.insert(variable);
     state.emit(Event::InitialPhase {
         register: variable as usize,
-        value,
+        value: value as u32,
+        force,
     })
 }
 

@@ -1960,12 +1960,15 @@ mod tests {
 
     fn compare_rf3_records(name: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        compare_native_dds_records(&fixtures, name, &fixtures.join("sites/400mr-rf3"));
+    }
+
+    fn compare_native_dds_records(fixtures: &Path, name: &str, runtime: &Path) {
         let reference = fixtures.join(name);
-        let runtime = fixtures.join("sites/400mr-rf3");
         let original = Program::open(&reference).unwrap();
         let native = Program::from_mr_site(
             &reference.join("procpar"),
-            &runtime,
+            runtime,
             &fixtures.join("global"),
             &BTreeMap::new(),
             None,
@@ -2003,6 +2006,50 @@ mod tests {
             }
         }
         assert!(matched);
+    }
+
+    #[test]
+    fn forced_real_time_registers_and_legacy_pulse_names_match_nvpsg() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        compare_native_dds_records(&fixtures, "400mr-hostforceinit.par", &fixtures);
+
+        let invalid = tempfile::tempdir().unwrap();
+        fs::create_dir(invalid.path().join("psglib")).unwrap();
+        fs::create_dir(invalid.path().join("nuctables")).unwrap();
+        fs::copy(fixtures.join("conpar"), invalid.path().join("conpar")).unwrap();
+        fs::copy(
+            fixtures.join("nuctables/lockfreqtab"),
+            invalid.path().join("nuctables/lockfreqtab"),
+        )
+        .unwrap();
+        for (body, expected) in [
+            ("F_initval(0.0, ct);", "real-time destination"),
+            (
+                "initval(2.0, v1); loop(v1, v2); F_initval(1.0, v3); delay(1e-6); endloop(v2);",
+                "outside hardware loops",
+            ),
+        ] {
+            fs::write(
+                invalid.path().join("psglib/hostforceinit.c"),
+                format!(
+                    "#include <standard.h>\nvoid pulsesequence(void) {{ {body} status(C); }}\n"
+                ),
+            )
+            .unwrap();
+            let error = Program::from_mr_site(
+                &fixtures.join("400mr-hostforceinit.par/procpar"),
+                invalid.path(),
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("Custom forced registers must pass firmware phase and scope checks");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
@@ -2790,6 +2837,8 @@ mod tests {
                     (0, ConsoleFamily::Mr, true, "400mr-hostvdelay.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostnestedacq.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostnestedacq.par"),
+                    (0, ConsoleFamily::Mr, false, "400mr-hostforceinit.par"),
+                    (0, ConsoleFamily::Mr, true, "400mr-hostforceinit.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostvartxpower.par"),
                     (0, ConsoleFamily::Mr, true, "400mr-hostvartxpower.par"),
                     (0, ConsoleFamily::Mr, false, "400mr-hostgradient2d.par"),
@@ -3014,6 +3063,7 @@ mod tests {
                             | "400mr-hostrotor.par"
                             | "400mr-hostxgate.par"
                             | "400mr-hostnestedacq.par"
+                            | "400mr-hostforceinit.par"
                             | "400mr-hostvartxpower.par"
                             | "400mr-tancpxtoss.par"
                             | "400mr-hostphases.par"

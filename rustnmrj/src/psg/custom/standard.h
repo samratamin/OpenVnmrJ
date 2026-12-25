@@ -70,6 +70,7 @@ void hlv(codeint source, codeint destination);
 void incr(codeint variable);
 void decr(codeint variable);
 void initval(double value, codeint variable);
+void F_initval(double value, codeint variable);
 int loop(codeint count, codeint counter);
 void endloop(codeint counter);
 int rlloop(int repetitions, codeint count, codeint counter);
@@ -142,6 +143,7 @@ void rgradient(char axis, double amplitude);
 void pulse(double width, codeint phase);
 void rgpulse(double width, codeint phase, double before, double after);
 void decrgpulse(double width, codeint phase, double before, double after);
+#define decpulse(width, phase) decrgpulse((width), (phase), 0.0, 0.0)
 void simpulse(double observe_width, double decoupler_width,
               codeint observe_phase, codeint decoupler_phase,
               double before, double after);
@@ -153,6 +155,12 @@ void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after);
 void decshaped_pulse(const char *name, double width, codeint phase,
                      double before, double after);
+#define shapedpulse(name, width, phase, before, after) \
+    shaped_pulse((name), (width), (phase), (before), (after))
+#define decshapedpulse(name, width, phase, before, after) \
+    decshaped_pulse((name), (width), (phase), (before), (after))
+#define simshapedpulse(obs, dec, obs_width, dec_width, obs_phase, dec_phase, before, after) \
+    simshaped_pulse((obs), (dec), (obs_width), (dec_width), (obs_phase), (dec_phase), (before), (after))
 void abort_message(const char *message, ...);
 
 #endif
