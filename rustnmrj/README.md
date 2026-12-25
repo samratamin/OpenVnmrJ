@@ -23,8 +23,34 @@ On a minimal Ubuntu X11 installation, install the desktop runtime libraries
 before launching the preview.
 
 ```sh
-sudo apt install libxkbcommon-x11-0 libgl1 libegl1
+sudo apt install libxkbcommon-x11-0 libgl1 libegl1 zenity
 ```
+
+Build a portable package on the platform you plan to run it on with Python
+3.11 or later. Use its Cargo
+target triple and the complete Zig 0.14.1 distribution to include custom C PSG.
+The following example builds a local macOS arm64 app.
+
+```sh
+cargo build --release --locked --target aarch64-apple-darwin
+python3.11 tools/package_desktop.py aarch64-apple-darwin \
+  target/aarch64-apple-darwin/release/rustnmrj target/RustNMRJ.app \
+  --zig /path/to/zig-distribution
+target/RustNMRJ.app/Contents/MacOS/rustnmrj --inspect-example
+```
+
+On Linux, use the native Cargo target triple and a new package directory in
+place of the `.app` destination. Launch the `rustnmrj` executable inside that
+directory. Build Linux packages on the oldest Ubuntu release you plan to
+support so the executable links against that release's system libraries.
+The existing Ubuntu 26.04 x86-64 build requires `GLIBC_2.43`.
+
+The package carries the example FID, starter macros and templates next to the
+executable. The example shape in `vnmr-resources/shapelib` is available for
+site-library setup. Native acquisition resolves shapes using the user's and
+the configured site's libraries. Configure the console with your site's
+existing calibrated installation and parameter files. macOS packages created
+by this tool use a local ad-hoc signature.
 
 The main workspace keeps the VNMR menus, Locator file browser, command line,
 graphics controls, and **Start**, **Acquire**, and **Process** parameter tabs visible

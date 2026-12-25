@@ -21,7 +21,7 @@ supported console, experiment pack, command and data format.
 | MAGICAL and native commands | Basic expressions, loops, macro arguments, and selected native commands have executable tests. The shipped `rtppar` runs unchanged with library precedence, returned root rank and path, `$##`, optional returns and both result and error paths. File, directory, macro and parameter-library lookup is covered. | Inventory commands registered in `src/vnmr/table.c` and evaluate the common and experiment-pack macros. Compare parameter trees and arrays, broader `exists` types, control flow, formatting, error and return behavior against Vnmrbg. Verify legacy administrator-profile import, installed application libraries and `curexp` from a standalone app. Include archived-data sessions where macros chain recall, processing and saving. |
 | Scientific processing and data | Fourier, selected weighting and baseline correction, paired 2D processing, F1 linear prediction, quadrupolar transforms and J-resolved display have reference tests. `dconi` reapplies explicit frequency-axis selectors, reference offsets and scaling to the existing contour grid. Tests compare display coordinates and the unchanged full complex grid. | Compare remaining quadrature modes, higher dimensions, native processed-file writing, spline baseline, peak and integral operations, DSP, default and custom axis units, and imaging paths. Check complete numerical grids, binary headers, phase, axes, scaling, and reopening written data in both applications. |
 | Instrument controls and automation | INOVA and DDS lock/spin/VT operations and DDS manual liquid sample changes have loopback coverage. The disconnected DDS diagnostic reports discovery failure and endpoint counts. | Implement accessory-specific operations and automated sample handling. Compare request and status ordering, interlock rejection, stale or mismatched readback and timeout in simulators. DDS XPARSER status is a readback of the requested state. The monitor counter also advances on `GETSTATBLOCK`. |
-| Hand-off and installation | The desktop runs without Java by default. Supported simulator workflows use site parameters and original firmware protocols. | Verify clean macOS and Ubuntu installs, shipped appdirs and experiment templates, permissions and reinstall behavior. Compare legacy workflows for acquisition setup, regulated users, database-backed experiment browsing, plotting, and the bundled experiment packs. |
+| Hand-off and installation | The desktop runs without Java by default. A portable packaging tool installs the stock sample, starter libraries, compiler distribution and license notices next to the executable. Relocated arm64 macOS and x86-64 Ubuntu 26.04 packages find the bundled data and starter libraries and compile the saved shaped INOVA experiment offline with the bundled Zig compiler. Supported simulator workflows use site parameters and original firmware protocols. | Verify clean macOS and Ubuntu GUI launch, portable starter-library lookup and file dialog operation. Build on the oldest supported Linux baseline and verify dynamic dependencies there. Compare legacy workflows for acquisition setup, regulated users, database-backed experiment browsing, plotting and the broader experiment packs. |
 
 ### Remaining stock RF3 compiler cases
 
@@ -129,6 +129,16 @@ has the scope of its recorded configuration.
   and a mismatched receiver key. The archive unit test delivered DDR2
   first and preserved the original interleaving. Format and locked Clippy
   passed with the existing 36 warnings.
+
+- Relocatable desktop packaging. Clean macOS arm64 and Ubuntu 26.04 x86-64
+  relocations found the bundled sample and starter libraries, loaded the
+  16,384-point `s2pul` example, and compiled the shaped INOVA fixture
+  offline using the bundled Zig distribution. The relocated macOS bundle
+  passed strict code-signature verification. The incomplete-Zig check
+  rejected a distribution without its standard library. The locked macOS
+  all-target, all-feature suite passed 136 tests including 960 DDS
+  simulator cases. Format and locked Clippy passed with the existing
+  36 warnings.
 
 ## Physical-console qualification
 

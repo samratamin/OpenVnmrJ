@@ -21,11 +21,21 @@ impl AppDirs {
         archive: Option<&Path>,
     ) -> Result<Self> {
         let login = std::env::var("USER").unwrap_or_default();
-        let mut roots = Self::read(system, user, &login)?;
+        let mut roots = Self::read(system, user, &login).unwrap_or_else(|error| {
+            eprintln!("Unable to load saved application directories: {error:#}");
+            user.filter(|directory| *directory != system)
+                .into_iter()
+                .chain(std::iter::once(system))
+                .map(Path::to_path_buf)
+                .collect()
+        });
         if let Some(directory) = archive {
             roots.push(directory.to_owned());
         }
-        roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common"));
+        let packaged = crate::desktop_assets();
+        if !roots.contains(&packaged) {
+            roots.push(packaged);
+        }
         Ok(Self(roots))
     }
 
@@ -273,4 +283,20 @@ mod tests {
         fs::remove_file(file).unwrap();
         assert_eq!(info(&link, "file", None), found(0));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_appdir_file_preserves_user_and_system_macros() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user");
+    let system = root.path().join("system");
+    let persistence = user.join("persistence");
+    fs::create_dir_all(&persistence).unwrap();
+    fs::write(persistence.join("appdir"), [0xff]).unwrap();
+    let dirs = AppDirs::for_workspace(&system, Some(&user), None).unwrap();
+    assert_eq!(
+        &dirs.macro_directories()[..2],
+        &[user.join("maclib"), system.join("maclib")]
+    );
 }

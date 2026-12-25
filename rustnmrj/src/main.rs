@@ -62,27 +62,39 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--inspect")) {
-        let result = args
-            .next()
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --inspect PATH"))
-            .and_then(|path| {
-                let dataset = Dataset::open(&path)?;
-                let trace = dataset.trace(0)?;
-                println!(
-                    "{} traces, {} samples in trace 1",
-                    dataset.header.trace_count(),
-                    trace.points.len()
-                );
-                if let Some(sequence) = dataset.params.text("seqfil") {
-                    println!("Sequence: {sequence}");
-                }
-                if let Some(width) = dataset.params.number("sw") {
-                    println!("Sweep width: {width} Hz");
-                }
-                Ok(())
-            });
+    let inspect_example = first.as_deref() == Some(std::ffi::OsStr::new("--inspect-example"));
+    if inspect_example || first.as_deref() == Some(std::ffi::OsStr::new("--inspect")) {
+        let path = if inspect_example {
+            example_path().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The example FID is missing from {}",
+                    desktop_assets().display()
+                )
+            })
+        } else {
+            args.next()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("Usage: rustnmrj --inspect PATH"))
+        };
+        let result = path.and_then(|path| {
+            let dataset = Dataset::open(&path)?;
+            let trace = dataset.trace(0)?;
+            if inspect_example {
+                println!("Example FID at {}", path.display());
+            }
+            println!(
+                "{} traces, {} samples in trace 1",
+                dataset.header.trace_count(),
+                trace.points.len()
+            );
+            if let Some(sequence) = dataset.params.text("seqfil") {
+                println!("Sequence: {sequence}");
+            }
+            if let Some(width) = dataset.params.number("sw") {
+                println!("Sweep width: {width} Hz");
+            }
+            Ok(())
+        });
         if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
@@ -2163,8 +2175,23 @@ fn fourier_size(parameters: &fid::Parameters) -> Option<usize> {
 }
 
 fn example_path() -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/fidlib/fid1d.fid");
+    let path = desktop_assets().join("fidlib/fid1d.fid");
     path.is_dir().then_some(path)
+}
+
+fn desktop_assets() -> PathBuf {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(bin) = executable.parent()
+        && let Some(assets) = [
+            bin.join("vnmr-resources"),
+            bin.join("../Resources/vnmr-resources"),
+        ]
+        .into_iter()
+        .find(|directory| directory.is_dir())
+    {
+        return assets;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common")
 }
 
 #[cfg(test)]
