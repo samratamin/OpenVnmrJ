@@ -307,6 +307,8 @@ in the new acquisition's parameter copy.
   sampling settings with the native hardware loop.
   `br24` and `mrev8` use their saved 24-pulse and eight-pulse
   phase cycles with the same raw receiver timing.
+  `br24q`, `mrev8q`, and `swwhh4` preserve the real-time preparation
+  pulse widths and the saved acquisition windows.
   `tancpxt1` uses the two
   carbon pulses and the saved recovery delay or `d2` array for CP inversion
   recovery. `twopul` and `tancpht1` use the saved delay array for direct

@@ -55,10 +55,20 @@ pub(super) const PARAMETERS: &[&str] = &[
     "r3Xmrev8",
     "tauXmrev8",
     "npaXmrev8",
+    "aXswwhh4",
+    "pwXswwhh4",
+    "r1Xswwhh4",
+    "r2Xswwhh4",
+    "r3Xswwhh4",
+    "tauXswwhh4",
+    "npaXswwhh4",
 ];
 
 pub(super) fn supports(name: &str) -> bool {
-    matches!(name, "xx" | "xmx" | "br24" | "mrev8")
+    matches!(
+        name,
+        "xx" | "xmx" | "br24" | "mrev8" | "br24q" | "mrev8q" | "swwhh4"
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +77,7 @@ enum Train {
     Xmx,
     Br24,
     Mrev8,
+    Swwhh4,
 }
 
 impl Train {
@@ -78,6 +89,7 @@ impl Train {
                 0, 1, 3, 2, 2, 1, 3, 0, 1, 0, 2, 3, 3, 0, 1, 0, 2, 3, 3, 0, 2, 1, 2, 1,
             ],
             Self::Mrev8 => &[0, 3, 1, 2, 2, 3, 1, 0],
+            Self::Swwhh4 => &[0, 1, 3, 2],
         }
     }
 
@@ -88,6 +100,7 @@ impl Train {
 
 pub(super) struct Windowed {
     train: Train,
+    quadrature: Option<[u32; 2]>,
     gap: u64,
     long_gap: u64,
     recycle: u64,
@@ -125,11 +138,14 @@ impl Windowed {
         };
         let power =
             |key: &str| number(key, 0.01, 4095.0).map(|level| (level * (65535.0 / 4095.0)) as u32);
+        let quadrature = name.ends_with('q') || name == "swwhh4";
+        let name = name.strip_suffix('q').unwrap_or(name);
         let setting = |prefix| time(&format!("{prefix}X{name}"), 0.0, 1e-3);
         let train = match name {
             "xx" => Train::Xx,
             "xmx" => Train::Xmx,
             "br24" => Train::Br24,
+            "swwhh4" => Train::Swwhh4,
             _ => Train::Mrev8,
         };
         let pulses_per_loop = train.phases().len() as u32;
@@ -161,12 +177,19 @@ impl Windowed {
         } - pulse_recovery
             - sample;
         ensure!(
-            width >= 0.05e-6 && acquisition_delay >= 0.05e-6 && gap >= 0.05e-6,
+            width >= 0.05e-6
+                && acquisition_delay >= 0.05e-6
+                && (gap >= 0.05e-6 || train == Train::Swwhh4),
             "400-MR windowed pulse and recovery timings do not fit in tau"
         );
         let points = number("np", 64.0, 8_388_608.0)?;
         let sweep = number("sw", 1_000.0, 50_000.0)?;
-        let count = (points / ((f64::from(periods_per_loop) * period) * 2.0 * sweep)) as u32;
+        let cycle_seconds = if train == Train::Swwhh4 {
+            4.0 * period + 2.0 * width
+        } else {
+            f64::from(periods_per_loop) * period
+        };
+        let count = (points / (cycle_seconds * 2.0 * sweep)) as u32;
         let recycle = number("d1", 0.0, 600.0)?;
         let [
             sample,
@@ -190,6 +213,12 @@ impl Windowed {
         .map(delay_ticks);
         let cycle = if train.paired() {
             2 * (sample + width + before_pulse + after_pulse + recovery + acquisition_delay)
+        } else if train == Train::Swwhh4 {
+            sample
+                + recovery
+                + acquisition_delay
+                + long_gap
+                + 2 * (before_pulse + 2 * width + after_pulse)
         } else {
             let pulses = u64::from(pulses_per_loop);
             sample
@@ -205,8 +234,25 @@ impl Windowed {
             "400-MR saved windowed cycles must fit the acquisition duration"
         );
         // The stock MREV8 duty check uses the BR24 count as a conservative bound.
-        let duty_pulses = if train.paired() { 2 } else { 24 };
-        let transmit = delay_ticks(initial_width) + duty_pulses * u64::from(count) * width;
+        let duty_pulses = if train.paired() {
+            2
+        } else if train == Train::Swwhh4 {
+            4
+        } else {
+            24
+        };
+        let prep = quadrature.then(|| {
+            let angle = if train == Train::Mrev8 { 45.0 } else { 54.7 };
+            [
+                (initial_width / 0.0125e-6) as u32,
+                (initial_width * angle / (90.0 * 0.0125e-6)) as u32,
+            ]
+        });
+        let prep_max = prep.map_or_else(
+            || delay_ticks(initial_width),
+            |[base, extra]| u64::from(base + extra),
+        );
+        let transmit = prep_max + duty_pulses * u64::from(count) * width;
         let total = delay_ticks(recycle + 9e-6) + delay_ticks(at) + before_pulse + after_pulse;
         ensure!(
             transmit <= total / 10,
@@ -214,6 +260,7 @@ impl Windowed {
         );
         Ok(Self {
             train,
+            quadrature: prep,
             gap,
             long_gap,
             recycle: delay_ticks(recycle),
@@ -260,8 +307,20 @@ impl Windowed {
             0,
             INDEX,
         ];
-        setup.extend(table(2, &[0, 2, 0, 2]));
-        setup.extend([0xacd0_007f, 2, CTSS, 13]);
+        let [initial, window, receiver] = if self.quadrature.is_some() {
+            [2, 3, 4]
+        } else {
+            [0, 1, 2]
+        };
+        let phases = if self.quadrature.is_none() {
+            [0, 2, 0, 2]
+        } else if self.train != Train::Mrev8 {
+            [0, 2, 3, 1]
+        } else {
+            [0, 1, 2, 3]
+        };
+        setup.extend(table(receiver, &phases));
+        setup.extend([0xacd0_007f, receiver, CTSS, 13]);
         setup.extend([
             0xacd0_0065,
             20,
@@ -278,11 +337,37 @@ impl Windowed {
             0,
             ZERO_PHASE,
         ]);
+        if let Some([base, extra]) = self.quadrature {
+            setup.extend(table(0, &[base; 4]));
+            setup.extend([0xacd0_007f, 0, 2, 30]);
+            let increment = if self.train != Train::Mrev8 {
+                [0, 0, extra, extra.wrapping_neg()]
+            } else {
+                [0, extra, 0, extra.wrapping_neg()]
+            };
+            setup.extend(table(1, &increment));
+            setup.extend([
+                0xacd0_007f,
+                1,
+                2,
+                31,
+                0xacd0_0066,
+                30,
+                30,
+                31,
+                32,
+                0xacd0_0066,
+                31,
+                30,
+                31,
+                33,
+            ]);
+        }
         let mut events = vec![
             Event::PhaseCode(setup),
             fine_phase(PREP_PHASE),
-            Event::PhaseCode(table(0, &[0, 2, 0, 2])),
-            phase(PHASE_TABLE, Some([0, CTSS])),
+            Event::PhaseCode(table(initial, &phases)),
+            phase(PHASE_TABLE, Some([initial, CTSS])),
             Event::FinePower(self.initial_power),
             blank(0, false),
             blank(1, false),
@@ -305,7 +390,33 @@ impl Windowed {
                 ticks: 0,
             },
             Event::Delay(self.before_pulse),
-            Event::Pulse {
+        ];
+        if let Some([base, extra]) = self.quadrature {
+            let maximum = u64::from(base + extra);
+            events.extend([
+                Event::VariableDelay {
+                    register: 33,
+                    factor: 1,
+                    maximum,
+                },
+                Event::TransmitGate {
+                    channel: 0,
+                    on: true,
+                },
+                Event::VariableDelay {
+                    register: 32,
+                    factor: 1,
+                    maximum,
+                },
+                Event::TransmitGate {
+                    channel: 0,
+                    on: false,
+                },
+                fine_phase(ZERO_PHASE),
+                Event::Delay(self.after_pulse),
+            ]);
+        } else {
+            events.push(Event::Pulse {
                 channel: 0,
                 width: self.initial_width,
                 before: 0,
@@ -313,21 +424,21 @@ impl Windowed {
                 phase: PHASE_TABLE,
                 table: Some(crate::psg::custom::TablePhase {
                     definition: Vec::new(),
-                    lookup: [0, CTSS],
+                    lookup: [initial, CTSS],
                 }),
                 shape: None,
-            },
-            Event::Delay(if self.train.paired() {
-                0
-            } else {
-                self.after_pulse
-            }),
-            fine_phase(ZERO_PHASE),
+            });
+            if !self.train.paired() {
+                events.push(Event::Delay(self.after_pulse));
+            }
+            events.push(fine_phase(ZERO_PHASE));
+        }
+        events.extend([
             blank(1, true),
-            Event::PhaseCode(table(1, &[0; 4])),
-            Event::PhaseCode(vec![0xacd0_007f, 1, 2, BASE_PHASE]),
+            Event::PhaseCode(table(window, &[0; 4])),
+            Event::PhaseCode(vec![0xacd0_007f, window, 2, BASE_PHASE]),
             Event::FinePower(self.power),
-        ];
+        ]);
 
         if self.train == Train::Br24 {
             events.push(blank(0, false));
@@ -364,6 +475,47 @@ impl Windowed {
                         on: false,
                     },
                 ]);
+            }
+        } else if self.train == Train::Swwhh4 {
+            body.extend([
+                blank(0, true),
+                Event::ReceiverGate {
+                    on: true,
+                    ticks: self.recovery,
+                },
+                Event::Delay(self.acquisition_delay),
+                Event::Acquire(self.sample),
+                Event::ReceiverGate {
+                    on: false,
+                    ticks: 0,
+                },
+                blank(0, false),
+            ]);
+            for pulse in 0..4 {
+                if pulse == 2 {
+                    body.push(Event::Delay(self.long_gap));
+                }
+                self.window_phase(&mut body, pulse == 0);
+                body.push(phase(STEP_PHASE, None));
+                if pulse % 2 == 0 {
+                    body.extend([
+                        Event::Delay(self.before_pulse),
+                        Event::TransmitGate {
+                            channel: 0,
+                            on: true,
+                        },
+                        Event::Delay(self.width),
+                    ]);
+                } else {
+                    body.extend([
+                        Event::Delay(self.width),
+                        Event::TransmitGate {
+                            channel: 0,
+                            on: false,
+                        },
+                        Event::Delay(self.after_pulse),
+                    ]);
+                }
             }
         } else {
             if self.train == Train::Mrev8 {

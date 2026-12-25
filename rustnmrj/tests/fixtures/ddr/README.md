@@ -294,3 +294,5 @@ capacity reply and requires the host to retry the query before download.
   receiver recovery, pulse phase, and all six hardware loop records.
 - BR24 and MREV8 compare the longer cycles and independent
   transmitter recovery intervals with the original controller output.
+- Quadrature BR24 and MREV8 and SWWHH4 compare the firmware phase lookup,
+  real-time preparation widths, and raw sampling windows.
