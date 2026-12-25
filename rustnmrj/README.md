@@ -78,7 +78,7 @@ requires time-domain solvent filtering to be off.
 
 On INOVA and Mercury, a firmware stop can finish returning data before it
 is ready to accept another write. RustNMRJ preserves complete FIDs, waits
-for the matching channel-1 stop and its own `SYSTEM_READY`, and logs an unconfirmed
+for the matching channel-1 stop and `SYSTEM_READY`, and logs an unconfirmed
 cleanup if that sequence is missing. The in-process reservation then holds
 further acquisition and hardware-setting requests for that console.
 
@@ -93,6 +93,19 @@ complete archive blocks already received.
 The VNMR command field stays above the graphics canvas.
 Use the usual spelling for the native commands currently available:
 
+- `rtx('template','current','keep','noclear')` loads eligible template
+  records while preserving locked CURRENT settings. `'rt'` also imports
+  unlocked template records and `'clear'` removes the lock from copied records.
+- `fread('file','current')` merges an imported parameter set. Use
+  `fread('file','usertree')` for an independent scratch tree and
+  `fread('','usertree')` to clear it. `getdim('archive.fid')` reads that
+  archive through the stock macro.
+- `setprotect('parameter','on',16384)` updates the protection mask in
+  CURRENT. It supports `set`, `off`, `clear`, `getval`, `ison` and `list`
+  in CURRENT or USERTREE. The mask stays with the in-memory parameter
+  record and can be saved separately. Saved FID files are untouched.
+- `rtv('archive','phase','$values'):$count` imports every saved phase into
+  the active macro. `$values[2]` reads the second element.
 - `rt('path')` opens a VNMR experiment directory.
 - `svf('path')` or **File → Save FID As…** saves a VNMR `.fid` archive with the
   acquired settings, current processing and display edits, experiment text,

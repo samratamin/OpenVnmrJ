@@ -371,6 +371,7 @@ struct App {
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
     processed_parameters: Option<fid::Parameters>,
+    user_parameters: Option<RecalledParameters>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
     save_task: Option<Receiver<Result<PathBuf, String>>>,
     two_d_task: Option<Receiver<Result<Processed2d, String>>>,
@@ -443,6 +444,7 @@ impl App {
             notice: None,
             loaded: None,
             processed_parameters: None,
+            user_parameters: None,
             data_task: None,
             save_task: None,
             two_d_task: None,
@@ -2549,6 +2551,534 @@ mod retrieval_tests {
         assert_eq!(std::fs::read(path).unwrap(), original);
         run(&format!("rt('{}')", archive.display()), &mut app);
         assert!(app.processed_parameters.is_none());
+    }
+
+    #[test]
+    fn rtv_copies_full_saved_records_and_runs_the_current_fixpar_once() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("system");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        std::fs::write(
+            runtime.join("maclib/fixpar"),
+            "echo('copied parameter callback')\n",
+        )
+        .unwrap();
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let template = root.path().join("incoming.par");
+        std::fs::create_dir_all(&template).unwrap();
+        let procpar = template.join("procpar");
+        let fixture = b"phase 7 1 8 0 1 3 1 16384 0 64\n4 1 2 7 8\n3 1 2 7\n\
+            testlabels 2 2 80 0 0 4 1 4 1 64\n2 \"one\" \"two words\"\n2 \"one\" \"two words\"\n\
+            rfl 1 1 100 0 0 4 1 0 1 64\n1 19\n0\n\
+             lvl 1 1 100 0 0 4 1 0 1 64\n1 37\n0\n";
+        std::fs::write(&procpar, fixture).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        app.run_command(&format!("rt('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        let path = app.current_procpar().unwrap();
+        let original_trace = app.loaded.as_ref().unwrap().fid.points.clone();
+        app.run_command("rp=13\nfn=128", false);
+        settle(&mut app, &ctx);
+        app.run_command(
+            &format!("rtv('{}','phase','99','testlabels')", template.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(app.current_procpar(), Some(path));
+        assert_eq!(
+            app.current_parameters().unwrap().values("phase").unwrap(),
+            ["1", "2", "7", "8"]
+        );
+        assert!(!app.current_parameters().unwrap().is_active("phase"));
+        assert_eq!(
+            app.current_parameters()
+                .unwrap()
+                .values("testlabels")
+                .unwrap(),
+            ["one", "two words"]
+        );
+        assert_eq!(app.read_parameter("rp", 1).unwrap(), Value::Real(13.0));
+        assert_eq!(app.read_parameter("fn", 1).unwrap(), Value::Real(128.0));
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, original_trace);
+        assert_eq!(
+            app.processed_parameters().unwrap().values("phase").unwrap(),
+            ["1", "2"]
+        );
+        assert_eq!(
+            app.transcript
+                .lines()
+                .filter(|line| line.contains("copied parameter callback"))
+                .count(),
+            1
+        );
+
+        app.run_command(
+            &format!("rtv('{}','rfl','missing')", template.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("cannot retrieve variable missing")
+        );
+        assert_eq!(app.read_parameter("rfl", 1).unwrap(), Value::Real(19.0));
+        assert_eq!(
+            app.transcript
+                .lines()
+                .filter(|line| line.contains("copied parameter callback"))
+                .count(),
+            1
+        );
+        std::fs::write(
+            root.path().join("system/maclib/fixpar"),
+            "fixtures_missing_callback_command
+",
+        )
+        .unwrap();
+        app.run_command(
+            &format!(
+                "rtv('{}','rfl') echo('continued after fixpar')",
+                template.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("fixpar:"));
+        assert!(app.transcript.contains("continued after fixpar"));
+        app.build_plot();
+        let before = app.curve.points[0].y;
+        app.run_command(&format!("rtv('{}','lvl')", template.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_ne!(app.curve.points[0].y, before);
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, original_trace);
+    }
+
+    #[test]
+    fn rtx_preserves_locked_current_parameters_and_reads_stock_solidspack_module() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/saved-templates/solidspack-sample1");
+        let root = tempfile::tempdir().unwrap();
+        let seed = root.path().join("seed");
+        std::fs::write(
+            &seed,
+            b"nuc1nt 1 1 1e7 -1e7 1 2 1 16384 1 64
+1 16
+0
+              nuc2nt 1 1 100 0 1 2 1 0 1 64
+1 42
+0
+",
+        )
+        .unwrap();
+        let replacement = root.path().join("later");
+        std::fs::create_dir(root.path().join("later.par")).unwrap();
+        std::fs::create_dir(root.path().join("later.fid")).unwrap();
+        std::fs::write(
+            root.path().join("later.fid/procpar"),
+            b"nuc2nt 1 1 100 0 1 2 1 0 1 64
+1 24
+0
+              newsetting 7 1 8 0 1 3 1 24577 0 64
+4 1 2 7 8
+3 1 2 7
+              optional 2 2 80 0 0 4 1 0 1 64
+1 \"new\"
+0
+",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime: root.path().to_owned(),
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        app.run_command(&format!("rt('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        let path = app.current_procpar();
+        let before = app.loaded.as_ref().unwrap().fid.points.clone();
+        for command in [
+            format!("rtv('{}','nuc1nt','nuc2nt')", seed.display()),
+            format!("rtx('{}','current','keep','noclear')", sample.display()),
+            format!("rtx('{}')", replacement.display()),
+        ] {
+            app.run_command(&command, false);
+            settle(&mut app, &ctx);
+            assert!(app.last_error.is_none(), "{command} {:?}", app.last_error);
+        }
+        let current = app.current_parameters().unwrap();
+        assert_eq!(current.number("nuc1nt"), Some(16.0));
+        assert_eq!(current.number("nuc2nt"), Some(-1.0));
+        assert_eq!(current.text("XXnusfilename"), Some("xx"));
+        assert_eq!(current.values("newsetting").unwrap(), ["1", "2", "7", "8"]);
+        assert!(!current.is_active("newsetting"));
+        assert!(current.text("optional").is_none());
+        let current_bytes = app.inova_template.as_ref().unwrap().bytes.clone();
+        let records = std::str::from_utf8(&current_bytes).unwrap();
+        assert!(records.contains("newsetting 7 1 8 0 1 3 1 8193 0 64"));
+        assert!(records.contains(
+            "nuc1nt 1 1 1e7 -1e7 1 2 1 16384 1 64
+1 16
+0"
+        ));
+        app.run_command(
+            &format!("rtx('{}','current','rt','noclear')", replacement.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let current = app.current_parameters().unwrap();
+        assert_eq!(current.number("nuc2nt"), Some(-1.0));
+        assert_eq!(current.text("optional"), Some("new"));
+        assert_eq!(app.current_procpar(), path);
+        assert!(
+            app.processed_parameters()
+                .unwrap()
+                .number("nuc1nt")
+                .is_none()
+        );
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, before);
+    }
+
+    #[test]
+    fn rtv_reads_full_local_arrays_and_preserves_legacy_noabort_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("vnmr");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        let file = root.path().join("record");
+        std::fs::write(
+            &file,
+            b"phase 7 1 8 0 1 3 1 0 1 64
+3 1 2 8
+0
+            labels 2 2 80 0 0 4 1 0 1 64
+2 \"one\" \"two words\"
+0
+",
+        )
+        .unwrap();
+        let macro_path = runtime.join("maclib/readlocals");
+        let name = file.display();
+        std::fs::write(
+            &macro_path,
+            format!(
+                "$a=11 $n=99 rtv('{name}','phase','$a'):$n echo('real-array',$n,$a[2],$a[3]) \
+             rtv('{name}','noabort','phase','2e1'):$item echo('quoted-index',$item) \
+             rtv('{name}','noabort','phase',' 2 '):$item echo('quoted-spaces',$item) \
+             rtv('{name}','labels','$label'):$n echo('text-array',$n,$label[2]) \
+             rtv('{name}','noabort','missing','$a'):$n echo('missing-parameter',$n,$a[2]) \
+             $n=99 rtv('{name}.fid','noabort','phase','$a'):$n echo('missing-archive',$n,$a[2]) \
+             $a[2]=7 echo('edited',$a[1],$a[2],$a[3])"
+            ),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        app.run_command("readlocals", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for expected in [
+            "real-array 3 2 8",
+            "quoted-index 2",
+            "quoted-spaces 2",
+            "text-array 2 two words",
+            "missing-parameter 0 2",
+            "missing-archive 99 2",
+            "edited 1 7 8",
+        ] {
+            assert!(
+                app.transcript.contains(expected),
+                "missing {expected}: {}",
+                app.transcript
+            );
+        }
+    }
+
+    #[test]
+    fn setprotect_uses_current_and_user_metadata_without_changing_values() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("procpar");
+        let records = b"aProtect 1 1 100 0 1 1 1 0 1 64\n1 7\n0\n\
+            bProtect 1 1 100 0 1 1 1 0 1 64\n1 11\n0\n\
+            cProtect 1 1 100 0 1 1 1 0 1 64\n1 20\n0\n";
+        std::fs::write(&path, records).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(&format!("fread('{}','current')", path.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        app.run_command(
+            "setprotect('aProtect bProtect','set',16385)\n\
+             setprotect('cProtect','set',18434)\n\
+             setprotect('aProtect','getval'):$a setprotect('bProtect','ison',16384):$b\n\
+             setprotect('absentProtect','getval'):$c setprotect('absentProtect','ison',1):$d\n\
+             echo('before',$a,$b,$c,$d)\n\
+             setprotect('aProtect, bProtect','off',16384) setprotect('aProtect','on',4)\n\
+             setprotect('aProtect','getval'):$a setprotect('bProtect','getval'):$b\n\
+             setprotect('cProtect','getval'):$c echo('off',$a,$b,$c)\n\
+             setprotect('ignored','clear',16384)\n\
+             setprotect('cProtect','getval'):$c echo('clear',$a,$b,$c)\n\
+             setprotect('aProtect,cProtect,bProtect','off',1)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_ref()
+                .unwrap()
+                .contains("protection setting for cProtect is disallowed")
+        );
+        for expected in ["before 16385 1 0 -1", "off 5 1 18434", "clear 5 1 2050"] {
+            assert!(app.transcript.lines().any(|line| line == expected));
+        }
+        app.run_command(
+            &format!(
+                "fread('{}','usertree')\n\
+                 setprotect('aProtect','on',8,'usertree')\n\
+                 setprotect('aProtect','getval','usertree'):$u\n\
+                 setprotect('aProtect','getval'):$a setprotect('bProtect','getval'):$b\n\
+                 setprotect('ignored','list',1):$list\n\
+                 echo('separate',$u,$a,$b,$list)\n\
+                 echo('values',aProtect,bProtect,cProtect)",
+                path.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("separate 8 4 1 bProtect "));
+        assert!(app.transcript.contains("values 7 11 20"));
+        assert_eq!(std::fs::read(path).unwrap(), records);
+        let indexed = root.path().join("indexed.procpar");
+        std::fs::write(&indexed, b"indexed 1 1 1 1 1 2 1 0 1 64\n1 20\n0\n").unwrap();
+        app.run_command(
+            &format!(
+                "fread('{}','current') setprotect('indexed','set',-1)",
+                indexed.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let mut system = fid::Parameters::default();
+        system.set("parmin", "10".into());
+        system.set("parmax", "31".into());
+        assert_eq!(
+            app.current_parameters().unwrap().bounds("indexed", &system),
+            Some((10.0, 31.0))
+        );
+
+        let stored =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let archive = root.path().join("inactive-fn.fid");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::copy(stored.join("fid"), archive.join("fid")).unwrap();
+        let saved = std::fs::read(stored.join("procpar")).unwrap();
+        let inactive = crate::fid::edit_archive_parameters(
+            saved,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::from([("fn".to_owned(), false)]),
+            true,
+        )
+        .unwrap();
+        std::fs::write(archive.join("procpar"), inactive).unwrap();
+        app.run_command(&format!("rt('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        assert!(!app.current_parameters().unwrap().is_active("fn"));
+        app.run_command(
+            "setprotect('fn','on',16384) off('fn','current'):$inactive echo('still inactive',$inactive)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("still inactive 1"));
+        let acquired = &app.loaded.as_ref().unwrap().dataset.params;
+        assert!(!app.processing_parameters(acquired).is_active("fn"));
+    }
+
+    #[test]
+    fn fread_uses_session_tree_and_stock_getdim_can_read_an_archive_path() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("vnmr");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        let stock = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src/common/maclib/getdim");
+        std::fs::copy(stock, runtime.join("maclib/getdim")).unwrap();
+        let data = fixtures.join("four-trace/raw-stock.fid");
+        let isolated = root.path().join("isolated");
+        std::fs::write(
+            &isolated,
+            b"sw1 1 1 8192 0 1 2 1 0 0 64
+2 4242 4343
+0
+",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime,
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        app.run_command(&format!("rt('{}')", data.display()), false);
+        settle(&mut app, &ctx);
+        let initial_sw = app.current_parameters().unwrap().number("sw1");
+        let initial_ni = app.current_parameters().unwrap().number("ni").unwrap();
+        let data_before = app.loaded.as_ref().unwrap().fid.points.clone();
+        let current_path = app.current_procpar();
+        app.run_command(
+            &format!(
+                "fread('{}','usertree') getvalue('sw1',2,'usertree'):$sw echo($sw)",
+                isolated.display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains("4343"));
+        app.run_command(
+            &format!(
+                "getdim('{}'):$dim,$n1,$n2,$n3 echo($dim,$n1,$n2,$n3) exists('sw1','parameter','usertree'):$e echo('scratch-count',$e)",
+                data.display(),
+            ), false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(
+            app.transcript.contains(&format!("2 {initial_ni} 0 0")),
+            "{}",
+            app.transcript
+        );
+        assert!(
+            app.transcript.contains("scratch-count 0"),
+            "{}",
+            app.transcript
+        );
+        assert!(app.user_parameters.is_none());
+        assert_eq!(app.current_parameters().unwrap().number("sw1"), initial_sw);
+        assert_eq!(app.current_procpar(), current_path);
+        assert_eq!(app.loaded.as_ref().unwrap().fid.points, data_before);
+        app.run_command(
+            &format!(
+                "$dim=9 $n1=55 getdim('{}'):$dim,$n1 echo('missing',$dim,$n1)",
+                root.path().join("missing.fid").display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(
+            app.transcript.contains("missing 0 55"),
+            "{}",
+            app.transcript
+        );
+    }
+
+    #[test]
+    fn fread_value_merge_preserves_record_metadata_and_reset_is_atomic() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("current");
+        std::fs::write(
+            &current,
+            b"width 7 1 8 0 1 2 1 24577 0 64
+2 1 2
+2 1 2
+",
+        )
+        .unwrap();
+        let other = root.path().join("other");
+        std::fs::write(
+            &other,
+            b"width 1 1 99 0 0 2 1 0 1 64
+3 7 8 9
+0
+            fresh 2 2 80 0 0 4 1 0 1 64
+1 \"fresh string\"
+0
+",
+        )
+        .unwrap();
+        let malformed = root.path().join("malformed");
+        std::fs::write(
+            &malformed,
+            b"incomplete header
+",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(
+            Profile {
+                runtime: root.path().to_owned(),
+                ..Profile::default()
+            },
+            ctx.clone(),
+        );
+        for command in [
+            format!("fread('{}','usertree')", current.display()),
+            format!(
+                "fread('{}','usertree','acquisition','value')",
+                other.display()
+            ),
+            format!("fread('{}','usertree','newonly')", other.display()),
+        ] {
+            app.run_command(&command, false);
+            settle(&mut app, &ctx);
+            assert!(app.last_error.is_none(), "{command} {:?}", app.last_error);
+        }
+        let tree = app.user_parameters.as_ref().unwrap();
+        assert!(!tree.parameters.is_active("width"));
+        assert_eq!(tree.parameters.values("width").unwrap(), ["7", "8", "9"]);
+        assert_eq!(tree.parameters.text("fresh"), Some("fresh string"));
+        let before = tree.bytes.clone();
+        assert!(std::str::from_utf8(&before).unwrap().contains(
+            "width 7 1 8 0 1 2 1 24577 0 64
+3 7 8 9
+2 1 2"
+        ));
+        app.run_command(
+            &format!("fread('{}','usertree','reset')", malformed.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_some());
+        assert_eq!(app.user_parameters.as_ref().unwrap().bytes, before);
+        app.run_command(
+            &format!("fread('{}','usertree','reset','display')", other.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let tree = app.user_parameters.as_ref().unwrap();
+        assert!(tree.parameters.values("width").is_none());
+        assert_eq!(tree.parameters.text("fresh"), Some("fresh string"));
     }
 
     #[test]

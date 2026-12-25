@@ -1,13 +1,14 @@
 use crate::{
     App,
     appdirs::AppDirs,
-    fid::Parameters,
-    magic::{self, ReturnSlots, Value},
+    fid::{ImportMode, Parameters},
+    magic::{self, ReturnSlots, SavedArray, Value},
     native::{self, Command},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -23,6 +24,7 @@ pub(crate) type Reply = Sender<Result<Option<ReturnSlots>>>;
 
 enum Event {
     Request(Request, Reply),
+    ReadSavedArray(String, String, bool, Sender<Result<SavedArray>>),
     Finished(Result<()>),
 }
 
@@ -80,6 +82,26 @@ impl magic::Host for Client {
         Ok(())
     }
 
+    fn read_saved_array(
+        &mut self,
+        path: &str,
+        parameter: &str,
+        noabort: bool,
+    ) -> Result<SavedArray> {
+        let (answer, result) = mpsc::channel();
+        self.0
+            .send(Event::ReadSavedArray(
+                path.to_owned(),
+                parameter.to_owned(),
+                noabort,
+                answer,
+            ))
+            .ok()
+            .context("VNMR workspace closed")?;
+        self.1.request_repaint();
+        result.recv().context("VNMR workspace closed")?
+    }
+
     fn call(
         &mut self,
         name: &str,
@@ -95,6 +117,7 @@ enum ParameterTree {
     Current,
     Processed,
     Global,
+    User,
 }
 
 impl ParameterTree {
@@ -103,6 +126,7 @@ impl ParameterTree {
             "current" => Ok(Self::Current),
             "processed" => Ok(Self::Processed),
             "global" => Ok(Self::Global),
+            "usertree" => Ok(Self::User),
             _ => bail!("Unknown VNMR parameter tree {name:?}"),
         }
     }
@@ -203,6 +227,16 @@ impl App {
                 }
                 self.macro_task = Some(task);
             }
+            Ok(Event::ReadSavedArray(path, parameter, noabort, reply)) => {
+                let result = crate::archive::read_saved_array(
+                    self.current_procpar().as_deref(),
+                    &path,
+                    &parameter,
+                    noabort,
+                );
+                let _ = reply.send(result);
+                self.macro_task = Some(task);
+            }
             Ok(Event::Finished(Ok(()))) => {}
             Ok(Event::Finished(Err(error))) => self.data_error(format!("{error:#}")),
             Err(TryRecvError::Empty) => self.macro_task = Some(task),
@@ -210,6 +244,366 @@ impl App {
                 self.data_error("The VNMR macro worker stopped unexpectedly".into())
             }
         }
+    }
+
+    fn current_parameter_records(&self) -> Result<(Vec<u8>, String)> {
+        let (original, notes) = if let Some(current) = &self.inova_template {
+            (current.bytes.clone(), current.notes.clone())
+        } else {
+            let loaded = self
+                .loaded
+                .as_ref()
+                .context("Open a VNMR experiment first")?;
+            let bytes = loaded
+                .dataset
+                .parameter_bytes
+                .clone()
+                .context("The open experiment has no saved parameters")?;
+            (bytes, loaded.notes.clone())
+        };
+        let base = crate::fid::edit_archive_parameters(
+            original.to_vec(),
+            &self.recipe,
+            &self.recipe_active,
+            false,
+        )?;
+        Ok((base, notes))
+    }
+
+    fn apply_current_parameter_records(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        notes: String,
+        names: Vec<String>,
+    ) -> Result<()> {
+        let selected = super::RecalledParameters::from_bytes(path, bytes, notes)?;
+        if self.inova_template.is_none() {
+            for key in ["rp", "lp", "lb", "fn"] {
+                if !names.iter().any(|name| name == key)
+                    && !self.recipe.contains_key(key)
+                    && let Ok(value) = self.read_parameter(key, 1)
+                {
+                    let active = self
+                        .current_parameters()
+                        .is_some_and(|parameters| parameters.is_active(key));
+                    self.recipe.insert(key.to_owned(), value);
+                    self.recipe_active.entry(key.to_owned()).or_insert(active);
+                }
+            }
+        }
+        let refresh = names
+            .iter()
+            .any(|key| matches!(key.as_str(), "rp" | "lp" | "lvl" | "tlt"));
+        for key in names {
+            self.recipe.remove(&key);
+            self.recipe_active.remove(&key);
+            match key.as_str() {
+                "rp" => self.phase = selected.parameters.number("rp").unwrap_or_default() as f32,
+                "lp" => {
+                    self.first_order_phase =
+                        selected.parameters.number("lp").unwrap_or_default() as f32
+                }
+                "lb" => self.line_broadening = None,
+                "fn" => self.fourier_points = None,
+                _ => {}
+            }
+        }
+        self.inova_template = Some(selected);
+        self.compiled_program = None;
+        if refresh {
+            self.build_plot();
+        }
+        Ok(())
+    }
+
+    fn copy_saved_parameters(&mut self, args: &[Value]) -> Result<()> {
+        let path = self
+            .current_procpar()
+            .context("Open a VNMR experiment first")?;
+        let (incoming, names, missing) = crate::archive::copy_parameters(Some(&path), args)?;
+        if !names.is_empty() {
+            let (base, notes) = self.current_parameter_records()?;
+            let bytes = crate::fid::overlay_archive_records(&base, &incoming, |key, _| {
+                names.iter().any(|name| name == key)
+            })?;
+            self.apply_current_parameter_records(path, bytes, notes, names)?;
+        }
+        if let Some(name) = missing {
+            bail!("rtv: cannot retrieve variable {name}");
+        }
+        Ok(())
+    }
+
+    fn read_parameter_file(&mut self, args: &[Value]) -> Result<()> {
+        let [source, options @ ..] = args else {
+            bail!("Use fread('path','current')");
+        };
+        ensure!(options.len() <= 3, "fread accepts at most four arguments");
+        let tree = ParameterTree::parse(
+            options
+                .first()
+                .map(Value::text)
+                .transpose()?
+                .unwrap_or("current"),
+        )?;
+        ensure!(
+            matches!(tree, ParameterTree::Current | ParameterTree::User),
+            "fread currently supports CURRENT and USERTREE"
+        );
+        let source = source.text()?;
+        if source.is_empty() && tree == ParameterTree::User && options.len() == 1 {
+            self.user_parameters = None;
+            return Ok(());
+        }
+        ensure!(!source.is_empty(), "Provide a VNMR parameter file to fread");
+        let mut group = None;
+        let mut mode = ImportMode::Merge;
+        for option in options.iter().skip(1) {
+            let flag = option.text()?;
+            let selection = match flag {
+                "reset" => Some(ImportMode::Reset),
+                "value" => Some(ImportMode::Values),
+                "newonly" => Some(ImportMode::NewOnly),
+                _ => None,
+            };
+            if let Some(selection) = selection {
+                ensure!(
+                    mode == ImportMode::Merge || mode == selection,
+                    "fread reset, value and newonly are mutually exclusive"
+                );
+                mode = selection;
+            } else {
+                group = Some(match flag {
+                    "all" => 0,
+                    "sample" => 1,
+                    "acquisition" => 2,
+                    "processing" => 3,
+                    "display" => 4,
+                    "spin" => 5,
+                    _ => bail!("fread: illegal argument {flag}"),
+                });
+            }
+        }
+        let path = PathBuf::from(source);
+        let incoming = crate::archive::read_parameter_file(&path)?;
+        if tree == ParameterTree::User {
+            let base = self
+                .user_parameters
+                .as_ref()
+                .map_or(&[][..], |tree| &tree.bytes);
+            let (bytes, _) = crate::fid::import_archive_records(base, &incoming, mode, group)?;
+            self.user_parameters = Some(super::RecalledParameters::from_bytes(
+                path,
+                bytes,
+                String::new(),
+            )?);
+        } else {
+            let current = self.current_procpar().unwrap_or(path);
+            let (base, notes) = if self.inova_template.is_some() || self.loaded.is_some() {
+                self.current_parameter_records()?
+            } else {
+                (Vec::new(), String::new())
+            };
+            let (bytes, names) = crate::fid::import_archive_records(&base, &incoming, mode, group)?;
+            if !names.is_empty() {
+                self.apply_current_parameter_records(current, bytes, notes, names)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn import_locked_parameters(&mut self, args: &[Value]) -> Result<()> {
+        let [source, options @ ..] = args else {
+            bail!("Use rtx('path','current','keep','noclear')");
+        };
+        ensure!(options.len() <= 3, "rtx accepts at most four arguments");
+        let tree = options
+            .first()
+            .map(Value::text)
+            .transpose()?
+            .unwrap_or("current");
+        ensure!(
+            tree == "current",
+            "rtx currently supports the CURRENT parameter tree"
+        );
+        let replace_unlocked = options.get(1).is_some_and(|value| value.display() == "rt");
+        let clear_lock = options
+            .get(2)
+            .is_none_or(|value| value.display() != "noclear");
+        let source = std::path::Path::new(source.text()?);
+        ensure!(
+            !source.as_os_str().is_empty(),
+            "Provide a VNMR parameter file to rtx"
+        );
+        let incoming = crate::archive::locked_template(source)?;
+        let path = self
+            .current_procpar()
+            .context("Open a VNMR experiment first")?;
+        let (base, notes) = self.current_parameter_records()?;
+        let (bytes, changed) = crate::fid::merge_locked_archive_records(
+            &base,
+            &incoming,
+            replace_unlocked,
+            clear_lock,
+        )?;
+        if !changed.is_empty() {
+            self.apply_current_parameter_records(path, bytes, notes, changed)?;
+        }
+        Ok(())
+    }
+
+    fn setprotect(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
+        const PROTECT_MASK: i32 = 2048;
+        let [name, operation, options @ ..] = args else {
+            bail!("Use setprotect('name','operation',bits,'tree')");
+        };
+        ensure!(
+            options.len() <= 2,
+            "setprotect accepts at most four arguments"
+        );
+        let name = name.text()?;
+        let operation = operation.text()?;
+        let option = options.first().map(Value::display).unwrap_or_default();
+        let number = option.trim_ascii().parse::<f64>().ok();
+        let tree = if operation == "getval" && options.len() == 1 && number.is_none() {
+            option.as_str()
+        } else if let Some(tree) = options.get(1) {
+            tree.text()?
+        } else {
+            "current"
+        };
+        let tree = ParameterTree::parse(tree)?;
+        ensure!(
+            matches!(tree, ParameterTree::Current | ParameterTree::User),
+            "setprotect currently supports CURRENT and USERTREE"
+        );
+        let mask = if operation == "getval" || options.is_empty() {
+            0
+        } else {
+            let number = number
+                .context("Expected a numeric protection mask")?
+                .trunc();
+            ensure!(
+                (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number),
+                "Protection mask exceeds the VNMR integer range"
+            );
+            number as i32
+        };
+        let current_path = self.current_procpar();
+        let (bytes, notes) = match tree {
+            ParameterTree::Current if current_path.is_some() => self.current_parameter_records()?,
+            ParameterTree::User => self.user_parameters.as_ref().map_or_else(
+                || (Vec::new(), String::new()),
+                |tree| (tree.bytes.to_vec(), tree.notes.clone()),
+            ),
+            _ => (Vec::new(), String::new()),
+        };
+        let protections = crate::fid::archive_protection_masks(&bytes)?;
+        let result = match operation {
+            "getval" => {
+                let value = protections.get(name);
+                let message = value.map_or_else(
+                    || format!("setprotect: variable \"{name}\" does not exist"),
+                    |value| format!("setprotect: variable \"{name}\" has protection value {value}"),
+                );
+                Some((
+                    Value::Real(f64::from(value.copied().unwrap_or_default())),
+                    message,
+                ))
+            }
+            "ison" => {
+                let (value, message) = match protections.get(name) {
+                    Some(value) if value & mask == mask => (
+                        1,
+                        format!("setprotect: variable \"{name}\" does have protection {mask} set"),
+                    ),
+                    Some(_) => (
+                        0,
+                        format!(
+                            "setprotect: variable \"{name}\" does not have protection {mask} set"
+                        ),
+                    ),
+                    None => (
+                        -1,
+                        format!("setprotect: variable \"{name}\" does not exist"),
+                    ),
+                };
+                Some((Value::Real(f64::from(value)), message))
+            }
+            "list" => {
+                let mut names = protections
+                    .iter()
+                    .filter(|(_, value)| *value & mask == mask)
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !names.is_empty() {
+                    names.push(' ');
+                }
+                let message = format!("Parameters with bits {mask} set are {names}");
+                Some((Value::Text(names), message))
+            }
+            _ => None,
+        };
+        if let Some((value, message)) = result {
+            if wanted == 0 {
+                self.append_transcript(&message);
+                return Ok(Vec::new());
+            }
+            return Ok(vec![value]);
+        }
+
+        ensure!(
+            matches!(operation, "set" | "on" | "off" | "clear"),
+            "Unknown setprotect operation {operation:?}"
+        );
+        let mut changes = BTreeMap::new();
+        let mut error = None;
+        if operation == "clear" {
+            for (name, value) in protections {
+                if value & mask != 0 {
+                    changes.insert(name, value & !mask);
+                }
+            }
+        } else {
+            for name in name.split([' ', ',', '\t']).filter(|name| !name.is_empty()) {
+                let Some(value) = changes.get(name).or_else(|| protections.get(name)).copied()
+                else {
+                    error = Some(format!("setprotect: variable \"{name}\" does not exist"));
+                    break;
+                };
+                if value & PROTECT_MASK != 0 {
+                    error = Some(format!("protection setting for {name} is disallowed"));
+                    break;
+                }
+                let update = match operation {
+                    "set" => mask,
+                    "on" => value | mask,
+                    "off" => value & !mask,
+                    _ => unreachable!("setprotect operation checked above"),
+                };
+                if value != update {
+                    changes.insert(name.to_owned(), update);
+                }
+            }
+        }
+        if !changes.is_empty() {
+            let bytes = crate::fid::edit_archive_protection_masks(&bytes, &changes)?;
+            if let Some(current) = current_path.filter(|_| tree == ParameterTree::Current) {
+                self.apply_current_parameter_records(current, bytes, notes, Vec::new())?;
+            } else if let Some(user) = &self.user_parameters {
+                self.user_parameters = Some(super::RecalledParameters::from_bytes(
+                    user.path.clone(),
+                    bytes,
+                    notes,
+                )?);
+            }
+        }
+        if let Some(error) = error {
+            bail!("{error}");
+        }
+        Ok(Vec::new())
     }
 
     pub(crate) fn read_parameter(&self, name: &str, index: usize) -> Result<Value> {
@@ -439,6 +833,10 @@ impl App {
         match tree {
             ParameterTree::Current => Ok(self.current_parameters().map(Cow::Borrowed)),
             ParameterTree::Processed => Ok(self.processed_parameters().map(Cow::Borrowed)),
+            ParameterTree::User => Ok(self
+                .user_parameters
+                .as_ref()
+                .map(|tree| Cow::Borrowed(&tree.parameters))),
             ParameterTree::Global => self
                 .profile
                 .vnmr_globals_file()
@@ -695,6 +1093,19 @@ impl App {
                     Vec::new()
                 }));
             }
+            "setprotect" => return self.setprotect(args, wanted).map(Some),
+            "fread" => {
+                self.read_parameter_file(args)?;
+                return Ok(Some(Vec::new()));
+            }
+            "rtx" => {
+                self.import_locked_parameters(args)?;
+                return Ok(Some(Vec::new()));
+            }
+            "rtv" if wanted == 0 => {
+                self.copy_saved_parameters(args)?;
+                return Ok(Some(Vec::new()));
+            }
             "rtv" => {
                 return crate::archive::read_values(
                     self.current_procpar().as_deref(),
@@ -826,8 +1237,7 @@ impl App {
                 };
                 return Ok(Some(vec![Value::Real(result)]));
             }
-            "getdim" => {
-                ensure!(args.is_empty(), "getdim takes no arguments");
+            "getdim" if args.is_empty() => {
                 let params = &self
                     .loaded
                     .as_ref()

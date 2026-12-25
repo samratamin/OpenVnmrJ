@@ -49,9 +49,23 @@ pub(crate) fn filled_slots(values: Vec<Value>) -> ReturnSlots {
     values.into_iter().map(Some).collect()
 }
 
+pub(crate) enum SavedArray {
+    MissingArchive,
+    MissingParameter,
+    Values(Vec<Value>),
+}
+
 pub(crate) trait Host {
     fn read(&mut self, name: &str, index: usize) -> Result<Value>;
     fn assign(&mut self, name: &str, index: usize, value: Value) -> Result<()>;
+    fn read_saved_array(
+        &mut self,
+        path: &str,
+        parameter: &str,
+        noabort: bool,
+    ) -> Result<SavedArray> {
+        crate::archive::read_saved_array(None, path, parameter, noabort)
+    }
     fn call(
         &mut self,
         name: &str,
@@ -502,7 +516,27 @@ fn binary(token: &Token) -> Option<(u8, Binary)> {
     })
 }
 
-type Frame = BTreeMap<String, Value>;
+fn saved_array_arguments(values: &[Value]) -> Option<(&str, &str, &str, bool)> {
+    let (path, parameter, destination, noabort) = match values {
+        [path, parameter, destination] => (path, parameter, destination, false),
+        [path, Value::Text(flag), parameter, destination] if flag == "noabort" => {
+            (path, parameter, destination, true)
+        }
+        _ => return None,
+    };
+    let destination = destination.text().ok()?;
+    if !destination.starts_with('$') {
+        return None;
+    }
+    Some((
+        path.text().ok()?,
+        parameter.text().ok()?,
+        destination,
+        noabort,
+    ))
+}
+
+type Frame = BTreeMap<String, Vec<Value>>;
 
 enum Flow {
     Next,
@@ -555,10 +589,39 @@ impl<H: Host> Machine<'_, H> {
             }
             StatementKind::Call(name, arguments, returns) => {
                 let values = self.evaluate_list(arguments, locals)?;
-                let output = match self.host.call(name, &values, returns.len())? {
-                    Some(output) => output,
-                    None => filled_slots(self.macro_call(name, &values, returns.len())?),
+                let output = if name == "rtv"
+                    && returns.len() == 1
+                    && let Some((path, parameter, destination, noabort)) =
+                        saved_array_arguments(&values)
+                {
+                    match self.host.read_saved_array(path, parameter, noabort)? {
+                        SavedArray::Values(elements) => {
+                            let count = elements.len() as f64;
+                            locals.insert(destination.to_owned(), elements);
+                            vec![Some(Value::Real(count))]
+                        }
+                        SavedArray::MissingArchive => Vec::new(),
+                        SavedArray::MissingParameter => vec![Some(Value::Real(0.0))],
+                    }
+                } else {
+                    match self.host.call(name, &values, returns.len())? {
+                        Some(output) => output,
+                        None => filled_slots(self.macro_call(name, &values, returns.len())?),
+                    }
                 };
+                if name == "rtv"
+                    && returns.is_empty()
+                    && self
+                        .directories
+                        .iter()
+                        .any(|directory| crate::appdirs::readable(&directory.join("fixpar")))
+                    && let Err(error) = self.macro_call("fixpar", &[], 0)
+                {
+                    // The original rtv reports the nested command error,
+                    // then lets the caller continue with its imported records.
+                    self.host
+                        .call("echo", &[Value::Text(format!("fixpar: {error:#}"))], 0)?;
+                }
                 // VNMR leaves each destination untouched if the call returns
                 // no value in that position.
                 for (destination, value) in returns.iter().zip(output) {
@@ -618,11 +681,11 @@ impl<H: Host> Machine<'_, H> {
         let (path, source) = self.find_macro(name)?;
         let program = parse(&source).with_context(|| format!("Reading {}", path.display()))?;
         let mut locals = BTreeMap::new();
-        locals.insert("$0".to_owned(), Value::Text(name.to_owned()));
-        locals.insert("$#".to_owned(), Value::Real(values.len() as f64));
-        locals.insert("$##".to_owned(), Value::Real(returns as f64));
+        locals.insert("$0".to_owned(), vec![Value::Text(name.to_owned())]);
+        locals.insert("$#".to_owned(), vec![Value::Real(values.len() as f64)]);
+        locals.insert("$##".to_owned(), vec![Value::Real(returns as f64)]);
         for (index, value) in values.iter().enumerate() {
-            locals.insert(format!("${}", index + 1), value.clone());
+            locals.insert(format!("${}", index + 1), vec![value.clone()]);
         }
         self.frames += 1;
         let outcome = self
@@ -684,8 +747,20 @@ impl<H: Host> Machine<'_, H> {
     fn assign(&mut self, variable: &Variable, value: Value, locals: &mut Frame) -> Result<()> {
         let index = self.index(variable, locals)?;
         if variable.name.starts_with('$') {
-            ensure!(index == 1, "Local arrays are pending");
-            locals.insert(variable.name.clone(), value);
+            if variable.index.is_none() {
+                locals.insert(variable.name.clone(), vec![value]);
+            } else {
+                let array = locals.entry(variable.name.clone()).or_default();
+                ensure!(
+                    index <= array.len() + 1,
+                    "Local array indexes must be assigned in order"
+                );
+                if index == array.len() + 1 {
+                    array.push(value);
+                } else {
+                    array[index - 1] = value;
+                }
+            }
             Ok(())
         } else {
             self.host.assign(&variable.name, index, value)
@@ -695,11 +770,12 @@ impl<H: Host> Machine<'_, H> {
     fn variable(&mut self, variable: &Variable, locals: &Frame) -> Result<Value> {
         let index = self.index(variable, locals)?;
         if variable.name.starts_with('$') {
-            ensure!(index == 1, "Local arrays are pending");
             locals
                 .get(&variable.name)
+                .with_context(|| format!("Undefined local variable {}", variable.name))?
+                .get(index - 1)
                 .cloned()
-                .with_context(|| format!("Undefined local variable {}", variable.name))
+                .with_context(|| format!("No value for {}[{index}]", variable.name))
         } else {
             self.host.read(&variable.name, index)
         }

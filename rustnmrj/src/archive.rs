@@ -275,6 +275,174 @@ pub(crate) fn requires_record_restore(path: &Path) -> Result<bool> {
     Ok(special_path(path) || special_path(&path.canonicalize()?))
 }
 
+pub(crate) fn read_parameter_file(path: &Path) -> Result<Vec<u8>> {
+    if path.try_exists()? {
+        let file = if path.is_dir() {
+            path.join("procpar")
+        } else {
+            path.to_owned()
+        };
+        return crate::fid::Parameters::read_bytes(&file);
+    }
+    for suffix in [
+        ".REC/acqfil/procpar",
+        ".rec/acqfil/procpar",
+        ".vfs/procpar",
+        ".fid/procpar",
+        ".par/procpar",
+    ] {
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(suffix);
+        let file = PathBuf::from(candidate);
+        if file.is_file() && crate::appdirs::readable(&file) {
+            match crate::fid::Parameters::read_bytes(&file) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error)
+                    if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        )
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    anyhow::bail!("fread: file {} does not exist", path.display())
+}
+
+pub(crate) fn locked_template(path: &Path) -> Result<Vec<u8>> {
+    // find_param_file checks the parameter file at each candidate, so a
+    // directory without [acqfil/]procpar cannot shadow the next candidate.
+    for suffix in [
+        "",
+        "/procpar",
+        ".par/procpar",
+        ".fid/procpar",
+        "/acqfil/procpar",
+        ".REC/acqfil/procpar",
+        ".rec/acqfil/procpar",
+    ] {
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.is_file() {
+            match crate::fid::Parameters::read_bytes(&candidate) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        error.kind() == std::io::ErrorKind::PermissionDenied
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    anyhow::bail!("Cannot find parameters from {}", path.display())
+}
+
+pub(crate) fn copy_parameters(
+    current: Option<&Path>,
+    arguments: &[Value],
+) -> Result<(Vec<u8>, Vec<String>, Option<String>)> {
+    let Some((archive, mut keys)) = arguments.split_first() else {
+        anyhow::bail!("Use rtv('archive','parameter')");
+    };
+    ensure!(!keys.is_empty(), "Provide a parameter name to rtv");
+    let requested = Path::new(archive.text()?);
+    ensure!(
+        !requested.as_os_str().is_empty(),
+        "Provide a VNMR parameter archive path"
+    );
+    let path = locate(current, requested, Kind::Parameters)?
+        .with_context(|| format!("VNMR archive {} does not exist", requested.display()))?;
+    let path = if path.is_dir() {
+        path.join("procpar")
+    } else {
+        path
+    };
+    let bytes =
+        fs::read(&path).with_context(|| format!("Read VNMR parameters at {}", path.display()))?;
+    let params = crate::fid::Parameters::load_bytes(&bytes)?;
+    let mut selected = Vec::new();
+    let mut missing = None;
+    while let Some((key, rest)) = keys.split_first() {
+        let name = key.display();
+        if params.values(&name).is_none() {
+            missing = Some(name);
+            break;
+        }
+        selected.push(name);
+        keys = if rest.first().is_some_and(|index| rtv_index(index).is_some()) {
+            &rest[1..]
+        } else {
+            rest
+        };
+    }
+    Ok((bytes, selected, missing))
+}
+
+pub(crate) fn read_saved_array(
+    current: Option<&Path>,
+    file: &str,
+    parameter: &str,
+    noabort: bool,
+) -> Result<crate::magic::SavedArray> {
+    use crate::magic::SavedArray;
+    let requested = Path::new(file);
+    ensure!(!file.is_empty(), "Provide a VNMR parameter archive path");
+    let Some(archive) = locate(current, requested, Kind::Parameters)? else {
+        ensure!(
+            noabort,
+            "VNMR archive {} does not exist",
+            requested.display()
+        );
+        return Ok(SavedArray::MissingArchive);
+    };
+    let path = if archive.is_dir() {
+        archive.join("procpar")
+    } else {
+        archive
+    };
+    let params = crate::fid::Parameters::open(&path)?;
+    let Some(values) = params.values(parameter) else {
+        ensure!(noabort, "rtv: parameter {parameter} does not exist");
+        return Ok(SavedArray::MissingParameter);
+    };
+    let values = values
+        .iter()
+        .map(|value| saved_parameter_value(&params, parameter, value))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SavedArray::Values(values))
+}
+
+fn saved_parameter_value(params: &crate::fid::Parameters, key: &str, value: &str) -> Result<Value> {
+    if params.is_string(key) {
+        return Ok(Value::Text(value.to_owned()));
+    }
+    let value: f64 = value
+        .parse()
+        .with_context(|| format!("Invalid numeric parameter {key}"))?;
+    ensure!(value.is_finite(), "Non-finite saved parameter {key}");
+    Ok(Value::Real(value))
+}
+
+fn rtv_index(value: &Value) -> Option<usize> {
+    match value {
+        Value::Real(index) => index.is_finite().then(|| (*index as usize).max(1)),
+        Value::Text(index) => {
+            let index = index.trim_ascii();
+            let number = index.parse::<f64>().ok()?;
+            if !number.is_finite() {
+                return None;
+            }
+            // The original recognises real text, then passes it to atoi.
+            // The integral prefix of "2e1" therefore selects index 2.
+            let prefix = index.split(['.', 'e', 'E']).next().unwrap_or_default();
+            Some(prefix.parse::<i64>().unwrap_or_default().max(1) as usize)
+        }
+    }
+}
+
 pub(crate) fn read_values(
     current: Option<&Path>,
     arguments: &[Value],
@@ -292,7 +460,8 @@ pub(crate) fn read_values(
     if noabort {
         keys = &keys[1..];
         ensure!(
-            matches!(keys, [Value::Text(_)] | [Value::Text(_), Value::Real(_)]),
+            matches!(keys, [Value::Text(_)])
+                || matches!(keys, [Value::Text(_), index] if rtv_index(index).is_some()),
             "Specify one parameter and an optional index with rtv's noabort option"
         );
     }
@@ -313,9 +482,7 @@ pub(crate) fn read_values(
     while !keys.is_empty() && values.len() < wanted {
         let key = keys[0].text()?;
         keys = &keys[1..];
-        let index = if let Some(Value::Real(index)) = keys.first() {
-            ensure!(index.is_finite(), "Use a finite rtv parameter index");
-            let index = (*index as usize).max(1);
+        let index = if let Some(index) = keys.first().and_then(rtv_index) {
             keys = &keys[1..];
             index
         } else {
@@ -325,16 +492,7 @@ pub(crate) fn read_values(
             ensure!(noabort, "No {key}[{index}] in {}", procpar.display());
             return Ok(Vec::new());
         };
-        let value = if params.is_string(key) {
-            Value::Text(value.clone())
-        } else {
-            let value: f64 = value
-                .parse()
-                .with_context(|| format!("Invalid numeric parameter {key}"))?;
-            ensure!(value.is_finite(), "Non-finite saved parameter {key}");
-            Value::Real(value)
-        };
-        values.push(value);
+        values.push(saved_parameter_value(&params, key, value)?);
     }
     Ok(values)
 }

@@ -321,7 +321,7 @@ impl Parameters {
                             groups.insert(name.clone(), group);
                         }
                     }
-                    7 => indexed = value.parse::<u32>().is_ok_and(|bits| bits & 8192 != 0),
+                    7 => indexed = value.parse::<i32>().is_ok_and(|bits| bits & 8192 != 0),
                     _ => {}
                 }
                 if index == 8 && value == "1" {
@@ -476,25 +476,18 @@ pub(crate) fn overlay_archive_parameters(
     overlay: &[u8],
     accepts: impl Fn(u8) -> bool,
 ) -> Result<Vec<u8>> {
-    fn decode(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => (text.into(), false),
-            Err(_) => (
-                bytes
-                    .iter()
-                    .copied()
-                    .map(char::from)
-                    .collect::<String>()
-                    .into(),
-                true,
-            ),
-        }
-    }
-    let (acquired, legacy_encoding) = decode(base);
-    let (current, _) = decode(overlay);
+    overlay_archive_records(base, overlay, |_, group| accepts(group))
+}
+pub(crate) fn overlay_archive_records(
+    base: &[u8],
+    overlay: &[u8],
+    accepts: impl Fn(&str, u8) -> bool,
+) -> Result<Vec<u8>> {
+    let (acquired, legacy_encoding) = decode_archive_records(base);
+    let (current, _) = decode_archive_records(overlay);
     let mut acquired = acquired.into_owned();
     let mut records = parameter_records(&current)?;
-    records.retain(|_, (group, _)| accepts(*group));
+    records.retain(|name, (group, _)| accepts(name, *group));
     let mut replacements = parameter_records(&acquired)?
         .into_iter()
         .filter_map(|(name, (_, acquired))| {
@@ -520,6 +513,199 @@ pub(crate) fn overlay_archive_parameters(
     } else {
         Ok(acquired.into_bytes())
     }
+}
+
+fn decode_archive_records(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.into(), false),
+        Err(_) => (
+            bytes
+                .iter()
+                .copied()
+                .map(char::from)
+                .collect::<String>()
+                .into(),
+            true,
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportMode {
+    Merge,
+    Reset,
+    Values,
+    NewOnly,
+}
+
+pub(crate) fn import_archive_records(
+    base: &[u8],
+    incoming: &[u8],
+    mode: ImportMode,
+    group: Option<u8>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let old = Parameters::load_bytes(base)?;
+    let new = Parameters::load_bytes(incoming)?;
+    let selected = new
+        .iter()
+        .filter(|(name, values)| {
+            group.is_none_or(|group| new.group(name) == Some(group))
+                && match mode {
+                    ImportMode::Values => {
+                        !values.is_empty()
+                            && old.values(name).is_some()
+                            && old.is_string(name) == new.is_string(name)
+                    }
+                    ImportMode::NewOnly => old.values(name).is_none(),
+                    ImportMode::Merge | ImportMode::Reset => true,
+                }
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect::<BTreeSet<_>>();
+    let updated = match mode {
+        ImportMode::Values => replace_archive_values(base, incoming, &selected)?,
+        ImportMode::Reset => {
+            overlay_archive_records(&[], incoming, |name, _| selected.contains(name))?
+        }
+        _ => overlay_archive_records(base, incoming, |name, _| selected.contains(name))?,
+    };
+    let mut changed = selected;
+    if mode == ImportMode::Reset {
+        changed.extend(old.iter().map(|(name, _)| name.to_owned()));
+    }
+    Ok((updated, changed.into_iter().collect()))
+}
+
+fn replace_archive_values(
+    base: &[u8],
+    incoming: &[u8],
+    selected: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
+    fn value_range(record: &str) -> Result<std::ops::Range<usize>> {
+        let mut tokens = Tokens::new(record);
+        for _ in 0..11 {
+            ensure!(tokens.next()?.is_some(), "Incomplete procpar record");
+        }
+        let start = tokens.range.end;
+        for _ in 0..tokens.count("parameter")? {
+            ensure!(tokens.next()?.is_some(), "Incomplete procpar values");
+        }
+        Ok(start..tokens.range.end)
+    }
+
+    let (base, legacy) = decode_archive_records(base);
+    let (incoming, _) = decode_archive_records(incoming);
+    let additions = parameter_records(&incoming)?;
+    let mut replacements = Vec::new();
+    for (name, (_, record)) in parameter_records(&base)? {
+        if selected.contains(&name) {
+            let values = value_range(&base[record.clone()])?;
+            let new = &incoming[additions[&name].1.clone()];
+            replacements.push((
+                record.start + values.start..record.start + values.end,
+                &new[value_range(new)?],
+            ));
+        }
+    }
+    replacements.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut updated = base.into_owned();
+    for (range, values) in replacements {
+        updated.replace_range(range, values);
+    }
+    if legacy && updated.chars().all(|c| u32::from(c) <= 255) {
+        Ok(updated.chars().map(|c| c as u8).collect())
+    } else {
+        Ok(updated.into_bytes())
+    }
+}
+
+fn protection_records(text: &str) -> Result<BTreeMap<String, (i32, std::ops::Range<usize>)>> {
+    parameter_records(text)?
+        .into_iter()
+        .map(|(name, (_, record))| {
+            let mut tokens = Tokens::new(&text[record.clone()]);
+            let value = (0..9)
+                .try_fold(None, |_, _| tokens.next())?
+                .context("Missing protection mask")?;
+            let mask = value
+                .parse()
+                .with_context(|| format!("Invalid protection mask for {name}"))?;
+            let offset = record.start;
+            Ok((
+                name,
+                (mask, offset + tokens.range.start..offset + tokens.range.end),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn archive_protection_masks(bytes: &[u8]) -> Result<BTreeMap<String, i32>> {
+    let (text, _) = decode_archive_records(bytes);
+    Ok(protection_records(&text)?
+        .into_iter()
+        .map(|(name, (mask, _))| (name, mask))
+        .collect())
+}
+
+pub(crate) fn edit_archive_protection_masks(
+    bytes: &[u8],
+    changes: &BTreeMap<String, i32>,
+) -> Result<Vec<u8>> {
+    let (text, legacy) = decode_archive_records(bytes);
+    let mut edits = protection_records(&text)?
+        .into_iter()
+        .filter_map(|(name, (_, range))| changes.get(&name).map(|mask| (range, mask)))
+        .collect::<Vec<_>>();
+    edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut text = text.into_owned();
+    for (range, mask) in edits {
+        text.replace_range(range, &mask.to_string());
+    }
+    if legacy {
+        Ok(text.chars().map(|character| character as u8).collect())
+    } else {
+        Ok(text.into_bytes())
+    }
+}
+
+// The source and destination protection masks both govern which records rtx
+// imports. Other protection flags and record attributes pass through intact.
+pub(crate) fn merge_locked_archive_records(
+    base: &[u8],
+    incoming: &[u8],
+    replace_unlocked: bool,
+    clear_lock: bool,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    const PARAMETER_LOCK: i32 = 16_384;
+    let (destination, _) = decode_archive_records(base);
+    let (source, _) = decode_archive_records(incoming);
+    let destination = protection_records(&destination)?;
+    let mut selected = BTreeSet::new();
+    let mut mask_edits = Vec::new();
+    for (name, (mask, range)) in protection_records(&source)? {
+        if destination
+            .get(&name)
+            .is_some_and(|(mask, _)| mask & PARAMETER_LOCK != 0)
+            || !replace_unlocked && mask & PARAMETER_LOCK == 0
+        {
+            continue;
+        }
+        selected.insert(name);
+        if clear_lock && mask & PARAMETER_LOCK != 0 {
+            mask_edits.push((range, mask & !PARAMETER_LOCK));
+        }
+    }
+    if selected.is_empty() {
+        return Ok((base.to_vec(), Vec::new()));
+    }
+    let mut source = source.into_owned();
+    mask_edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, mask) in mask_edits {
+        source.replace_range(range, &mask.to_string());
+    }
+    let merged =
+        overlay_archive_records(base, source.as_bytes(), |name, _| selected.contains(name))?;
+    Ok((merged, selected.into_iter().collect()))
 }
 
 fn parameter_records(text: &str) -> Result<BTreeMap<String, (u8, std::ops::Range<usize>)>> {
