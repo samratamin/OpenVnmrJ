@@ -1286,6 +1286,10 @@ impl Sequence {
     pub fn archived_array_elements(&self) -> Option<u32> {
         match self {
             Self::Volume(plan) => Some(plan.array_elements()),
+            Self::Custom(Custom {
+                plan: CustomPlan::Indirect(plan),
+                ..
+            }) => Some(u32::from(plan.increments > 1) + u32::from(plan.phases > 1)),
             Self::SolidIndirect(plan, _) if plan.paired_report.is_some() => {
                 Some(u32::from(plan.increments > 1) + u32::from(plan.phases > 1))
             }
@@ -1595,8 +1599,12 @@ impl Sequence {
                 };
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
+                    // NVPSG advances d2 by adding one dwell after the phase
+                    // pair. Recomputing from the index can round to a different
+                    // controller tick at the half-tick boundary.
+                    let mut d2 = plan.start;
+                    let dwell = 1.0 / plan.sweep;
                     for index in 0..plan.increments {
-                        let d2 = plan.delay(index);
                         current.set("d2", d2.to_string());
                         for phase in 1..=plan.phases {
                             current.set("phase", phase.to_string());
@@ -1611,6 +1619,7 @@ impl Sequence {
                                 &mut registers,
                             )?);
                         }
+                        d2 += dwell;
                     }
                 } else if let CustomPlan::Array(plan) = &source.plan {
                     let mut current = params.clone();

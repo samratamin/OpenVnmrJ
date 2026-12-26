@@ -220,6 +220,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfacq3-array.par", 2),
     ("400mr-rf3-rnrfacq3-short.par", 1),
     ("400mr-rf3-rnrfacq3-tail.par", 1),
+    ("400mr-rf3-rnrf2drx-phase.par", 4),
+    ("400mr-rf3-rnrf2drx-unequal.par", 6),
+    ("400mr-rf3-rnrf2drx-half-tick.par", 8),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -3058,6 +3061,17 @@ mod tests {
     }
 
     #[test]
+    fn custom_rf3_states_explicit_2d_matches_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        for case in ["phase", "unequal", "half-tick"] {
+            eprintln!("Original RF3 States 2D explicit receiver window {case}");
+            compare_rf3_records(&format!("400mr-rf3-rnrf2drx-{case}.par"));
+        }
+    }
+
+    #[test]
     fn custom_rf3_status_c_matches_original_controller_records() {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;
@@ -5036,7 +5050,10 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let volume = fixture_name.starts_with("400mr-rf3-dcp") && fixture_name.contains("3d");
-            let abort_block = if volume {
+            let states = fixture_name.starts_with("400mr-rf3-rnrf2drx-");
+            let abort_block = if fixture_name == "400mr-rf3-rnrf2drx-unequal.par" {
+                3 // one full phase pair and the next increment's first FID
+            } else if volume {
                 match fixture_name {
                     "400mr-rf3-dcp2tan3drad.par" => 5,
                     "400mr-rf3-dcptan3drad.par" => 9,
@@ -6188,6 +6205,67 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                 );
             }
             assert_eq!(dataset.trace(0).unwrap().transients, transients as i32);
+            if states {
+                assert_eq!(dataset.params.number("arrayelemts"), Some(2.0));
+                assert_eq!(dataset.params.number("arraydim"), Some(elements as f64));
+                assert_eq!(dataset.params.values("phase").unwrap(), ["1", "2"]);
+                assert_eq!(dataset.params.text("array"), Some("phase"));
+                let saved = Parameters::open(&source.join("procpar")).unwrap();
+                for name in ["ni", "d2", "sw1"] {
+                    assert_eq!(dataset.params.values(name), saved.values(name), "{name}");
+                }
+                for index in 0..blocks {
+                    let trace = dataset.trace(index).unwrap();
+                    assert_eq!(trace.points[0].re, 42.0 + index as f32);
+                    assert_eq!(trace.transients, transients as i32);
+                }
+                if fixture_name == "400mr-rf3-rnrf2drx-unequal.par" {
+                    let mut current = dataset.params.clone();
+                    for (name, value) in [
+                        ("fn", "1024"),
+                        ("fn1", "64"),
+                        ("rp", "0"),
+                        ("lp", "0"),
+                        ("rp1", "0"),
+                        ("lp1", "0"),
+                    ] {
+                        current.set(name, value.to_owned());
+                    }
+                    current.set_active("fn", true);
+                    let options = crate::two_d::Options {
+                        direct_dc: Some(false),
+                        ..Default::default()
+                    };
+                    if abort {
+                        let error = crate::two_d::transform(&dataset, &current, &options)
+                            .err()
+                            .expect("A partial phase pair must not create a complete spectrum");
+                        assert!(error.to_string().contains("complete trace"));
+                    } else {
+                        // At the shifted DC bin the first point has half
+                        // weight on both axes. The eight transients set the
+                        // saved DDR scale. A 90° F1 phase exposes the other
+                        // component of the States pair.
+                        for (phase, expected) in [("0", 3.3125e-6), ("90", -3.390625e-6)] {
+                            current.set("rp1", phase.to_owned());
+                            let result =
+                                crate::two_d::transform(&dataset, &current, &options).unwrap();
+                            if phase == "0" {
+                                crate::two_d::verify_reference_grid(
+                                    &result,
+                                    include_bytes!(
+                                        "../../tests/fixtures/ddr/rf3-states-original-ft2d.dat"
+                                    ),
+                                    "400-MR RF3 States synthetic FIDs",
+                                    1e-5,
+                                );
+                            }
+                            let dc = result.absorbed(result.f2.count / 2, result.f1.count / 2);
+                            assert!((dc - expected).abs() < 1e-10, "F1 phase {phase}: {dc}");
+                        }
+                    }
+                }
+            }
             if dual {
                 for index in 0..blocks {
                     assert_eq!(

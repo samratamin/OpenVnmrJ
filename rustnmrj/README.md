@@ -461,6 +461,10 @@ in the new acquisition's parameter copy.
   for the full saved FID. Use explicit RF3 CW or WALTZ-16 control
   with status-driven decoupling disabled. RF3 thermal checks include the
   calibrated receiver settling and the whole acquisition window.
+  Saved States experiments with `phase=1,2` and `array='phase'`
+  preserve the initial `d2`, `sw1`, and acquisition order. Each
+  indirect increment contains phase 1 followed by phase 2.
+  After an abort, `ft2d` requires a complete set of phase pairs.
   Custom C PSG can nest fixed-count receiver loops after the first
   sample window. Each loop restores its receiver and RF gate state
   and stays within the saved sample count.
