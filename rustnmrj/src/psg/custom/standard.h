@@ -25,11 +25,11 @@ enum {
 };
 
 extern double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
-extern double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
+extern double nt, np, sw, sw1, tpwr, dpwr, dpwr2, sfrq, dfrq, dfrq2, tof, dof, dof2;
 extern double satdly, satfrq, satpwr, ni;
-extern int phase1, d2_index;
+extern int phase1, d2_index, NUMch;
 extern unsigned int ix;
-extern char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
+extern char dm[MAXSTR], dmm[MAXSTR], dm2[MAXSTR], dmm2[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name);
 double getvalnwarn(const char *name);
@@ -93,8 +93,10 @@ void decphase(codeint phase);
 void dec2phase(codeint phase);
 void obsstepsize(double step);
 void decstepsize(double step);
+void dec2stepsize(double step);
 void xmtrphase(codeint phase);
 void dcplrphase(codeint phase);
+void dcplr2phase(codeint phase);
 void obsprgon(const char *name, double width90, double resolution);
 void obsprgoff(void);
 void spinlock(const char *name, double width90, double resolution, codeint phase, int cycles);
@@ -142,6 +144,7 @@ void decpower(double power);
 void dec2power(double power);
 void obsoffset(double offset);
 void decoffset(double offset);
+void dec2offset(double offset);
 void obsblank(void);
 void obsunblank(void);
 void decblank(void);
@@ -167,6 +170,10 @@ void shaped_pulse(const char *name, double width, codeint phase,
                   double before, double after);
 void decshaped_pulse(const char *name, double width, codeint phase,
                      double before, double after);
+void dec2shaped_pulse(const char *name, double width, codeint phase,
+                      double before, double after);
+#define dec2shapedpulse(name, width, phase, before, after) \
+    dec2shaped_pulse((name), (width), (phase), (before), (after))
 #define shapedpulse(name, width, phase, before, after) \
     shaped_pulse((name), (width), (phase), (before), (after))
 #define decshapedpulse(name, width, phase, before, after) \

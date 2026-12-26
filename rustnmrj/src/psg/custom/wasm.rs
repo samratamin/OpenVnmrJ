@@ -208,7 +208,7 @@ impl Program {
         saved: &Parameters,
         input: super::ScanInput,
         runtime: &Path,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, [u32; 3])> {
         let engine = self.0.engine();
         let mut store = Store::new(
             engine,
@@ -221,7 +221,7 @@ impl Program {
                 rof: input.recovery,
                 element: input.element,
                 transmitters: input.transmitters,
-                phase_steps: [0; 2],
+                phase_steps: input.phase_steps,
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
@@ -341,7 +341,7 @@ impl Program {
                 }),
             "Custom sequence requires a VNMR status block or explicit acquisition"
         );
-        Ok(state.events)
+        Ok((state.events, state.phase_steps))
     }
 }
 
@@ -371,7 +371,7 @@ struct State<'a> {
     rof: [f64; 2],
     element: [u32; 2],
     transmitters: usize,
-    phase_steps: [u32; 2],
+    phase_steps: [u32; 3],
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
@@ -1662,15 +1662,13 @@ fn carrier_offset(
     channel: i32,
     offset: f64,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) || !(-200_000.0..=200_000.0).contains(&offset) {
-        return Err(Error::new(
-            "C PSG offset must be within ±200 kHz on RF1 or RF2",
-        ));
+    if !(-200_000.0..=200_000.0).contains(&offset) {
+        return Err(Error::new("C PSG offset must be within ±200 kHz"));
     }
-    caller.data_mut().emit(Event::CarrierOffset {
-        channel: channel as usize,
-        offset,
-    })
+    let channel = physical_channel(caller.data(), channel)?;
+    caller
+        .data_mut()
+        .emit(Event::CarrierOffset { channel, offset })
 }
 
 fn offset_delay(
@@ -1898,11 +1896,6 @@ fn pulse(
     after: f64,
 ) -> Result<(), Error> {
     let channel = physical_channel(caller.data(), channel)?;
-    if channel == 2 && shape != 0 {
-        return Err(Error::new(
-            "Custom RF3 shaped playback requires a verified waveform path",
-        ));
-    }
     for (time, label) in [
         (width, "pulse width"),
         (before, "pre-pulse delay"),
@@ -1987,12 +1980,13 @@ fn receiver_step(mut caller: Caller<'_, State<'_>>, step: f64) -> Result<(), Err
 }
 
 fn phase_step(mut caller: Caller<'_, State<'_>>, channel: i32, step: f64) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) || !(-360.0..=360.0).contains(&step) {
+    if !(-360.0..=360.0).contains(&step) {
         return Err(Error::new(
             "C PSG RF phase step must be within ±360 degrees",
         ));
     }
-    caller.data_mut().phase_steps[channel as usize] = super::phase_increment(step);
+    let channel = physical_channel(caller.data(), channel)?;
+    caller.data_mut().phase_steps[channel] = super::phase_increment(step);
     Ok(())
 }
 
@@ -2003,11 +1997,6 @@ fn set_phase(
     fine: i32,
 ) -> Result<(), Error> {
     let channel = physical_channel(caller.data(), channel)?;
-    if channel == 2 && fine != 0 {
-        return Err(Error::new(
-            "RF3 fine-step phase requires a verified register mode",
-        ));
-    }
     let state = caller.data_mut();
     let (register, table) = if let Some(table) = state.phase_table(phase)? {
         if !table.definition.is_empty() {
@@ -2094,6 +2083,7 @@ void pulsesequence(void)
                     recovery: [0.0; 2],
                     element: [1, 0],
                     transmitters: 2,
+                    phase_steps: [0; 3],
                 },
                 work.path(),
             )

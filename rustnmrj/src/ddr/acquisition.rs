@@ -182,6 +182,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-dual-hetcorxyr-single.par", 2),
     ("400mr-dual-hetcorxyr-off.par", 2),
     ("400mr-dual-hetcorxyr-tilt-offset.par", 8),
+    ("400mr-rf3-rnrfthreepulse-active.par", 1),
+    ("400mr-rf3-rnrfthreepulse-negative.par", 1),
+    ("400mr-rf3-rnrfthreepulse-array.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2662,6 +2665,64 @@ mod tests {
                 &format!("400mr-rf3-rnrfthree-{case}.par"),
                 &site,
             );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_shapes_fine_phase_and_carrier_match_original_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in ["active", "negative", "array"] {
+            eprintln!("Original shaped custom RF3 {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrfthreepulse-{case}.par"),
+                &site,
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_shaped_pulse_rejects_missing_waveforms_and_unrestored_carriers() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfthreepulse-active.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for relative in ["conpar", "nuctables/lockfreqtab", "shapelib/gauss.RF"] {
+            let path = root.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), path).unwrap();
+        }
+        let path = root.path().join("psglib/rnrfthreepulse.c");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrfthreepulse.c")).unwrap();
+        let globals = fixtures.join("global");
+        for (changed, expected) in [
+            (
+                source.replace("dec2offset(dof2);", ""),
+                "Restore saved RF offsets",
+            ),
+            (
+                source.replace("dof2 + offset", "dof2 + offset + 400000.0"),
+                "offset must be within",
+            ),
+            (
+                source.replace("\"gauss\"", "\"not-present\""),
+                "not-present",
+            ),
+        ] {
+            fs::write(&path, changed).unwrap();
+            let error =
+                Program::from_mr_site(&procpar, root.path(), &globals, &BTreeMap::new(), None)
+                    .err()
+                    .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

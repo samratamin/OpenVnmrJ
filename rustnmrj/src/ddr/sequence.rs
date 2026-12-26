@@ -1563,7 +1563,10 @@ impl Sequence {
                 }
             }
             Self::Custom(source) => {
-                let mut fine_steps = [16; 2];
+                let mut registers = CustomElementState {
+                    fine_steps: [16; 2],
+                    phase_steps: [0; 3],
+                };
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
                     for index in 0..plan.increments {
@@ -1579,7 +1582,7 @@ impl Sequence {
                                 patterns,
                                 transmitters,
                                 [index * plan.phases + phase, index],
-                                &mut fine_steps,
+                                &mut registers,
                             )?);
                         }
                     }
@@ -1600,7 +1603,7 @@ impl Sequence {
                                     plan.d2_axis()
                                         .map_or(0, |(values, inner)| index / inner % values),
                                 ],
-                                &mut fine_steps,
+                                &mut registers,
                             )?,
                         );
                     }
@@ -1613,7 +1616,7 @@ impl Sequence {
                         patterns,
                         transmitters,
                         [1, 0],
-                        &mut fine_steps,
+                        &mut registers,
                     )?);
                 }
             }
@@ -1806,6 +1809,11 @@ struct ConditionalFrame {
     when_true: Option<Vec<Event>>,
 }
 
+struct CustomElementState {
+    fine_steps: [u32; 2],
+    phase_steps: [u32; 3],
+}
+
 impl Custom {
     fn element(
         &self,
@@ -1816,9 +1824,9 @@ impl Custom {
         patterns: &mut Patterns,
         transmitters: usize,
         element: [u32; 2],
-        fine_steps: &mut [u32; 2],
+        registers: &mut CustomElementState,
     ) -> Result<Element> {
-        let input = self.program.events_from_saved(
+        let (input, phase_steps) = self.program.events_from_saved(
             params,
             saved,
             custom::ScanInput {
@@ -1829,8 +1837,10 @@ impl Custom {
                 recovery: [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
                 element,
                 transmitters,
+                phase_steps: registers.phase_steps,
             },
         )?;
+        registers.phase_steps = phase_steps;
         if transmitters == 3 {
             ensure!(
                 ["dm", "dm2"].into_iter().all(|name| {
@@ -1845,11 +1855,9 @@ impl Custom {
                         | custom::Event::ReceiverPhase(_)
                         | custom::Event::ReceiverStep(_)
                         | custom::Event::ReceiverGate(_)
-                        | custom::Event::SetPhase {
-                            increment: None,
-                            ..
-                        }
-                        | custom::Event::Pulse { shape: None, .. }
+                        | custom::Event::SetPhase { .. }
+                        | custom::Event::CarrierOffset { .. }
+                        | custom::Event::Pulse { .. }
                         | custom::Event::ObserveFinePower(_)
                         | custom::Event::DecouplerFinePower(_)
                         | custom::Event::ThirdFinePower(_)
@@ -1857,7 +1865,7 @@ impl Custom {
                         | custom::Event::AmplifierBlank { .. }
                         | custom::Event::TransmitGate { .. }
                 )),
-                "Custom RF3 requires sequential hard pulses and idle status decoupling"
+                "Custom RF3 requires sequential pulses and idle status decoupling"
             );
         }
         let mut events = Vec::new();
@@ -1873,7 +1881,8 @@ impl Custom {
         let mut transmit = [false; 3];
         let mut receiver_on = false;
         let mut spare_lines = [0; 2];
-        let saved_offsets = ["tof", "dof"].map(|name| params.number(name).unwrap_or_default());
+        let saved_offsets =
+            ["tof", "dof", "dof2"].map(|name| params.number(name).unwrap_or_default());
         let mut offsets = saved_offsets;
         let mut acquisition = ExplicitAcquisition::default();
         let mut pbox_shapes = BTreeMap::new();
@@ -1888,7 +1897,7 @@ impl Custom {
         for event in input {
             if let custom::Event::VariableFineStep { channel, step } = event {
                 if !programmed[channel] {
-                    fine_steps[channel] = step;
+                    registers.fine_steps[channel] = step;
                 }
                 continue;
             }
@@ -2629,7 +2638,7 @@ impl Custom {
                     events.push(Event::VariableFinePower {
                         channel,
                         register,
-                        icat_step: fine_steps[channel],
+                        icat_step: registers.fine_steps[channel],
                     });
                 }
                 custom::Event::VariableFineStep { .. } => {

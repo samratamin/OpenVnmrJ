@@ -326,6 +326,7 @@ pub(super) fn check_custom_rf3(
     startup: &Startup,
     scan: Scan,
     elements: &[Element],
+    patterns: &Patterns,
 ) -> Result<()> {
     for (channel, (rf, coarse_name)) in startup
         .channels
@@ -346,6 +347,7 @@ pub(super) fn check_custom_rf3(
             let mut transmitting = false;
             let mut emitted = false;
             let mut on_ticks = 0;
+            let mut peak_fraction_squared = 1.0_f64;
             let mut cooling_ticks = 0;
             for event in &element.events {
                 if transmitting {
@@ -368,8 +370,13 @@ pub(super) fn check_custom_rf3(
                     Event::Pulse {
                         channel: target,
                         width,
+                        shape,
                         ..
                     } if target == channel => {
+                        if let Some(playback) = shape {
+                            peak_fraction_squared = peak_fraction_squared
+                                .max(patterns.rf_peak_power_fraction_squared(channel, playback)?);
+                        }
                         on_ticks += width;
                         emitted = true;
                     }
@@ -400,6 +407,7 @@ pub(super) fn check_custom_rf3(
             let heat = alarm.calibration
                 * 10.0_f64.powf((maximum_coarse - 47.0) / 10.0)
                 * amplitude.powi(2)
+                * peak_fraction_squared
                 * alarm.pulse_integral(on_time);
             let first = energy * decay.exp() + heat;
             energy = energy * repeated.exp() + heat * repeated.exp_m1() / decay.exp_m1();

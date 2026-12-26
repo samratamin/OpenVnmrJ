@@ -426,7 +426,14 @@ impl Program {
         let transmitters = startup.channels.len();
         let elements = sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
         if transmitters == 3 && matches!(sequence, Sequence::Custom(_)) {
-            super::power::check_custom_rf3(&params, &site_globals, &startup, scan, &elements)?;
+            super::power::check_custom_rf3(
+                &params,
+                &site_globals,
+                &startup,
+                scan,
+                &elements,
+                &patterns,
+            )?;
         }
         // NVPSG keeps the requested step across generated elements. Each
         // element's selector remains an ordered firmware instruction.

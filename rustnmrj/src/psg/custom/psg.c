@@ -95,12 +95,12 @@ HOST("pulse") void psg_pulse(int channel, const char *shape, double width, codei
 HOST("abort") void psg_abort(const char *message);
 
 double d1, d2, d3, d4, pw, p1, rof1, rof2, alfa, at;
-double nt, np, sw, sw1, tpwr, dpwr, sfrq, dfrq, tof, dof;
+double nt, np, sw, sw1, tpwr, dpwr, dpwr2, sfrq, dfrq, dfrq2, tof, dof, dof2;
 double satdly, satfrq, satpwr, ni;
-int phase1, d2_index;
+int phase1, d2_index, NUMch;
 unsigned int ix;
 static int next_table, next_variable;
-char dm[MAXSTR], dmm[MAXSTR], satmode[MAXSTR];
+char dm[MAXSTR], dmm[MAXSTR], dm2[MAXSTR], dmm2[MAXSTR], satmode[MAXSTR];
 
 double getval(const char *name) { return psg_number(name, 1); }
 double getvalnwarn(const char *name) { return psg_number(name, 0); }
@@ -261,8 +261,10 @@ void decphase(codeint phase) { psg_set_phase(1, phase, 0); }
 void dec2phase(codeint phase) { psg_set_phase(2, phase, 0); }
 void obsstepsize(double step) { psg_phase_step(0, step); }
 void decstepsize(double step) { psg_phase_step(1, step); }
+void dec2stepsize(double step) { psg_phase_step(2, step); }
 void xmtrphase(codeint phase) { psg_set_phase(0, phase, 1); }
 void dcplrphase(codeint phase) { psg_set_phase(1, phase, 1); }
+void dcplr2phase(codeint phase) { psg_set_phase(2, phase, 1); }
 void rotorsync(codeint count) { psg_rotor_sync(count); }
 void xgate(double count) { psg_xgate(count); }
 void vdelay(int units, codeint variable) { psg_vdelay(units, variable); }
@@ -546,6 +548,7 @@ void decpower(double power) { psg_coarse_power(1, power); }
 void dec2power(double power) { psg_coarse_power(2, power); }
 void obsoffset(double offset) { psg_carrier_offset(0, offset); }
 void decoffset(double offset) { psg_carrier_offset(1, offset); }
+void dec2offset(double offset) { psg_carrier_offset(2, offset); }
 void _obsdoffset(double seconds, double offset) { psg_offset_delay(0, seconds, offset); }
 void _decdoffset(double seconds, double offset) { psg_offset_delay(1, seconds, offset); }
 void obsblank(void) { psg_amplifier_blank(0, 1); }
@@ -607,6 +610,12 @@ void decshaped_pulse(const char *name, double width, codeint phase,
     psg_pulse(1, name, width, phase, before, after);
 }
 
+void dec2shaped_pulse(const char *name, double width, codeint phase,
+                      double before, double after)
+{
+    psg_pulse(2, name, width, phase, before, after);
+}
+
 void abort_message(const char *message, ...)
 {
     psg_abort(message);
@@ -658,7 +667,8 @@ void rustnmrj_sequence(void)
     READ(d1); READ(d2); READ(d3); READ(d4); READ(pw); READ(p1);
     READ(rof1); READ(rof2); READ(alfa); READ(at);
     READ(nt); READ(np); READ(sw); READ(sw1);
-    READ(tpwr); READ(dpwr); READ(sfrq); READ(dfrq); READ(tof); READ(dof);
+    READ(tpwr); READ(dpwr); READ(dpwr2); READ(sfrq); READ(dfrq); READ(dfrq2);
+    READ(tof); READ(dof); READ(dof2);
     READ(satdly); READ(satfrq); READ(satpwr); READ(ni);
 #undef READ
     double phase = psg_number("phase", 0);
@@ -666,8 +676,11 @@ void rustnmrj_sequence(void)
         phase1 = (int)(phase + 0.5);
     ix = (unsigned int)psg_element(0);
     d2_index = psg_element(1);
+    NUMch = psg_transmitters();
     getstr("dm", dm);
     getstr("dmm", dmm);
+    getstr("dm2", dm2);
+    getstr("dmm2", dmm2);
     getstr("satmode", satmode);
     pulsesequence();
 }

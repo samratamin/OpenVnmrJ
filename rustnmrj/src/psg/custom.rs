@@ -267,6 +267,7 @@ pub(crate) struct ScanInput {
     pub recovery: [f64; 2],
     pub element: [u32; 2],
     pub transmitters: usize,
+    pub phase_steps: [u32; 3],
 }
 
 impl Program {
@@ -352,8 +353,10 @@ impl Program {
                 recovery: rof,
                 element: [1, 0],
                 transmitters: 2,
+                phase_steps: [0; 3],
             },
         )
+        .map(|(events, _)| events)
     }
 
     pub fn events_from_saved(
@@ -361,7 +364,7 @@ impl Program {
         params: &Parameters,
         saved: &Parameters,
         input: ScanInput,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, [u32; 3])> {
         let [d1, d2] = input.delays;
         let statements = match &self.0 {
             Source::Native(statements) => statements,
@@ -384,7 +387,7 @@ impl Program {
             context.status.is_some(),
             "Custom sequence requires a VNMR status block"
         );
-        Ok(context.events)
+        Ok((context.events, input.phase_steps))
     }
 }
 
