@@ -222,7 +222,7 @@ impl Program {
                 element: input.element,
                 transmitters: input.transmitters,
                 phase_steps: input.phase_steps,
-                pending_archive_channels: super::ArchiveChannels::new(),
+                current_channels: super::ArchiveChannels::new(),
                 archive_channels: super::ArchiveChannels::new(),
                 status: None,
                 tables: BTreeMap::new(),
@@ -353,6 +353,7 @@ impl Program {
             events: state.events,
             phase_steps: state.phase_steps,
             archive_channels: state.archive_channels,
+            current_channels: state.current_channels,
         })
     }
 }
@@ -384,7 +385,7 @@ struct State<'a> {
     element: [u32; 2],
     transmitters: usize,
     phase_steps: [u32; 3],
-    pending_archive_channels: super::ArchiveChannels,
+    current_channels: super::ArchiveChannels,
     archive_channels: super::ArchiveChannels,
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
@@ -988,14 +989,12 @@ fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<(), Er
         "chYtppm='dec2'" => ("chYtppm", "dec2"),
         "chYspinal='dec2'" => ("chYspinal", "dec2"),
         "groupcopy('current','processed','acquisition')" => {
-            state
-                .archive_channels
-                .clone_from(&state.pending_archive_channels);
+            state.archive_channels.clone_from(&state.current_channels);
             return Ok(());
         }
         _ => return Err(Error::new("Unsupported PSG archive command")),
     };
-    state.pending_archive_channels.insert(name, channel);
+    state.current_channels.insert(name, channel);
     Ok(())
 }
 

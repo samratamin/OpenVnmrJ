@@ -203,6 +203,14 @@ fn format_message(pattern: &str, arguments: &[Value]) -> Result<String> {
 }
 
 impl App {
+    fn macro_go_reply(&mut self, reply: Reply, values: Option<ReturnSlots>) {
+        if let Some(origin) = &mut self.psg_current_origin {
+            origin.macro_reply = Some((reply, values));
+        } else {
+            let _ = reply.send(Ok(values));
+        }
+    }
+
     pub(crate) fn poll_macro(&mut self) {
         let Some(mut task) = self.macro_task.take() else {
             return;
@@ -241,6 +249,16 @@ impl App {
                             Err(error) if name == "sethw" && wanted == 1 => {
                                 self.data_error(format!("{error:#}"));
                                 Ok(Some(vec![Some(Value::Real(0.0))]))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Request::Call(name, args, wanted) if name == "go" && args.is_empty() => {
+                        match self.invoke(&name, &args, wanted, &task.libraries) {
+                            Ok(values) => {
+                                self.macro_go_reply(reply, values.map(magic::filled_slots));
+                                self.macro_task = Some(task);
+                                return;
                             }
                             Err(error) => Err(error),
                         }
@@ -304,7 +322,7 @@ impl App {
         Ok((base, notes))
     }
 
-    fn apply_current_parameter_records(
+    pub(super) fn apply_current_parameter_records(
         &mut self,
         path: PathBuf,
         bytes: Vec<u8>,
@@ -1933,5 +1951,128 @@ impl App {
             self.notice = Some(output);
         }
         Ok(Some(Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn macro_go_reads_current_after_psg_compile_and_unblocks_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("procpar");
+        std::fs::write(&path, b"chYtppm 2 2 8 0 0 2 1 16384 1 64\n1 \"obs\"\n0\n").unwrap();
+        let context = eframe::egui::Context::default();
+        let mut app = App::with_profile(crate::Profile::default(), context.clone());
+        app.recall_parameters(path.clone(), false).unwrap();
+        let make_origin = |app: &App| {
+            let (bytes, _) = app.current_parameter_snapshot().unwrap();
+            app.capture_psg_current_origin(app.current_procpar().unwrap(), bytes.clone())
+        };
+
+        let start = |app: &mut App| {
+            let libraries = AppDirs::for_workspace(root.path(), None, None).unwrap();
+            let task = ScriptTask::start("go\n$channel=chYtppm", libraries, context.clone());
+            let Event::Request(Request::Call(name, args, 0), reply) =
+                task.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("Expected the macro to start with go");
+            };
+            assert_eq!(name, "go");
+            assert!(args.is_empty());
+            app.psg_current_origin = Some(make_origin(app));
+            app.macro_go_reply(reply, Some(Vec::new()));
+            assert!(matches!(task.incoming.try_recv(), Err(TryRecvError::Empty)));
+            app.macro_task = Some(task);
+        };
+        let settle = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.macro_task.is_some() {
+                assert!(Instant::now() < deadline, "Macro did not resume after go");
+                app.poll_macro();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        use crate::native_acquisition::{Event as AcquisitionEvent, Job, Outcome};
+        let install_job = |app: &mut App| {
+            let (job, progress) = Job::test_events();
+            app.inova_job = Some(job);
+            progress
+        };
+        start(&mut app);
+        let progress = install_job(&mut app);
+        progress
+            .send(AcquisitionEvent::DdsCompiled(
+                [("chYtppm", "dec2")].into_iter().collect(),
+            ))
+            .unwrap();
+        app.poll_inova(&context);
+        assert!(
+            app.inova_job.is_some(),
+            "Macro should resume before FID delivery"
+        );
+        let task = app.macro_task.as_ref().unwrap();
+        let (name, index, reply) = match task.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
+        {
+            Event::Request(Request::Read(name, index), reply) => (name, index, reply),
+            Event::Finished(result) => panic!("Macro ended before reading CURRENT: {result:?}"),
+            _ => panic!("Expected the macro to read CURRENT after go"),
+        };
+        let value = app.read_parameter(&name, index).unwrap();
+        assert_eq!(name, "chYtppm");
+        assert_eq!(value, Value::Text("dec2".into()));
+        reply.send(Ok(Some(vec![Some(value)]))).unwrap();
+        settle(&mut app);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+
+        start(&mut app);
+        let progress = install_job(&mut app);
+        assert!(app.inova_job.as_ref().unwrap().abort());
+        progress
+            .send(AcquisitionEvent::Complete(Ok(Outcome {
+                archive: None,
+                failed: false,
+                message: "Simulator canceled before PSG compile".into(),
+            })))
+            .unwrap();
+        app.poll_inova(&context);
+        settle(&mut app);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("Simulator canceled")
+        );
+        app.last_error = None;
+        start(&mut app);
+        let progress = install_job(&mut app);
+        app.recall_parameters(path, false).unwrap();
+        progress
+            .send(AcquisitionEvent::DdsCompiled(BTreeMap::new()))
+            .unwrap();
+        app.poll_inova(&context);
+        settle(&mut app);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("workspace changed")
+        );
+
+        app.last_error = None;
+        start(&mut app);
+        let progress = install_job(&mut app);
+        drop(progress);
+        app.poll_inova(&context);
+        settle(&mut app);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("worker stopped")
+        );
     }
 }

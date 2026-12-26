@@ -364,6 +364,12 @@ struct GradientSelection {
     settle: u64,
 }
 
+pub(super) struct CompiledElements {
+    pub elements: Vec<Element>,
+    pub archive_channels: custom::ArchiveChannels,
+    pub current_channels: custom::ArchiveChannels,
+}
+
 pub(super) struct Element {
     pub events: Vec<Event>,
     pub phase_code: Vec<u32>,
@@ -1381,9 +1387,10 @@ impl Sequence {
         runtime: &Path,
         patterns: &mut Patterns,
         transmitters: usize,
-    ) -> Result<(Vec<Element>, custom::ArchiveChannels)> {
+    ) -> Result<CompiledElements> {
         let mut elements = Vec::with_capacity(self.count() as usize);
         let mut archive_channels = custom::ArchiveChannels::new();
+        let mut current_channels = custom::ArchiveChannels::new();
         match self {
             Self::PboxOnepul(pulses) => {
                 for pulse in pulses {
@@ -1598,6 +1605,7 @@ impl Sequence {
                     fine_steps: [16; 2],
                     phase_steps: [0; 3],
                     archive_channels: custom::ArchiveChannels::new(),
+                    current_channels: custom::ArchiveChannels::new(),
                 };
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
@@ -1657,6 +1665,7 @@ impl Sequence {
                     )?);
                 }
                 archive_channels = registers.archive_channels;
+                current_channels = registers.current_channels;
             }
             Self::Heteronuclear(correlation) => {
                 for index in 0..correlation.plan.increments {
@@ -1695,7 +1704,11 @@ impl Sequence {
                 }
             }
         }
-        Ok((elements, archive_channels))
+        Ok(CompiledElements {
+            elements,
+            archive_channels,
+            current_channels,
+        })
     }
 }
 
@@ -1851,6 +1864,7 @@ struct CustomElementState {
     fine_steps: [u32; 2],
     phase_steps: [u32; 3],
     archive_channels: custom::ArchiveChannels,
+    current_channels: custom::ArchiveChannels,
 }
 
 impl Custom {
@@ -1869,6 +1883,7 @@ impl Custom {
             events: input,
             phase_steps,
             archive_channels,
+            current_channels,
         } = self.program.events_from_saved(
             params,
             saved,
@@ -1885,6 +1900,7 @@ impl Custom {
         )?;
         registers.phase_steps = phase_steps;
         registers.archive_channels.extend(archive_channels);
+        registers.current_channels.extend(current_channels);
         if transmitters == 3 {
             ensure!(
                 params

@@ -441,6 +441,14 @@ struct LoadedTrace {
     notes: String,
 }
 
+struct PsgCurrentOrigin {
+    path: PathBuf,
+    bytes: std::sync::Arc<[u8]>,
+    recipe: BTreeMap<String, Value>,
+    active: BTreeMap<String, bool>,
+    macro_reply: Option<(macro_task::Reply, Option<magic::ReturnSlots>)>,
+}
+
 struct RecalledParameters {
     path: PathBuf,
     parameters: fid::Parameters,
@@ -548,6 +556,7 @@ struct App {
     inova_template: Option<RecalledParameters>,
     current_after_fourier: Option<RecalledParameters>,
     inova_job: Option<native_acquisition::Job>,
+    psg_current_origin: Option<PsgCurrentOrigin>,
     latest_native_fid: Option<PathBuf>,
     close_after_abort: bool,
     acquisition_output: String,
@@ -625,6 +634,7 @@ impl App {
             inova_template: None,
             current_after_fourier: None,
             inova_job: None,
+            psg_current_origin: None,
             latest_native_fid: None,
             close_after_abort: false,
             acquisition_output: String::new(),
@@ -715,6 +725,96 @@ impl App {
             .as_ref()
             .map(|current| &current.parameters)
             .or_else(|| self.loaded.as_ref().map(|view| &view.dataset.params))
+    }
+
+    fn current_parameter_snapshot(&self) -> Option<(&std::sync::Arc<[u8]>, &str)> {
+        if let Some(current) = &self.inova_template {
+            Some((&current.bytes, &current.notes))
+        } else {
+            let loaded = self.loaded.as_ref()?;
+            Some((loaded.dataset.parameter_bytes.as_ref()?, &loaded.notes))
+        }
+    }
+
+    fn capture_psg_current_origin(
+        &self,
+        path: PathBuf,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> PsgCurrentOrigin {
+        PsgCurrentOrigin {
+            path,
+            bytes,
+            recipe: self.recipe.clone(),
+            active: self.recipe_active.clone(),
+            macro_reply: None,
+        }
+    }
+
+    fn apply_psg_current_labels(
+        &mut self,
+        origin: &PsgCurrentOrigin,
+        labels: psg::custom::ArchiveChannels,
+    ) -> anyhow::Result<bool> {
+        use fid::{EditedRecord, RecordEdit, edit_record};
+        let Some((snapshot, notes)) = self.current_parameter_snapshot() else {
+            return Ok(false);
+        };
+        if self.current_procpar().as_ref() != Some(&origin.path)
+            || !std::sync::Arc::ptr_eq(&origin.bytes, snapshot)
+        {
+            return Ok(false);
+        }
+        let mut bytes = snapshot.to_vec();
+        let mut changed = Vec::new();
+        for (name, channel) in labels {
+            if self.recipe.get(name) != origin.recipe.get(name)
+                || self.recipe_active.get(name) != origin.active.get(name)
+            {
+                continue;
+            }
+            bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
+                EditedRecord::Changed(revised) => revised,
+                _ => anyhow::bail!("Missing CURRENT PSG channel parameter {name}"),
+            };
+            changed.push(name.to_owned());
+        }
+        if !changed.is_empty() {
+            self.apply_current_parameter_records(
+                origin.path.clone(),
+                bytes,
+                notes.to_owned(),
+                changed,
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn finish_psg_current_labels(&mut self, labels: psg::custom::ArchiveChannels) {
+        let Some(origin) = self.psg_current_origin.take() else {
+            return;
+        };
+        let updated = self.apply_psg_current_labels(&origin, labels);
+        if let Err(error) = &updated {
+            self.append_inova_output(&format!("CURRENT PSG label update: {error:#}"));
+        }
+        if let Some((reply, values)) = origin.macro_reply {
+            let result = updated.and_then(|same_workspace| {
+                anyhow::ensure!(
+                    same_workspace,
+                    "The VNMR workspace changed while compiling go"
+                );
+                Ok(values)
+            });
+            let _ = reply.send(result);
+        }
+    }
+
+    fn fail_pending_psg_macro(&mut self, reason: &str) {
+        if let Some(origin) = self.psg_current_origin.take()
+            && let Some((reply, _)) = origin.macro_reply
+        {
+            let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+        }
     }
 
     fn current_procpar(&self) -> Option<PathBuf> {
@@ -907,16 +1007,10 @@ impl App {
                 let procpar = self
                     .current_procpar()
                     .context("Open a VNMR experiment or parameter set before go")?;
-                let parameters = self
-                    .inova_template
-                    .as_ref()
-                    .map(|current| current.bytes.clone())
-                    .or_else(|| {
-                        self.loaded
-                            .as_ref()
-                            .and_then(|view| view.dataset.parameter_bytes.clone())
-                    })
+                let (parameters, _) = self
+                    .current_parameter_snapshot()
                     .context("Open or recall a valid VNMR parameter set before go")?;
+                let parameters = parameters.clone();
                 let mut edits: BTreeMap<_, _> = self
                     .recipe
                     .iter()
@@ -968,6 +1062,12 @@ impl App {
             self.acquisition_output.clear();
             self.last_error = None;
             self.hardware_snapshot = None;
+            self.psg_current_origin = match (&source, &parameters) {
+                (native_acquisition::Source::DdsExperiment(experiment), Some(bytes)) => {
+                    Some(self.capture_psg_current_origin(experiment.procpar.clone(), bytes.clone()))
+                }
+                _ => None,
+            };
             self.inova_job = Some(native_acquisition::Job::start(
                 address, console, source, folder, parameters,
             ));
@@ -1039,8 +1139,18 @@ impl App {
                 Ok(NativeAcquisitionEvent::Progress(message)) => {
                     self.append_inova_output(&message);
                 }
+                Ok(NativeAcquisitionEvent::DdsCompiled(labels)) => {
+                    self.finish_psg_current_labels(labels);
+                }
                 Ok(NativeAcquisitionEvent::Complete(result)) => {
                     self.inova_job = None;
+                    if self.psg_current_origin.is_some() {
+                        let reason = match &result {
+                            Ok(outcome) => outcome.message.clone(),
+                            Err(error) => format!("{error:#}"),
+                        };
+                        self.fail_pending_psg_macro(&reason);
+                    }
                     match result {
                         Ok(result) => {
                             if let Some(archive) = result.archive {
@@ -1072,9 +1182,10 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     self.close_after_abort = false;
                     self.inova_job = None;
-                    self.data_error(
-                        "The INOVA worker stopped before confirming the console state".into(),
-                    );
+                    let reason =
+                        "The acquisition worker stopped before confirming the console state";
+                    self.fail_pending_psg_macro(reason);
+                    self.data_error(reason.into());
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -3997,6 +4108,77 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
             assert_eq!(loaded.values(name), Some(values), "{name}");
         }
         assert!(loaded.values("rnA").is_none() && loaded.values("rnC").is_none());
+    }
+
+    #[test]
+    fn psg_current_labels_follow_the_original_snapshot_and_keep_newer_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("procpar");
+        let other = root.path().join("other-procpar");
+        let source = b"chHtppm 2 2 8 0 0 2 1 16384 1 64\n1 \"obs\"\n0\n\
+            chYtppm 2 2 8 0 0 2 1 16384 1 64\n1 \"obs\"\n0\n";
+        std::fs::write(&original, source).unwrap();
+        std::fs::write(&other, source).unwrap();
+        let mut app = App::with_profile(Profile::default(), egui::Context::default());
+        app.recall_parameters(original.clone(), false).unwrap();
+        app.processed_parameters = Some(fid::Parameters::load_bytes(source).unwrap());
+        let labels = || {
+            [("chHtppm", "dec"), ("chYtppm", "dec2")]
+                .into_iter()
+                .collect()
+        };
+        let origin = |app: &App| {
+            let (bytes, _) = app.current_parameter_snapshot().unwrap();
+            app.capture_psg_current_origin(app.current_procpar().unwrap(), bytes.clone())
+        };
+        let launch = origin(&app);
+        app.recipe.insert("rp".to_owned(), Value::Real(35.0));
+        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        assert_eq!(
+            app.current_parameters().unwrap().text("chHtppm"),
+            Some("dec")
+        );
+        assert_eq!(
+            app.current_parameters().unwrap().text("chYtppm"),
+            Some("dec2")
+        );
+        assert_eq!(app.recipe.get("rp"), Some(&Value::Real(35.0)));
+        assert_eq!(
+            app.processed_parameters().unwrap().text("chHtppm"),
+            Some("obs")
+        );
+
+        app.recall_parameters(original.clone(), false).unwrap();
+        let launch = origin(&app);
+        app.recall_parameters(other, false).unwrap();
+        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        assert_eq!(
+            app.current_parameters().unwrap().text("chHtppm"),
+            Some("obs")
+        );
+
+        app.recall_parameters(original.clone(), false).unwrap();
+        let launch = origin(&app);
+        app.recall_parameters(original.clone(), false).unwrap();
+        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        assert_eq!(
+            app.current_parameters().unwrap().text("chHtppm"),
+            Some("obs")
+        );
+
+        let launch = origin(&app);
+        app.recipe_active.insert("chHtppm".to_owned(), false);
+        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        assert_eq!(
+            app.current_parameters().unwrap().text("chHtppm"),
+            Some("obs")
+        );
+        assert_eq!(
+            app.current_parameters().unwrap().text("chYtppm"),
+            Some("dec2")
+        );
+        assert_eq!(app.recipe_active.get("chHtppm"), Some(&false));
+        assert_eq!(std::fs::read(original).unwrap(), source);
     }
 
     #[test]

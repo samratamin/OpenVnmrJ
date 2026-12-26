@@ -53,6 +53,7 @@ pub(crate) struct Job {
 pub(crate) enum Event {
     Progress(String),
     Status(control::Snapshot),
+    DdsCompiled(crate::psg::custom::ArchiveChannels),
     Complete(Result<Outcome>),
 }
 
@@ -75,6 +76,18 @@ pub(crate) struct Outcome {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(crate) fn test_events() -> (Self, mpsc::Sender<Event>) {
+        let (send, progress) = mpsc::channel();
+        (
+            Self {
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress,
+            },
+            send,
+        )
+    }
+
     pub fn start(
         address: Ipv4Addr,
         console: ConsoleFamily,
@@ -166,7 +179,9 @@ impl Job {
                                 &folder,
                                 &cancellation,
                                 &log,
-                                &observe,
+                                &|event| {
+                                    let _ = send.send(event);
+                                },
                             );
                         }
                         Source::Bundle(bundle) => {

@@ -17,6 +17,7 @@ pub(in crate::ddr::acquisition) struct PreparedExperiment {
     bytes: Vec<u8>,
     params: Parameters,
     sequence: Sequence,
+    current_channels: crate::psg::custom::ArchiveChannels,
 }
 
 impl Program {
@@ -228,6 +229,7 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
+        let mut current_channels = crate::psg::custom::ArchiveChannels::new();
         if params.text("rfchannel") == Some("123")
             && matches!(
                 params.text("seqfil"),
@@ -246,6 +248,7 @@ impl Program {
                 channels.extend([("frHX", "dec"), ("toHX", "obs")]);
             }
             for (name, channel) in channels {
+                current_channels.insert(name, channel);
                 if params.text(name) != Some(channel) {
                     bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
                 }
@@ -257,6 +260,7 @@ impl Program {
             bytes,
             params,
             sequence,
+            current_channels,
         })
     }
 
@@ -271,6 +275,7 @@ impl Program {
             mut bytes,
             mut params,
             sequence,
+            mut current_channels,
         } = prepared;
         if params.values("consoleIdNumber").is_some() {
             bytes = apply_numeric_overrides(
@@ -424,8 +429,11 @@ impl Program {
         }
         let mut patterns = Patterns::default();
         let transmitters = startup.channels.len();
-        let (elements, archive_channels) =
-            sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
+        let super::sequence::CompiledElements {
+            elements,
+            archive_channels,
+            current_channels: custom_current,
+        } = sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
         if transmitters == 3 && matches!(sequence, Sequence::Custom(_)) {
             super::power::check_custom_rf3(
                 &params,
@@ -621,16 +629,15 @@ impl Program {
             (120.0 + f64::from(scan.nt) * scan_time).clamp(120.0, 86_400.0),
         )
         .max(acquisition_timeout(&params, scan.nt));
-        for (name, channel) in archive_channels {
-            use crate::fid::{EditedRecord, RecordEdit, edit_record};
-            bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
-                EditedRecord::Changed(revised) => revised,
-                _ => anyhow::bail!("Missing saved PSG channel parameter {name}"),
-            };
+        if custom_current != archive_channels {
+            apply_psg_channel_labels(bytes.clone(), &custom_current)?;
         }
+        bytes = apply_psg_channel_labels(bytes, &archive_channels)?;
+        current_channels.extend(custom_current);
         Ok(Self {
             console_id: Some(console_id),
             procpar: bytes,
+            current_channels,
             points: startup.points,
             width: 4,
             elements: archive_blocks,
@@ -1375,4 +1382,18 @@ pub(super) fn set_gradient(fifo: &mut Fifo, amplitude: u32) {
     fifo.pending.push(Z_SCALE);
     fifo.flush();
     fifo.code.extend([SET_Z, Z_AMPLITUDE | amplitude]);
+}
+
+fn apply_psg_channel_labels(
+    mut bytes: Vec<u8>,
+    labels: &crate::psg::custom::ArchiveChannels,
+) -> Result<Vec<u8>> {
+    use crate::fid::{EditedRecord, RecordEdit, edit_record};
+    for (&name, &channel) in labels {
+        bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
+            EditedRecord::Changed(revised) => revised,
+            _ => anyhow::bail!("Missing saved PSG channel parameter {name}"),
+        };
+    }
+    Ok(bytes)
 }

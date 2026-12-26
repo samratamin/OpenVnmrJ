@@ -8,7 +8,10 @@
 use super::{DISCOVERY_TIMEOUT, Monitor, POLL, REQUEST_TIMEOUT, participant, reliable, wire};
 use crate::{
     fid::Parameters,
-    inova::{acquisition::Outcome, control::Snapshot},
+    inova::{
+        acquisition::{Event as Progress, Outcome},
+        control::Snapshot,
+    },
     instrument::ConsoleFamily,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -71,6 +74,7 @@ struct Record {
 struct Program {
     console_id: Option<ConsoleId>,
     procpar: Vec<u8>,
+    current_channels: crate::psg::custom::ArchiveChannels,
     points: u32,
     width: u32,
     elements: u32,
@@ -812,6 +816,7 @@ impl Program {
         Ok(Self {
             console_id,
             procpar,
+            current_channels: crate::psg::custom::ArchiveChannels::new(),
             points,
             width,
             elements,
@@ -1594,7 +1599,7 @@ pub(crate) fn run_dds_experiment(
     folder: &Path,
     cancel: &AtomicBool,
     log: &impl Fn(String),
-    observe: &impl Fn(Snapshot),
+    progress: &impl Fn(Progress),
 ) -> Result<Outcome> {
     let canceled = || Outcome {
         archive: None,
@@ -1628,6 +1633,7 @@ pub(crate) fn run_dds_experiment(
     let (master, status) = monitor.initial_status()?;
     let console_id = ready_console(&status, family)?;
     monitor.verify_master(master)?;
+    let observe = |snapshot| progress(Progress::Status(snapshot));
     observe(Snapshot::from_ddr(&status));
     if cancel.load(Ordering::Acquire) {
         return Ok(canceled());
@@ -1650,6 +1656,7 @@ pub(crate) fn run_dds_experiment(
         return Ok(canceled());
     }
     let parameters = Parameters::load_bytes(&program.procpar)?;
+    progress(Progress::DdsCompiled(program.current_channels.clone()));
     log(format!(
         "Compiled {} {}\n{}",
         family.label(),
@@ -1661,7 +1668,7 @@ pub(crate) fn run_dds_experiment(
         folder,
         cancel,
         log,
-        observe,
+        observe: &observe,
     }
     .run_on(monitor, family, Some((master, status.operations)))
 }
@@ -3173,6 +3180,43 @@ mod tests {
             );
             assert_eq!(archived.values("rp"), saved.values("rp"));
         }
+    }
+
+    #[test]
+    fn native_psg_labels_distinguish_current_and_the_groupcopy_archive() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let global = fixtures.join("global");
+        let input = fixtures.join("400mr-rf3-rnrforgone-rf3.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for relative in ["conpar", "nuctables/lockfreqtab"] {
+            let copy = root.path().join(relative);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), copy).unwrap();
+        }
+        let original = fs::read_to_string(site.join("psglib/rnrforgone.c")).unwrap();
+        let moved = r#"putCmd("chHspinal='dec'\n");"#;
+        let groupcopy = r#"putCmd("groupcopy('current','processed','acquisition')");"#;
+        let command = original
+            .replace(moved, "")
+            .replace(groupcopy, &format!("{groupcopy}\n   {moved}"));
+        assert_ne!(original, command);
+        let source = root.path().join("psglib/rnrforgone.c");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(source, command).unwrap();
+        let program =
+            Program::from_mr_site(&input, root.path(), &global, &BTreeMap::new(), None).unwrap();
+        assert_eq!(program.current_channels.get("chHspinal"), Some(&"dec"));
+        let archive = Parameters::load_bytes(&program.procpar).unwrap();
+        assert_eq!(archive.text("chHspinal"), Some("obs"));
+        assert_eq!(archive.text("chHtppm"), Some("dec"));
+
+        let stock = fixtures.join("400mr-rf3-onepuldec2-y-only.par/procpar");
+        let native = Program::from_mr_site(&stock, &site, &global, &BTreeMap::new(), None).unwrap();
+        assert_eq!(native.current_channels.get("chYtppm"), Some(&"dec2"));
     }
 
     #[test]
@@ -6285,7 +6329,7 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                             }
                             log(text);
                         }
-                        Event::Status(_) => {}
+                        Event::Status(_) | Event::DdsCompiled(_) => {}
                     }
                 }
             } else {

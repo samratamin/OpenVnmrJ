@@ -282,6 +282,7 @@ pub(crate) struct ScanEvents {
     pub events: Vec<Event>,
     pub phase_steps: [u32; 3],
     pub archive_channels: ArchiveChannels,
+    pub current_channels: ArchiveChannels,
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +415,7 @@ impl Program {
             events: context.events,
             phase_steps: input.phase_steps,
             archive_channels: ArchiveChannels::new(),
+            current_channels: ArchiveChannels::new(),
         })
     }
 }
