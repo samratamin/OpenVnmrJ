@@ -142,6 +142,35 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--getplane")) {
+        let result = (|| -> anyhow::Result<()> {
+            let usage =
+                || anyhow::anyhow!("Usage: rustnmrj --getplane INPUT OUTPUT [f1f2|f1f3|f2f3|xall]");
+            let source = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let output = args.next().map(PathBuf::from).ok_or_else(usage)?;
+            let selection = args
+                .next()
+                .map(|value| value.into_string().map_err(|_| usage()))
+                .transpose()?
+                .unwrap_or_else(|| "xall".to_owned());
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            let types = if selection == "xall" {
+                three_d::Plane::ALL.to_vec()
+            } else {
+                vec![three_d::Plane::parse(&selection).ok_or_else(usage)?]
+            };
+            let directory = three_d::extract_planes(&source, &output, &types)?;
+            println!("{}", directory.display());
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--ft3d")) {
         let result = (|| -> anyhow::Result<()> {
             let usage = || anyhow::anyhow!("Usage: rustnmrj --ft3d EXPERIMENT OUTPUT [t1t2|t2t1]");
@@ -410,6 +439,16 @@ struct CurrentAfter2d {
     restore_acquisition: bool,
 }
 
+enum SavedOutput {
+    Archive(PathBuf),
+    Volume(PathBuf),
+    Planes {
+        source: PathBuf,
+        directory: PathBuf,
+        plane: three_d::Plane,
+    },
+}
+
 struct App {
     workspace: WorkspaceUi,
     profile: Profile,
@@ -422,7 +461,8 @@ struct App {
     processed_parameters: Option<fid::Parameters>,
     user_parameters: Option<RecalledParameters>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
-    save_task: Option<Receiver<Result<PathBuf, String>>>,
+    save_task: Option<Receiver<Result<SavedOutput, String>>>,
+    volume_source: Option<PathBuf>,
     two_d_task: Option<Receiver<Result<Processed2d, String>>>,
     two_d_spectrum: Option<two_d::Spectrum>,
     contours: Option<contour::Contours>,
@@ -496,6 +536,7 @@ impl App {
             user_parameters: None,
             data_task: None,
             save_task: None,
+            volume_source: None,
             two_d_task: None,
             two_d_spectrum: None,
             contours: None,
@@ -993,9 +1034,32 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(task) = &self.save_task {
             match task.try_recv() {
-                Ok(Ok(path)) => {
+                Ok(Ok(saved)) => {
                     self.save_task = None;
-                    let message = format!("Saved VNMR archive to {}", path.display());
+                    let message = match saved {
+                        SavedOutput::Archive(path) => {
+                            format!("Saved VNMR archive to {}", path.display())
+                        }
+                        SavedOutput::Volume(path) => {
+                            let root = path.parent().and_then(Path::parent);
+                            self.volume_source = root.map(Path::to_owned);
+                            self.remember_3d_path(root);
+                            format!("Saved VNMR 3D volume to {}", path.display())
+                        }
+                        SavedOutput::Planes {
+                            source,
+                            directory: path,
+                            plane,
+                        } => {
+                            self.volume_source = Some(source);
+                            self.remember_3d_path(path.parent());
+                            self.recipe.insert(
+                                "plane".into(),
+                                magic::Value::Text(plane.name().to_owned()),
+                            );
+                            format!("Extracted VNMR planes to {}", path.display())
+                        }
+                    };
                     self.append_transcript(&message);
                     self.notice = Some(message);
                 }
@@ -1029,6 +1093,7 @@ impl App {
                                     zero_order_phase(params.number("rp").unwrap_or_default());
                                 self.first_order_phase =
                                     params.number("lp").unwrap_or_default() as f32;
+                                self.volume_source = None;
                                 self.recipe.clear();
                                 self.recipe_active.clear();
                                 self.processed_parameters = None;
@@ -1318,10 +1383,63 @@ impl App {
         thread::spawn(move || {
             let result = source
                 .save(&target, &options, &edits, &active)
+                .map(SavedOutput::Archive)
                 .map_err(|error| format!("{error:#}"));
             let _ = send.send(result);
         });
         Ok(Some(destination))
+    }
+
+    fn remember_3d_path(&mut self, root: Option<&Path>) {
+        if let Some(root) = root {
+            self.recipe.insert(
+                "path3d".into(),
+                magic::Value::Text(root.to_string_lossy().into_owned()),
+            );
+        }
+    }
+
+    fn extract_3d_planes(
+        &mut self,
+        input: Option<PathBuf>,
+        output: Option<PathBuf>,
+        planes: Vec<three_d::Plane>,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(!self.processing(), "A VNMR data operation is still running");
+        let default_plane = planes
+            .iter()
+            .max()
+            .copied()
+            .context("Select a VNMR plane type")?;
+        let input = input
+            .or_else(|| self.volume_source.clone())
+            .or_else(|| {
+                self.read_parameter("path3d", 1).ok().and_then(|value| {
+                    value
+                        .text()
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                })
+            })
+            .context("Supply the processed 3D data directory to getplane")?;
+        let output = output.unwrap_or_else(|| input.clone());
+        let (send, receive) = mpsc::channel();
+        self.save_task = Some(receive);
+        self.last_error = None;
+        self.notice = Some("Extracting VNMR 3D planes…".into());
+        thread::spawn(move || {
+            let result = three_d::extract_planes(&input, &output, &planes)
+                .map(|directory| SavedOutput::Planes {
+                    source: input,
+                    directory,
+                    plane: default_plane,
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = send.send(result);
+        });
+        Ok(())
     }
 
     fn process_3d(
@@ -1337,6 +1455,11 @@ impl App {
             .context("Open a 3D VNMR experiment first")?;
         let dataset = view.dataset.clone();
         let mut processing = self.processing_parameters(&dataset.params);
+        let acquired = dataset
+            .parameter_bytes
+            .clone()
+            .context("3D processing requires the acquired parameter set")?;
+        let (current, _) = self.current_parameter_records()?;
         for name in ["f1coef", "f2coef"] {
             if let Ok(magic::Value::Text(value)) = self.read_parameter(name, 1) {
                 processing.set(name, value);
@@ -1354,17 +1477,14 @@ impl App {
             let result = (|| {
                 let volume = three_d::Volume::transform(&dataset, &processing, order.as_deref())?;
                 if let Some(directory) = directory {
-                    std::fs::create_dir_all(directory.join("data"))?;
-                    let path = directory.join("data/data1");
-                    volume.save_data(&path, true)?;
-                    Ok(path)
+                    let path = volume.save_desktop(&directory, &acquired, &current)?;
+                    Ok(SavedOutput::Volume(path))
                 } else {
                     let root = default_root.context("Missing native 3D output directory")?;
                     std::fs::create_dir_all(&root)?;
                     let folder = tempfile::Builder::new().prefix("ft3d-").tempdir_in(root)?;
-                    std::fs::create_dir(folder.path().join("data"))?;
-                    volume.save_data(&folder.path().join("data/data1"), true)?;
-                    Ok(folder.keep().join("data/data1"))
+                    volume.save_desktop(folder.path(), &acquired, &current)?;
+                    Ok(SavedOutput::Volume(folder.keep().join("data/data1")))
                 }
             })()
             .map_err(|error: anyhow::Error| format!("{error:#}"));
@@ -2617,6 +2737,71 @@ mod retrieval_tests {
         settle(&mut app, &ctx);
         assert!(app.last_error.is_some());
         assert_eq!(std::fs::read(output.join("data/data1")).unwrap(), written);
+    }
+
+    #[test]
+    fn getplane_follows_native_ft3d_and_saves_the_processed_parameters() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let archive = fixtures.join("dense.fid");
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("datadir3d");
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(&format!("rt('{}')", archive.display()), false);
+        settle(&mut app, &ctx);
+        app.run_command(
+            &format!(
+                "ft3d('fg','{}') getplane('xall') echo(plane,path3d)",
+                path.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.contains(&format!("f1f3 {}", path.display())));
+        let directory = path.join("extr");
+        let parameters = fid::Parameters::open(&directory.join("procpar3d")).unwrap();
+        assert_eq!(parameters.number("fn1"), Some(32.0));
+        assert_eq!(parameters.number("fn2"), Some(64.0));
+        assert_eq!(parameters.number("fn"), Some(64.0));
+        assert_eq!(parameters.number("ni"), Some(8.0));
+        for name in ["dataf1f2.1", "dataf1f3.1", "dataf2f3.proj"] {
+            let written = std::fs::read(directory.join(name)).unwrap();
+            let original = std::fs::read(fixtures.join("original-planes").join(name)).unwrap();
+            assert_eq!(written.len(), original.len());
+            assert_eq!(written[..60], original[..60], "{name}");
+        }
+
+        let first = output.path().join("second-volume");
+        let separate = output.path().join("separate-output");
+        app.run_command(
+            &format!(
+                "ft3d('fg','{}') getplane('f1f2','{}','{}') getplane('f2f3')",
+                first.display(),
+                first.display(),
+                separate.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(separate.join("extr/dataf1f2.1").is_file());
+        assert!(first.join("extr/dataf2f3.1").is_file());
+
+        let other = fixtures.parent().unwrap().join("four-trace/raw-stock.fid");
+        app.run_command(
+            &format!("rt('{}') getplane('f1f3')", other.display()),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.volume_source.is_none());
+        assert!(
+            app.last_error
+                .as_ref()
+                .unwrap()
+                .contains("Supply the processed 3D data directory")
+        );
+        assert!(!first.join("extr/dataf1f3.1").exists());
     }
 
     #[test]

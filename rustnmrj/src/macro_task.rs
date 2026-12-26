@@ -246,7 +246,7 @@ impl App {
         }
     }
 
-    fn current_parameter_records(&self) -> Result<(Vec<u8>, String)> {
+    pub(super) fn current_parameter_records(&self) -> Result<(Vec<u8>, String)> {
         let (original, notes) = if let Some(current) = &self.inova_template {
             (current.bytes.clone(), current.notes.clone())
         } else {
@@ -1070,6 +1070,28 @@ impl App {
                 let points = one()?.real()?;
                 ensure!(points.is_finite(), "Choose a finite drift window size");
                 Command::FitBaseline((points >= 1.0).then_some(points as usize))
+            }
+            "getplane" => {
+                ensure!(wanted == 0, "getplane has no return values");
+                let mut planes = std::collections::BTreeSet::new();
+                let mut paths = Vec::new();
+                for arg in args {
+                    let value = arg.text()?;
+                    if value == "xall" {
+                        planes.extend(crate::three_d::Plane::ALL);
+                    } else if let Some(plane) = crate::three_d::Plane::parse(value) {
+                        planes.insert(plane);
+                    } else {
+                        ensure!(
+                            paths.len() < 2,
+                            "getplane accepts an input and output directory"
+                        );
+                        paths.push(PathBuf::from(value));
+                    }
+                }
+                let mut paths = paths.into_iter();
+                self.extract_3d_planes(paths.next(), paths.next(), planes.into_iter().collect())?;
+                return Ok(Some(Vec::new()));
             }
             "ft3d" => {
                 ensure!(wanted == 0, "ft3d has no return values");

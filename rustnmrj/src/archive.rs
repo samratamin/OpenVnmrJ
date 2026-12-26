@@ -524,7 +524,7 @@ fn preserve(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(from: &Path, to: &Path, swap: bool) -> io::Result<()> {
+pub(crate) fn publish(from: &Path, to: &Path, swap: bool) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     // Publish only the complete directory. A normal save may not replace a

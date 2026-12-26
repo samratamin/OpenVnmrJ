@@ -12,6 +12,9 @@ use std::{
 
 use crate::fid::{Dataset, Parameters};
 
+mod plane;
+pub(crate) use plane::{Plane, extract_planes};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndirectOrder {
     T1T2,
@@ -375,6 +378,41 @@ impl Volume {
         file.persist_noclobber(destination)
             .with_context(|| format!("Save 3D data to {}", destination.display()))?;
         Ok(())
+    }
+
+    pub(crate) fn save_desktop(
+        &self,
+        destination: &Path,
+        acquired: &[u8],
+        current: &[u8],
+    ) -> Result<std::path::PathBuf> {
+        use crate::{fid, magic::Value};
+        use std::collections::BTreeMap;
+        let volume =
+            fid::overlay_archive_records(&[], acquired, |_, group| matches!(group, 1 | 2 | 5))?;
+        let volume = fid::overlay_archive_records(&volume, current, |_, group| {
+            fid::processing_group(group)
+        })?;
+        let sizes = ["fn1", "fn2", "fn"].into_iter().zip(self.sizes);
+        let edits = sizes
+            .map(|(name, points)| (name.to_owned(), Value::Real((points * 2) as f64)))
+            .collect::<BTreeMap<_, _>>();
+        let sidecar = fid::edit_archive_parameters(volume, &edits, &BTreeMap::new(), false)?;
+
+        std::fs::create_dir_all(destination)?;
+        let data = destination.join("data");
+        let staging = tempfile::Builder::new()
+            .prefix(".vnmr-3d-data-")
+            .tempdir_in(destination)?;
+        self.save_data(&staging.path().join("data1"), true)?;
+        let info = staging.path().join("info");
+        std::fs::create_dir(&info)?;
+        let mut procpar = std::fs::File::create(info.join("procpar3d"))?;
+        procpar.write_all(&sidecar)?;
+        procpar.sync_all()?;
+        crate::archive::publish(staging.path(), &data, false)
+            .with_context(|| format!("Publish VNMR 3D volume to {}", data.display()))?;
+        Ok(data.join("data1"))
     }
 
     fn write_data(&self, output: &mut impl Write, reduced: bool) -> Result<()> {

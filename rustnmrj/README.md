@@ -208,8 +208,14 @@ strings. It supports unweighted phased data with both indirect type signs
 and zero filling without axis truncation. For a four-lane reference volume use
 `rustnmrj --ft3d EXPERIMENT OUTPUT [t1t2|t2t1]`. The separate
 `--make-3d-coef PROCPAR OUTPUT [t1t2|t2t1]` command generates the original
-coefficient table. The parity ledger tracks plane extraction, reopening
-volume sidecars, weighted or phased corrections, and additional layouts.
+coefficient table. Run `getplane('xall')` to extract orthogonal planes
+and signed skyline projections from the last reduced native volume. Choose
+`'f1f2'`, `'f1f3'`, or `'f2f3'` for one plane family. The command also
+accepts a volume directory and a separate output directory. It writes the
+VNMR `extr` directory along with the processed parameter sidecar. Use
+`rustnmrj --getplane INPUT OUTPUT [f1f2|f1f3|f2f3|xall]` for offline
+extraction. The parity ledger tracks in-app plane selection, additional 3D
+data layouts and processing options.
 
 ### Native INOVA acquisition
 
