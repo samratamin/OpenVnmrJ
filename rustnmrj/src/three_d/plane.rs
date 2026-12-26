@@ -37,7 +37,7 @@ impl Plane {
         }
     }
 
-    fn axes(self) -> [usize; 3] {
+    pub(crate) fn axes(self) -> [usize; 3] {
         match self {
             Self::F1F2 => [0, 1, 2],
             Self::F2F3 => [1, 2, 0],
@@ -75,6 +75,87 @@ fn open_regular(path: &Path) -> Result<File> {
         path.display()
     );
     Ok(file)
+}
+
+pub(crate) struct SelectedPlane {
+    pub(crate) parameters: crate::fid::Parameters,
+    pub(crate) parameter_bytes: Vec<u8>,
+    pub(crate) samples: Vec<f32>,
+    pub(crate) dimensions: [usize; 2],
+}
+
+pub(crate) fn select_plane(root: &Path, plane: Plane, index: usize) -> Result<SelectedPlane> {
+    let directory = root.join("extr");
+    let (parameters, parameter_bytes) = read_sidecar(&directory.join("procpar3d"))?;
+    let [first, second, fixed] = plane.axes().map(|axis| ["fn1", "fn2", "fn"][axis]);
+    let points = |name: &str| {
+        parameters
+            .number(name)
+            .filter(|&value| (32.0..=4096.0).contains(&value) && (value / 2.0).fract() == 0.0)
+            .map(|value| value as usize / 2)
+            .with_context(|| format!("Invalid 3D plane size {name}"))
+    };
+    let [across, down, layers] = [points(first)?, points(second)?, points(fixed)?];
+    ensure!(
+        index <= layers,
+        "Plane number {index} exceeds the saved maximum {layers}"
+    );
+    let suffix = if index == 0 {
+        "proj".to_owned()
+    } else {
+        index.to_string()
+    };
+    let path = directory.join(format!("data{}.{suffix}", plane.name()));
+    let mut file = open_regular(&path)?;
+    let mut header = [0; 60];
+    file.read_exact(&mut header)
+        .context("Read the extracted VNMR plane header")?;
+    let word = |offset| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap());
+    let status = u16::from_be_bytes(header[26..28].try_into().unwrap());
+    let layout = [
+        word(0),
+        word(4),
+        word(8),
+        word(12),
+        word(16),
+        word(20),
+        word(28),
+    ];
+    ensure!(
+        layout
+            == [
+                1,
+                down as u32,
+                across as u32,
+                4,
+                (across * 4) as u32,
+                (across * down * 4 + 28) as u32,
+                1
+            ]
+            && status == plane.status().0
+            && file.metadata()?.len() == 60 + (across * down * 4) as u64,
+        "The extracted VNMR plane header disagrees with its sidecar or data length"
+    );
+    let mut raw = vec![0; across * down * 4];
+    file.read_exact(&mut raw)
+        .context("Read extracted VNMR plane samples")?;
+    let samples = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_be_bytes)
+        .collect::<Vec<_>>();
+    ensure!(
+        samples.iter().all(|point| point.is_finite()),
+        "The extracted VNMR plane contains an invalid sample"
+    );
+    Ok(SelectedPlane {
+        parameters,
+        parameter_bytes,
+        dimensions: [across, down],
+        samples,
+    })
 }
 
 struct ReducedVolume {
@@ -220,13 +301,9 @@ impl ReducedVolume {
     }
 }
 
-pub(crate) fn extract_planes(input: &Path, output: &Path, planes: &[Plane]) -> Result<PathBuf> {
-    ensure!(!planes.is_empty(), "Select at least one 3D plane type");
-    let source = input.join("data");
-    let volume = ReducedVolume::open(&source.join("data1"))?;
+fn read_sidecar(path: &Path) -> Result<(crate::fid::Parameters, Vec<u8>)> {
     const MAX_SIDECAR_BYTES: u64 = 8 * 1024 * 1024;
-    let sidecar = source.join("info/procpar3d");
-    let file = open_regular(&sidecar)?;
+    let file = open_regular(path)?;
     ensure!(
         file.metadata()?.len() <= MAX_SIDECAR_BYTES,
         "The 3D processed parameter sidecar is too large"
@@ -239,6 +316,14 @@ pub(crate) fn extract_planes(input: &Path, output: &Path, planes: &[Plane]) -> R
     );
     let metadata = crate::fid::Parameters::load_bytes(&records)
         .context("Read the 3D processed parameter sidecar")?;
+    Ok((metadata, records))
+}
+
+pub(crate) fn extract_planes(input: &Path, output: &Path, planes: &[Plane]) -> Result<PathBuf> {
+    ensure!(!planes.is_empty(), "Select at least one 3D plane type");
+    let source = input.join("data");
+    let volume = ReducedVolume::open(&source.join("data1"))?;
+    let (metadata, records) = read_sidecar(&source.join("info/procpar3d"))?;
     for (name, points) in ["fn1", "fn2", "fn"].into_iter().zip(volume.sizes) {
         ensure!(
             metadata.number(name) == Some((points * 2) as f64),

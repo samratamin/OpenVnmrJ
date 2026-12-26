@@ -617,6 +617,12 @@ impl App {
                 return Ok(Value::Text(directory.to_string_lossy().into_owned()));
             }
         }
+        if index == 1
+            && matches!(name, "path3d" | "plane" | "trace" | "index2" | "planeno")
+            && let Some(value) = self.recipe.get(name)
+        {
+            return Ok(value.clone());
+        }
         let params = self
             .current_parameters()
             .context("Open an experiment first")?;
@@ -654,6 +660,23 @@ impl App {
 
     fn assign_parameter(&mut self, name: &str, index: usize, value: Value) -> Result<()> {
         ensure!(index == 1, "Indexed parameter assignment is pending");
+        if matches!(name, "path3d" | "plane" | "trace") {
+            let text = value.text()?;
+            match name {
+                "path3d" => self.volume_source = None,
+                "plane" => ensure!(
+                    crate::three_d::Plane::parse(text).is_some(),
+                    "Unknown 3D plane"
+                ),
+                "trace" => ensure!(
+                    matches!(text, "f1" | "f2" | "f3"),
+                    "Use trace='f1', 'f2' or 'f3'"
+                ),
+                _ => unreachable!(),
+            }
+            self.recipe.insert(name.to_owned(), value);
+            return Ok(());
+        }
         if self.profile.console.is_dds() && name == "Hseq" {
             let params = self
                 .current_parameters()
@@ -803,7 +826,7 @@ impl App {
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
-            "scalesw" | "scalesw1" | "downsamp" => {
+            "scalesw" | "scalesw1" | "scalesw2" | "downsamp" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite frequency-axis scale"
@@ -812,8 +835,8 @@ impl App {
                 self.recipe_active.insert(name.to_owned(), true);
             }
             "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1"
-            | "daslp" | "rfl" | "rfp" | "rfl1" | "rfp1" | "phfid" | "phfid1" | "lsfrq"
-            | "lsfrq1" => {
+            | "daslp" | "rfl" | "rfp" | "rfl1" | "rfp1" | "rfl2" | "rfp2" | "phfid" | "phfid1"
+            | "lsfrq" | "lsfrq1" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite processing value"
@@ -994,6 +1017,73 @@ impl App {
         }))
     }
 
+    fn select_plane_command(&mut self, name: &str, args: &[Value], wanted: usize) -> Result<()> {
+        ensure!(wanted == 0, "{name} has no return values");
+        let old = self.displayed_plane.as_ref();
+        let mut plane = self
+            .read_parameter("plane", 1)
+            .ok()
+            .and_then(|value| crate::three_d::Plane::parse(value.text().ok()?))
+            .unwrap_or(crate::three_d::Plane::F1F3);
+        let mut index = old.map_or(1, |value| value.index);
+        let mut projection = name == "dproj";
+        if projection {
+            ensure!(
+                args.is_empty()
+                    || matches!(args, [Value::Text(plane)]
+                    if crate::three_d::Plane::parse(plane).is_some()),
+                "Additional VNMR projection display options are pending"
+            );
+        } else if name == "nextpl" && index > 0 {
+            index += 1;
+        } else if name == "prevpl" && index > 1 {
+            index -= 1;
+        }
+        let mut numbered = false;
+        let mut keep_parameters = matches!(name, "nextpl" | "prevpl");
+        for arg in args {
+            match arg {
+                Value::Text(value) if value == "proj" => projection = true,
+                Value::Text(value) if matches!(value.as_str(), "oldpar" | "prev" | "next") => {
+                    keep_parameters = true;
+                    if value == "next" && index > 0 {
+                        index += 1;
+                    } else if value == "prev" && index > 1 {
+                        index -= 1;
+                    }
+                }
+                Value::Text(value) if value.starts_with("pl") => {
+                    let position = value[2..]
+                        .parse::<usize>()
+                        .context("Invalid VNMR plane number")?;
+                    ensure!(
+                        !numbered && position <= 2048,
+                        "Choose one integer VNMR plane number"
+                    );
+                    numbered = true;
+                    index = position;
+                }
+                Value::Text(value) => {
+                    plane = crate::three_d::Plane::parse(value).context("Unknown 3D plane type")?;
+                }
+                Value::Real(value) => {
+                    ensure!(
+                        !numbered && (0.0..=2048.0).contains(value) && value.fract() == 0.0,
+                        "Choose one integer VNMR plane number"
+                    );
+                    numbered = true;
+                    index = *value as usize;
+                }
+            }
+        }
+        self.show_3d_plane(
+            plane,
+            if projection { 0 } else { index },
+            keep_parameters,
+            None,
+        )
+    }
+
     fn exists(&mut self, args: &[Value], wanted: usize, libraries: &AppDirs) -> Result<Vec<Value>> {
         let [entry, kind, options @ ..] = args else {
             bail!("exists requires a name and type");
@@ -1157,6 +1247,26 @@ impl App {
                     wanted,
                 )
                 .map(Some);
+            }
+            "dplane" | "dproj" | "nextpl" | "prevpl" => {
+                self.select_plane_command(name, args, wanted)?;
+                return Ok(Some(Vec::new()));
+            }
+            "select"
+                if self.displayed_plane.is_some()
+                    || args
+                        .first()
+                        .and_then(|value| value.text().ok())
+                        .is_some_and(|argument| {
+                            crate::three_d::Plane::parse(argument).is_some()
+                                || matches!(argument, "proj" | "oldpar" | "next" | "prev")
+                                || argument
+                                    .strip_prefix("pl")
+                                    .is_some_and(|index| index.parse::<usize>().is_ok())
+                        }) =>
+            {
+                self.select_plane_command(name, args, wanted)?;
+                return Ok(Some(Vec::new()));
             }
             "select" => {
                 let index = one()?.real()?;

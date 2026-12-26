@@ -46,6 +46,9 @@ pub(crate) struct Spectrum {
     points: Vec<[Complex32; 2]>,
     phase: [Vec<Complex32>; 2],
     magnitude: bool,
+    // Existing transforms use the F2/F1 layout. A reduced 3D plane keeps its
+    // original pair of axes through later display-only updates.
+    plane_axes: Option<[usize; 2]>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -65,11 +68,22 @@ impl FrequencyAxis {
         indirect: bool,
         count: usize,
     ) -> Result<Self> {
-        let (sw, rfl, rfp, scale, reffrq, frequency) = if indirect {
-            ("sw1", "rfl1", "rfp1", "scalesw1", "reffrq1", "dfrq")
-        } else {
-            ("sw", "rfl", "rfp", "scalesw", "reffrq", "sfrq")
+        Self::with_dimension(params, display, usize::from(indirect), count)
+    }
+
+    fn with_dimension(
+        params: &Parameters,
+        display: &Parameters,
+        dimension: usize,
+        count: usize,
+    ) -> Result<Self> {
+        let (sw, rfl, rfp, scale, reffrq, frequency) = match dimension {
+            0 => ("sw", "rfl", "rfp", "scalesw", "reffrq", "sfrq"),
+            1 => ("sw1", "rfl1", "rfp1", "scalesw1", "reffrq1", "dfrq"),
+            2 => ("sw2", "rfl2", "rfp2", "scalesw2", "reffrq2", "dfrq2"),
+            _ => bail!("Unknown VNMR frequency dimension"),
         };
+        let indirect = dimension != 0;
         let sweep = params
             .number(sw)
             .filter(|value| *value > 0.0)
@@ -97,7 +111,7 @@ impl FrequencyAxis {
         );
         let component = display
             .text("axis")
-            .and_then(|axis| axis.chars().nth(usize::from(indirect)));
+            .and_then(|axis| axis.chars().nth(dimension));
         let frequency_source = match component {
             Some('p') => Some(("reffrq", "sfrq")),
             Some('d' | '1') => Some(("reffrq1", "dfrq")),
@@ -173,6 +187,15 @@ impl FrequencyAxis {
             "Invalid 2D frequency reference"
         );
         Ok(axis)
+    }
+
+    fn for_plane_axis(
+        acquired: &Parameters,
+        display: &Parameters,
+        axis: usize,
+        count: usize,
+    ) -> Result<Self> {
+        Self::with_dimension(acquired, display, [1, 2, 0][axis], count)
     }
 
     pub fn at(&self, index: f64) -> f64 {
@@ -503,6 +526,7 @@ pub(crate) fn transform_with_display(
             phase_correction(params, "rp", "lp", n2),
             phase_correction(params, "rp1", "lp1", n1),
         ],
+        plane_axes: None,
     })
 }
 
@@ -674,13 +698,64 @@ fn phase_correction(params: &Parameters, zero: &str, first: &str, points: usize)
 }
 
 impl Spectrum {
+    pub(crate) fn from_reduced_plane(
+        plane: crate::three_d::Plane,
+        data: &crate::three_d::SelectedPlane,
+        reversed: bool,
+    ) -> Result<Self> {
+        let [first, second, _] = plane.axes();
+        let [across, down] = data.dimensions;
+        let (x, y, sizes) = if reversed {
+            (first, second, [across, down])
+        } else {
+            (second, first, [down, across])
+        };
+        let parameters = &data.parameters;
+        let f2 = FrequencyAxis::for_plane_axis(parameters, parameters, x, sizes[0])?;
+        let f1 = FrequencyAxis::for_plane_axis(parameters, parameters, y, sizes[1])?;
+        let mut samples = vec![[Complex32::default(); 2]; across * down];
+        for a in 0..across {
+            for b in 0..down {
+                let index = if reversed {
+                    a * down + b
+                } else {
+                    b * across + a
+                };
+                samples[index][0].re = data.samples[a * down + b];
+            }
+        }
+        Ok(Self {
+            points: samples,
+            phase: sizes.map(|size| vec![Complex32::new(1.0, 0.0); size]),
+            f2,
+            f1,
+            magnitude: false,
+            plane_axes: Some([x, y]),
+        })
+    }
+
+    pub(crate) fn axis_names(&self) -> [&'static str; 2] {
+        self.plane_axes.map_or(["F2", "F1"], |axes| {
+            axes.map(|axis| ["F1", "F2", "F3"][axis])
+        })
+    }
+
     pub(crate) fn display_axes(
         &mut self,
         acquired: &Parameters,
         display: &Parameters,
     ) -> Result<bool> {
-        let direct = FrequencyAxis::new(acquired, display, false, self.f2.count)?;
-        let indirect = FrequencyAxis::new(acquired, display, true, self.f1.count)?;
+        let (direct, indirect) = if let Some([x, y]) = self.plane_axes {
+            (
+                FrequencyAxis::for_plane_axis(acquired, display, x, self.f2.count)?,
+                FrequencyAxis::for_plane_axis(acquired, display, y, self.f1.count)?,
+            )
+        } else {
+            (
+                FrequencyAxis::new(acquired, display, false, self.f2.count)?,
+                FrequencyAxis::new(acquired, display, true, self.f1.count)?,
+            )
+        };
         let changed = direct != self.f2 || indirect != self.f1;
         self.f2 = direct;
         self.f1 = indirect;
@@ -972,6 +1047,7 @@ mod tests {
                 .collect(),
             phase: [Vec::new(), Vec::new()],
             magnitude: true,
+            plane_axes: None,
         };
         spectrum.rotate(45.0);
         let rows = (0..4)

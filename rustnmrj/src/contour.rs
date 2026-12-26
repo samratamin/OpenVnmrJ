@@ -10,6 +10,7 @@ pub(crate) struct Contours {
     f2: FrequencyAxis,
     f1: FrequencyAxis,
     segments: Vec<Segment>,
+    axis_names: [&'static str; 2],
 }
 
 struct Segment {
@@ -40,6 +41,7 @@ impl Contours {
             f2: spectrum.f2.clone(),
             f1: spectrum.f1.clone(),
             segments: Vec::new(),
+            axis_names: spectrum.axis_names(),
         };
         if maximum == 0.0 || !maximum.is_finite() {
             return result;
@@ -119,8 +121,8 @@ impl Contours {
             .show_x(false)
             .show_y(false)
             .invert_x(true)
-            .x_axis_label(format!("F2 ({})", self.f2.unit()))
-            .y_axis_label(format!("F1 ({})", self.f1.unit()))
+            .x_axis_label(format!("{} ({})", self.axis_names[0], self.f2.unit()))
+            .y_axis_label(format!("{} ({})", self.axis_names[1], self.f1.unit()))
             .include_x(*x.start())
             .include_x(*x.end())
             .include_y(*y.start())

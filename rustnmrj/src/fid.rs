@@ -448,7 +448,15 @@ impl Parameters {
     }
 
     pub(crate) fn overlay_groups(&mut self, current: &Self, accepts: impl Fn(u8) -> bool) {
-        for (name, group) in current.groups.iter().filter(|(_, group)| accepts(**group)) {
+        self.overlay_records(current, |_, group| accepts(group));
+    }
+
+    pub(crate) fn overlay_records(&mut self, current: &Self, accepts: impl Fn(&str, u8) -> bool) {
+        for (name, group) in current
+            .groups
+            .iter()
+            .filter(|(name, group)| accepts(name, **group))
+        {
             self.values
                 .insert(name.clone(), current.values[name].clone());
             self.groups.insert(name.clone(), *group);

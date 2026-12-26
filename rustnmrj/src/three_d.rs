@@ -13,7 +13,7 @@ use std::{
 use crate::fid::{Dataset, Parameters};
 
 mod plane;
-pub(crate) use plane::{Plane, extract_planes};
+pub(crate) use plane::{Plane, SelectedPlane, extract_planes, select_plane};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndirectOrder {

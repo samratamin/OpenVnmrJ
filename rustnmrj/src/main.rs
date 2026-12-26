@@ -430,6 +430,22 @@ struct Processed2d {
     spectrum: two_d::Spectrum,
     contours: contour::Contours,
     current: Option<CurrentAfter2d>,
+    plane: Option<SelectedPlaneDisplay>,
+}
+
+struct SelectedPlaneDisplay {
+    selection: DisplayedPlane,
+    current: Option<RecalledParameters>,
+    replaced: Vec<String>,
+    processed: fid::Parameters,
+}
+
+struct DisplayedPlane {
+    root: PathBuf,
+    plane: three_d::Plane,
+    index: usize,
+    trace: String,
+    parameters: fid::Parameters,
 }
 
 struct CurrentAfter2d {
@@ -463,6 +479,7 @@ struct App {
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
     save_task: Option<Receiver<Result<SavedOutput, String>>>,
     volume_source: Option<PathBuf>,
+    displayed_plane: Option<DisplayedPlane>,
     two_d_task: Option<Receiver<Result<Processed2d, String>>>,
     two_d_spectrum: Option<two_d::Spectrum>,
     contours: Option<contour::Contours>,
@@ -537,6 +554,7 @@ impl App {
             data_task: None,
             save_task: None,
             volume_source: None,
+            displayed_plane: None,
             two_d_task: None,
             two_d_spectrum: None,
             contours: None,
@@ -585,6 +603,7 @@ impl App {
             match self.recall_parameters(path.join("procpar"), true) {
                 Ok(message) => {
                     self.loaded = None;
+                    self.displayed_plane = None;
                     self.two_d_spectrum = None;
                     self.contours = None;
                     self.contour_visible = false;
@@ -1097,6 +1116,7 @@ impl App {
                                 self.recipe.clear();
                                 self.recipe_active.clear();
                                 self.processed_parameters = None;
+                                self.displayed_plane = None;
                                 self.two_d_spectrum = None;
                                 self.contours = None;
                                 self.contour_visible = false;
@@ -1160,6 +1180,7 @@ impl App {
             match task.try_recv() {
                 Ok(Ok(processed)) => {
                     self.two_d_task = None;
+                    let restored = processed.current.is_some();
                     if let Some(current) = processed.current {
                         if self.loaded.as_ref().is_none_or(|loaded| {
                             !std::sync::Arc::ptr_eq(&loaded.dataset, &current.source)
@@ -1179,11 +1200,41 @@ impl App {
                         self.inova_template = Some(current.parameters);
                         self.processed_parameters = Some(current.processed);
                     }
+                    if let Some(selected) = processed.plane {
+                        let plane = selected.selection;
+                        if let Some(current) = selected.current {
+                            for name in selected.replaced {
+                                self.recipe.remove(&name);
+                                self.recipe_active.remove(&name);
+                            }
+                            self.fourier_points = None;
+                            self.line_broadening = None;
+                            self.inova_template = Some(current);
+                            self.compiled_program = None;
+                        }
+                        for name in ["index2", "planeno"] {
+                            self.recipe
+                                .insert(name.into(), magic::Value::Real(plane.index as f64));
+                        }
+                        self.recipe.insert(
+                            "plane".into(),
+                            magic::Value::Text(plane.plane.name().to_owned()),
+                        );
+                        self.recipe
+                            .insert("trace".into(), magic::Value::Text(plane.trace.clone()));
+                        self.processed_parameters = Some(selected.processed);
+                        self.displayed_plane = Some(plane);
+                        self.notice = Some("VNMR 3D plane selected".into());
+                    } else {
+                        if restored {
+                            self.displayed_plane = None;
+                        }
+                        self.notice = Some("2D transform complete".into());
+                    }
                     self.two_d_spectrum = Some(processed.spectrum);
                     self.contours = Some(processed.contours);
                     self.contour_visible = true;
                     self.contour_id = self.contour_id.wrapping_add(1);
-                    self.notice = Some("2D transform complete".into());
                 }
                 Ok(Err(error)) => {
                     self.two_d_task = None;
@@ -1442,6 +1493,148 @@ impl App {
         Ok(())
     }
 
+    fn show_3d_plane(
+        &mut self,
+        plane: three_d::Plane,
+        index: usize,
+        keep_parameters: bool,
+        root: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(!self.processing(), "A VNMR data operation is still running");
+        let root = root
+            .or_else(|| {
+                self.read_parameter("path3d", 1).ok().and_then(|value| {
+                    value
+                        .text()
+                        .ok()
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                })
+            })
+            .context("Run getplane before selecting a VNMR 3D plane")?;
+        let keep_parameters = keep_parameters
+            && self
+                .displayed_plane
+                .as_ref()
+                .is_some_and(|plane| plane.root == root);
+        let current = self
+            .current_procpar()
+            .map(|path| {
+                self.current_parameter_records()
+                    .map(|(bytes, notes)| (path, bytes, notes))
+            })
+            .transpose()?;
+        let prior_processed = self.processed_parameters().cloned();
+        let trace = self.read_parameter("trace", 1).ok();
+        let (send, receive) = mpsc::channel();
+        self.two_d_task = Some(receive);
+        self.last_error = None;
+        self.notice = Some("Reading VNMR 3D plane…".into());
+        thread::spawn(move || {
+            let result = (|| {
+                let data = three_d::select_plane(&root, plane, index)?;
+                let [first, second, _] = plane.axes().map(|axis| ["f1", "f2", "f3"][axis]);
+                let trace = trace
+                    .as_ref()
+                    .and_then(|trace| trace.text().ok())
+                    .or_else(|| data.parameters.text("trace"))
+                    .filter(|&trace| keep_parameters || trace == first || trace == second)
+                    .unwrap_or(first)
+                    .to_owned();
+                let reversed = trace == "f1";
+                let mut spectrum = two_d::Spectrum::from_reduced_plane(plane, &data, reversed)?;
+                let macro_value = |name: &str| {
+                    name == "macro"
+                        || matches!(name.as_bytes(), [b'r', b'1'..=b'7'] | [b'n', b'1'..=b'3'])
+                };
+                let accepts = |name: &str, group| {
+                    let phase = matches!(name, "rp" | "lp" | "rp1" | "lp1" | "rp2" | "lp2");
+                    let partial_window = ["rfl", "rfp", "sp", "wp"].into_iter().any(|prefix| {
+                        let axis = name.strip_prefix(prefix).and_then(|suffix| match suffix {
+                            "" => Some(0),
+                            "1" => Some(1),
+                            "2" => Some(2),
+                            _ => None,
+                        });
+                        axis.is_some_and(|axis| {
+                            data.parameters
+                                .text("ptspec3d")
+                                .and_then(|flags| flags.as_bytes().get(axis))
+                                == Some(&b'y')
+                        })
+                    });
+                    !macro_value(name) && (matches!(group, 2 | 3) || phase || partial_window)
+                };
+                let (current, display, replaced) = match (keep_parameters, current) {
+                    (true, Some((path, bytes, notes))) => {
+                        let current = RecalledParameters::from_bytes(path, bytes, notes)?;
+                        (None, current.parameters, Vec::new())
+                    }
+                    (_, base) => {
+                        let (path, bytes, notes) = if let Some((path, bytes, notes)) = base {
+                            let bytes = fid::overlay_archive_records(
+                                &bytes,
+                                &data.parameter_bytes,
+                                accepts,
+                            )?;
+                            (path, bytes, notes)
+                        } else {
+                            (
+                                root.join("extr/procpar3d"),
+                                data.parameter_bytes.clone(),
+                                String::new(),
+                            )
+                        };
+                        let current = RecalledParameters::from_bytes(path, bytes, notes)?;
+                        let display = current.parameters.clone();
+                        let replaced = data
+                            .parameters
+                            .iter()
+                            .filter_map(|(name, _)| {
+                                accepts(name, data.parameters.group(name).unwrap_or(0))
+                                    .then(|| name.to_owned())
+                            })
+                            .collect();
+                        (Some(current), display, replaced)
+                    }
+                };
+                spectrum.display_axes(&data.parameters, &display)?;
+                let contours = contour::Contours::from_spectrum(&spectrum);
+                let mut processed = prior_processed.unwrap_or_else(|| data.parameters.clone());
+                if !keep_parameters {
+                    processed.overlay_records(&data.parameters, accepts);
+                    processed.overlay_records(&display, |name, _| macro_value(name));
+                }
+                for name in ["index2", "planeno"] {
+                    processed.set(name, index.to_string());
+                }
+                processed.set("plane", plane.name().to_owned());
+                processed.set("trace", trace.clone());
+                Ok::<_, anyhow::Error>(Processed2d {
+                    spectrum,
+                    contours,
+                    current: None,
+                    plane: Some(SelectedPlaneDisplay {
+                        selection: DisplayedPlane {
+                            root,
+                            plane,
+                            index,
+                            trace,
+                            parameters: data.parameters,
+                        },
+                        current,
+                        replaced,
+                        processed,
+                    }),
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = send.send(result);
+        });
+        Ok(())
+    }
+
     fn process_3d(
         &mut self,
         order: Option<String>,
@@ -1621,6 +1814,7 @@ impl App {
                     contours: contour::Contours::from_spectrum(&spectrum),
                     spectrum,
                     current: Some(current),
+                    plane: None,
                 })
             })()
             .map_err(|error| format!("{error:#}"));
@@ -1647,6 +1841,7 @@ impl App {
                 spectrum,
                 contours,
                 current: None,
+                plane: None,
             }));
         });
         Ok("Updating the 2D spectrum…".into())
@@ -1908,14 +2103,32 @@ impl App {
                     self.contours.is_some(),
                     "Run ft2d or wft2d to calculate a 2D spectrum first"
                 );
-                let acquired = &self
-                    .loaded
-                    .as_ref()
-                    .context("Open a 2D experiment first")?
-                    .dataset
-                    .params;
+                if let Some(selected) = &self.displayed_plane
+                    && let Ok(trace) = self.read_parameter("trace", 1)
+                    && trace.text()? != selected.trace
+                {
+                    self.show_3d_plane(
+                        selected.plane,
+                        selected.index,
+                        true,
+                        Some(selected.root.clone()),
+                    )?;
+                    return Ok(String::new());
+                }
+                let plane = self.displayed_plane.as_ref().map(|plane| &plane.parameters);
+                let acquired = if let Some(acquired) = plane {
+                    acquired
+                } else {
+                    &self
+                        .loaded
+                        .as_ref()
+                        .context("Open a 2D experiment first")?
+                        .dataset
+                        .params
+                };
                 let display = two_d_display_parameters(
                     self.current_parameters()
+                        .or(plane)
                         .context("Open a 2D experiment first")?
                         .clone(),
                     &self.recipe,
@@ -2376,7 +2589,8 @@ fn two_d_display_parameters(
     restored: Option<&fid::Parameters>,
 ) -> fid::Parameters {
     for name in [
-        "axis", "rfl", "rfp", "rfl1", "rfp1", "scalesw", "scalesw1", "downsamp",
+        "axis", "rfl", "rfp", "rfl1", "rfp1", "rfl2", "rfp2", "scalesw", "scalesw1", "scalesw2",
+        "downsamp",
     ] {
         if restored.is_some_and(|acquired| acquired.group(name) == Some(2)) {
             continue;
@@ -2802,6 +3016,101 @@ mod retrieval_tests {
                 .contains("Supply the processed 3D data directory")
         );
         assert!(!first.join("extr/dataf1f3.1").exists());
+    }
+
+    #[test]
+    fn saved_3d_planes_open_through_the_vnmr_display_commands() {
+        let reference =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d/original-planes");
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("datadir3d");
+        let path = root.join("extr");
+        std::fs::create_dir_all(&path).unwrap();
+        for entry in std::fs::read_dir(&reference).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), path.join(entry.file_name())).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        let sidecar = path.join("procpar3d");
+        let mut contents = std::fs::read(&sidecar).unwrap();
+        contents.extend_from_slice(
+            b"
+dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
+1 50
+0
+",
+        );
+        std::fs::write(&sidecar, &contents).unwrap();
+        let run = |app: &mut App, input: &str| {
+            app.run_command(input, false);
+            settle(app, &ctx);
+            assert!(app.last_error.is_none(), "{:?}", app.last_error);
+            assert!(app.contour_visible);
+        };
+        run(
+            &mut app,
+            &format!("path3d='{}' dplane('f1f2',9) dconi", root.display()),
+        );
+        let spectrum = app.two_d_spectrum.as_ref().unwrap();
+        let point = std::fs::read(reference.join("dataf1f2.9")).unwrap();
+        let offset = 60 + (2 * 32 + 3) * 4;
+        let expected = f32::from_be_bytes(point[offset..offset + 4].try_into().unwrap());
+        assert_eq!(spectrum.absorbed(3, 2), expected);
+        assert_eq!((spectrum.f2.count, spectrum.f1.count), (32, 16));
+        assert_eq!(spectrum.axis_names(), ["F2", "F1"]);
+        assert_eq!(spectrum.f2.at(0.0), 120.0);
+        assert_eq!(app.read_parameter("sw2", 1).unwrap(), Value::Real(6000.0));
+        assert_eq!(
+            app.processed_parameters().unwrap().number("sw2"),
+            Some(6000.0)
+        );
+        run(&mut app, "axis='hh1' rfl2=100 dconi");
+        let axis = &app.two_d_spectrum.as_ref().unwrap().f2;
+        assert_eq!(axis.unit(), "ppm");
+        assert!((axis.at(0.0) - 5900.0 / 150.674426888).abs() < 1e-10);
+        run(
+            &mut app,
+            "nextpl getvalue('planeno','processed'):$n echo('selected',$n)",
+        );
+        assert!(
+            (app.two_d_spectrum.as_ref().unwrap().f2.at(0.0) - 5900.0 / 150.674426888).abs()
+                < 1e-10
+        );
+        run(&mut app, "axis='hh2' dconi");
+        assert_eq!(app.two_d_spectrum.as_ref().unwrap().f2.at(0.0), 118.0);
+        assert!(app.transcript.contains("selected 10"));
+        run(&mut app, "prevpl");
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 9);
+        run(&mut app, "trace='f1' dconi");
+        let spectrum = app.two_d_spectrum.as_ref().unwrap();
+        assert_eq!(spectrum.axis_names(), ["F1", "F2"]);
+        assert_eq!(spectrum.absorbed(2, 3), expected);
+        run(&mut app, "select('f1f2','pl9','oldpar')");
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 9);
+        run(&mut app, "select('f2f3','proj',9)");
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 0);
+        app.run_command("dproj('f2f3',9)", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_ref()
+                .unwrap()
+                .contains("projection display options")
+        );
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 0);
+        run(&mut app, "dproj('f2f3')");
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 0);
+        assert_eq!(app.displayed_plane.as_ref().unwrap().plane.name(), "f2f3");
+        app.run_command("dplane('f2f3',99)", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_ref()
+                .unwrap()
+                .contains("exceeds the saved maximum")
+        );
+        assert_eq!(app.displayed_plane.as_ref().unwrap().index, 0);
     }
 
     #[test]
