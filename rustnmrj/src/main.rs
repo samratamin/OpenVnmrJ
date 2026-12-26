@@ -3742,6 +3742,28 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
     }
 
     #[test]
+    fn pbox_scalar_settings_are_available_to_plain_go() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ddr/400mr-rf3-pboxonepul.par/procpar");
+        let ctx = egui::Context::default();
+        let profile = Profile {
+            console: ConsoleFamily::Mr,
+            ..Profile::default()
+        };
+        let mut app = App::with_profile(profile, ctx.clone());
+        app.recall_parameters(fixture, false).unwrap();
+        app.run_command("Hseq='spinal' aAsft3=1250 pwAsft3=85.2", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert_eq!(
+            app.read_parameter("Hseq", 1).unwrap(),
+            Value::Text("spinal".into())
+        );
+        assert_eq!(app.recipe.get("aAsft3"), Some(&Value::Real(1250.0)));
+        assert_eq!(app.recipe.get("pwAsft3"), Some(&Value::Real(85.2)));
+    }
+
+    #[test]
     fn groupcopy_matches_original_complete_records_and_live_trees() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/groupcopy");
         let source = fixtures.join("source.procpar");

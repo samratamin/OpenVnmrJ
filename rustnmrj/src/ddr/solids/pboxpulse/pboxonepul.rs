@@ -4,8 +4,9 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use super::super::super::{
-    CLOCK, Element, Event, PHASE_OPH, PHASE_ZERO, Patterns, Scan, delay_ticks, pattern::Playback,
-    sequence::ShapedPair,
+    CLOCK, Element, Event, PHASE_OPH, PHASE_ZERO, Patterns, Scan, delay_ticks,
+    pattern::Playback,
+    sequence::{ShapedPair, rf3_receiver_recovery_ticks},
 };
 use super::{PHASE_CYCLE, Rsnob, rsnob, saved_rate};
 use crate::{fid::Parameters, psg::custom::TablePhase};
@@ -248,8 +249,12 @@ impl PboxOnepul {
                 },
                 Event::DecFinePower(power(fine)),
             ]);
-            if angle != 0.0 {
-                let width = time(&format!("pwH{mode}"), 0.500_001e-6, 100e-6)?;
+            let width = if angle > 0.0 {
+                time(&format!("pwH{mode}"), 0.0, 100e-6)?
+            } else {
+                0.0
+            };
+            if width > 0.5e-6 {
                 let decoupler =
                     super::super::Decoupler::from_solid_dseq(mode, fine, width, angle, 0.0);
                 let (state, states, words) = decoupler.into_waveform();
@@ -268,7 +273,11 @@ impl PboxOnepul {
         }
         events.extend([
             Event::Delay(delay_ticks(recovery)),
-            Event::StartAcquisition(delay_ticks(acquisition_delay)),
+            Event::StartAcquisition(if self.third_rf {
+                rf3_receiver_recovery_ticks(acquisition_delay)
+            } else {
+                delay_ticks(acquisition_delay)
+            }),
             Event::Acquire(delay_ticks(acquire)),
             Event::EndAcquisition,
         ]);

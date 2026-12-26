@@ -1292,6 +1292,7 @@ impl Sequence {
     pub fn archived_array_elements(&self) -> Option<u32> {
         match self {
             Self::Volume(plan) => Some(plan.array_elements()),
+            Self::PboxOnepul(elements) if elements.len() > 1 => Some(1),
             Self::Custom(Custom {
                 plan: CustomPlan::Indirect(plan),
                 ..
@@ -1723,6 +1724,18 @@ struct ExplicitAcquisition {
     begins_in_adc_loop: bool,
     points: u32,
     ticks: u64,
+}
+
+pub(super) fn rf3_receiver_recovery_ticks(delay: f64) -> u64 {
+    // DDR starts with fixed 2 µs recovery. A remainder through 50 ns
+    // is omitted; longer tails round independently of the fixed recovery.
+    let remainder = delay - 2e-6;
+    delay_ticks(2e-6)
+        + if remainder > 50e-9 {
+            delay_ticks(remainder)
+        } else {
+            0
+        }
 }
 
 impl ExplicitAcquisition {
@@ -2432,19 +2445,7 @@ impl Custom {
                     );
                     let event = acquisition.start(delay)?;
                     events.push(if transmitters == 3 {
-                        // The original DDR starts with the calibrated 2 µs recovery
-                        // and synchronizes all controllers to its emitted timer. A
-                        // remainder through 50 ns is omitted; longer tails round
-                        // independently of the fixed recovery.
-                        let remainder = delay - 2e-6;
-                        Event::StartAcquisition(
-                            delay_ticks(2e-6)
-                                + if remainder > 50e-9 {
-                                    delay_ticks(remainder)
-                                } else {
-                                    0
-                                },
-                        )
+                        Event::StartAcquisition(rf3_receiver_recovery_ticks(delay))
                     } else {
                         event
                     });

@@ -255,6 +255,16 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
+        if params.text("seqfil") == Some("pboxonepul") {
+            for name in ["chHtppm", "chHspinal"] {
+                if params.values(name).is_some() {
+                    current_edits
+                        .insert(name, crate::psg::custom::AcquisitionValue::Channel("dec"));
+                }
+            }
+            bytes = apply_psg_acquisition_edits(bytes, &current_edits)?;
+            params = Parameters::load_bytes(&bytes)?;
+        }
         let sequence = Sequence::open(&params, runtime)?;
         Ok(PreparedExperiment {
             bytes,

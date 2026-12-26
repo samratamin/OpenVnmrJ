@@ -1387,6 +1387,7 @@ impl App {
                             | "tancpxecho"
                             | "tancpxhahnecho"
                             | "exsy2d"
+                            | "pboxonepul"
                     )
                 ) && params.is_string(name)
                     && params.values(name).is_some_and(|values| values.len() == 1),

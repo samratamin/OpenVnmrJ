@@ -250,6 +250,12 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-pboxonepul.par", 1),
     ("400mr-rf3-pboxonepul-longest.par", 1),
     ("400mr-rf3-pboxonepul-array.par", 2),
+    ("400mr-rf3-pboxonepul-spinal.par", 1),
+    ("400mr-rf3-pboxonepul-spinal-widths.par", 3),
+    ("400mr-rf3-pboxonepul-spinal-signed.par", 1),
+    ("400mr-rf3-pboxonepul-spinal-short-pulse.par", 1),
+    ("400mr-rf3-pboxonepul-spinal-short-start.par", 1),
+    ("400mr-rf3-pboxonepul-spinal-start-tail.par", 1),
     ("400mr-rf3-passive.par", 1),
     ("400mr-rf3-trapdorycpx-cw.par", 2),
     ("400mr-rf3-trapdorycpx-tppm.par", 1),
@@ -3928,9 +3934,60 @@ mod tests {
             "400mr-rf3-pboxonepul.par",
             "400mr-rf3-pboxonepul-longest.par",
             "400mr-rf3-pboxonepul-array.par",
+            "400mr-rf3-pboxonepul-spinal.par",
+            "400mr-rf3-pboxonepul-spinal-widths.par",
+            "400mr-rf3-pboxonepul-spinal-signed.par",
+            "400mr-rf3-pboxonepul-spinal-short-pulse.par",
+            "400mr-rf3-pboxonepul-spinal-short-start.par",
+            "400mr-rf3-pboxonepul-spinal-start-tail.par",
         ] {
             eprintln!("Original RF3 Pbox {case}");
             compare_native_dds_records(&fixtures, case, &site);
+        }
+
+        use crate::fid::{EditedRecord, RecordEdit, edit_record};
+        let reference = fixtures.join("400mr-rf3-pboxonepul-spinal.par");
+        let mut saved = fs::read(reference.join("procpar")).unwrap();
+        for name in ["chHtppm", "chHspinal"] {
+            let EditedRecord::Changed(bytes) =
+                edit_record(&saved, name, RecordEdit::SetAcquisitionChannel("obs")).unwrap()
+            else {
+                panic!("Missing saved Pbox {name}");
+            };
+            saved = bytes;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("procpar");
+        fs::write(&path, saved).unwrap();
+        let native = Program::from_mr_site(
+            &path,
+            &site,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let original = Program::open(&reference).unwrap();
+        for (node, records) in &native.controllers {
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| &record.bytes)
+                    .collect::<Vec<_>>(),
+                original.controllers[node]
+                    .iter()
+                    .map(|record| &record.bytes)
+                    .collect::<Vec<_>>(),
+                "{node}",
+            );
+        }
+        let archive = Parameters::load_bytes(&native.procpar).unwrap();
+        for name in ["chHtppm", "chHspinal"] {
+            assert_eq!(archive.text(name), Some("dec"));
+            assert_eq!(
+                native.current_edits.get(name),
+                Some(&crate::psg::custom::AcquisitionValue::Channel("dec"))
+            );
         }
     }
 
@@ -3971,6 +4028,21 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             .err()
             .expect("RF3 shape attenuation must be bounded by its own site limit");
         assert!(format!("{error:#}").contains("outside"), "{error:#}");
+
+        let spinning = fixtures.join("400mr-rf3-pboxonepul-spinal.par/procpar");
+        let mut limited = fs::read(&globals).unwrap();
+        limited.extend_from_slice(b"\nrf2elimit 1 1 100 0 0 2 1 0 1 64\n1 0.003\n0\n");
+        fs::write(&limit, limited).unwrap();
+        let error = Program::from_mr_site(&spinning, &site, &limit, &BTreeMap::new(), None)
+            .err()
+            .expect("Site limit must reject heat across the full SPINAL readout");
+        assert!(
+            format!("{error:#}").contains("RF2 thermal energy"),
+            "{error:#}"
+        );
+        let without_readout = BTreeMap::from([("aHspinal".to_owned(), 0.0)]);
+        Program::from_mr_site(&spinning, &site, &limit, &without_readout, None)
+            .expect("Same RF2 preparation pulses are within the site limit");
     }
 
     #[test]
@@ -6786,6 +6858,16 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             }
             if !dual && !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
+            }
+            if fixture_name == "400mr-rf3-pboxonepul-spinal-widths.par" {
+                assert_eq!(dataset.params.number("arrayelemts"), Some(1.0));
+                assert_eq!(dataset.params.text("array"), Some("pwAsft3"));
+                assert_eq!(dataset.params.values("pwAsft3"), saved.values("pwAsft3"));
+                for index in 0..blocks {
+                    let trace = dataset.trace(index).unwrap();
+                    assert_eq!(trace.points[0].re, 42.0 + index as f32);
+                    assert_eq!(trace.transients, transients as i32);
+                }
             }
             if fixture_name.starts_with("400mr-rf3-rnrforg2d-") {
                 let [extent, dwell] = if fixture_name.ends_with("-constant.par") {
