@@ -226,6 +226,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfdseq3-idle.par", 1),
     ("400mr-rf3-rnrfdseq3-tppm.par", 1),
     ("400mr-rf3-rnrfdseq3-spinal.par", 1),
+    ("400mr-rf3-rnrforgone-idle.par", 1),
+    ("400mr-rf3-rnrforgone-rf3.par", 1),
+    ("400mr-rf3-rnrforgone-dual.par", 1),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -3127,6 +3130,81 @@ mod tests {
                 .expect("invalid RF3 DSEQ must fail before download");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
+    }
+
+    #[test]
+    fn original_onepuldec2_c_compiles_and_preserves_channel_metadata() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let runtime = fixtures.join("sites/400mr-rf3");
+        let original = include_bytes!("../../tests/fixtures/ddr/rf3-onepuldec2-processed.procpar");
+        let processed = Parameters::load_bytes(original).unwrap();
+        for case in ["idle", "rf3", "dual"] {
+            eprintln!("Unchanged Solidspack onepuldec2 C {case}");
+            let name = format!("400mr-rf3-rnrforgone-{case}.par");
+            compare_rf3_records(&name);
+            let input = fixtures.join(name).join("procpar");
+            let program = Program::from_mr_site(
+                &input,
+                &runtime,
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            let saved = Parameters::open(&input).unwrap();
+            let archived = Parameters::load_bytes(&program.procpar).unwrap();
+            for name in ["chHtppm", "chHspinal", "chYtppm", "chYspinal"] {
+                assert_eq!(saved.text(name), Some("obs"));
+                assert_eq!(archived.values(name), processed.values(name));
+                assert_eq!(archived.group(name), Some(2));
+                assert!(archived.is_active(name));
+            }
+            assert_eq!(
+                crate::fid::archive_protection_masks(&program.procpar).unwrap(),
+                crate::fid::archive_protection_masks(&std::fs::read(&input).unwrap()).unwrap(),
+            );
+            assert_eq!(archived.values("rp"), saved.values("rp"));
+        }
+    }
+
+    #[test]
+    fn custom_psg_archive_command_cannot_edit_rf_values_or_protected_labels() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let input = fixtures.join("400mr-rf3-rnrforgone-rf3.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for relative in ["conpar", "nuctables/lockfreqtab"] {
+            let copy = root.path().join(relative);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), copy).unwrap();
+        }
+        let source = fs::read_to_string(site.join("psglib/rnrforgone.c")).unwrap();
+        let output = root.path().join("psglib/rnrforgone.c");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        let global = fixtures.join("global");
+        fs::write(&output, source.replace("chHtppm='dec'", "tpwr=63")).unwrap();
+        let error = Program::from_mr_site(&input, root.path(), &global, &BTreeMap::new(), None)
+            .err()
+            .expect("A PSG command cannot change RF setpoints");
+        assert!(format!("{error:#}").contains("Unsupported PSG archive command"));
+        fs::write(&output, source).unwrap();
+        let protected = crate::fid::edit_archive_protection_masks(
+            &fs::read(input).unwrap(),
+            &[("chHtppm".to_owned(), 16384 | 4)].into_iter().collect(),
+        )
+        .unwrap();
+        let params = root.path().join("procpar");
+        fs::write(&params, protected).unwrap();
+        let error = Program::from_mr_site(&params, root.path(), &global, &BTreeMap::new(), None)
+            .err()
+            .expect("A value-protected PSG archive parameter cannot be reassigned");
+        assert!(format!("{error:#}").contains("editable scalar acquisition string"));
     }
 
     #[test]
@@ -6330,6 +6408,16 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                         dataset.trace(index).unwrap().points[0].re,
                         42.0 + (index / 2) as f32 + (index % 2) as f32 * 100.0
                     );
+                }
+            }
+            if fixture_name.starts_with("400mr-rf3-rnrforgone-") {
+                for (name, channel) in [
+                    ("chHtppm", "dec"),
+                    ("chHspinal", "dec"),
+                    ("chYtppm", "dec2"),
+                    ("chYspinal", "dec2"),
+                ] {
+                    assert_eq!(dataset.params.text(name), Some(channel));
                 }
             }
             if fixture_name.starts_with("400mr-rf3-redor2") {

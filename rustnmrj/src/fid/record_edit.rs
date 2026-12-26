@@ -14,6 +14,7 @@ pub(crate) enum RecordEdit<'a> {
     },
     SetGroup(u8),
     SetType(i16),
+    SetAcquisitionChannel(&'a str),
     SetLimits {
         values: [f64; 3],
         indexed: bool,
@@ -212,6 +213,29 @@ pub(crate) fn edit_record(bytes: &[u8], name: &str, edit: RecordEdit<'_>) -> Res
             unreachable!("Creation handled before the existing record edits")
         }
         RecordEdit::SetGroup(group) => record.header[5] = group.to_string(),
+        RecordEdit::SetAcquisitionChannel(channel) => {
+            // Assignment in legacy exec.c rejects P_VAL and may dispatch
+            // P_MAC or P_IPA. This archive-only operation cannot run macros.
+            let protection = record.header[7]
+                .parse::<i32>()
+                .context("Invalid VNMR protection")?;
+            ensure!(
+                record.header[0] == "2"
+                    && record.header[1] == "2"
+                    && record.header[5] == "2"
+                    && record.header[8] == "1"
+                    && record.values.len() == 1
+                    && protection & (4 | 8 | 4096) == 0,
+                "PSG channel assignment requires an editable scalar acquisition string for {name}"
+            );
+            let stored = render_value("2", &Value::Text(channel.to_owned()))?;
+            ensure!(
+                record.enums.is_empty() || record.enums.contains(&stored),
+                "PSG channel value {channel} is outside the enumerals for {name}"
+            );
+            record.values[0] = stored;
+        }
+
         RecordEdit::SetType(subtype) => {
             let is_text = record.header[1] == "2";
             ensure!(

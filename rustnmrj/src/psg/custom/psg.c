@@ -63,6 +63,7 @@ HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, co
 HOST("solid_dseq_off") void psg_solid_dseq_off(int channel, int preset);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
+HOST("archive_command") void psg_archive_command(const char *command);
 HOST("receiver_phase") void psg_receiver_phase(codeint register_index);
 HOST("receiver_step") void psg_receiver_step(double step);
 HOST("receiver_gate") void psg_receiver_gate(int on);
@@ -570,6 +571,9 @@ void decblank(void) { psg_amplifier_blank(1, 1); }
 void decunblank(void) { psg_amplifier_blank(1, 0); }
 void dec2blank(void) { psg_amplifier_blank(2, 1); }
 void dec2unblank(void) { psg_amplifier_blank(2, 0); }
+void dec3blank(void) { psg_amplifier_blank(3, 1); }
+void dec3unblank(void) { psg_amplifier_blank(3, 0); }
+void putCmd(const char *literal, ...) { psg_archive_command(literal); }
 void _blank34(void) { if (psg_transmitters() == 3) dec2blank(); }
 void _unblank34(void) { if (psg_transmitters() == 3) dec2unblank(); }
 void zgradpulse(double amplitude, double duration) { psg_gradient(amplitude, duration); }

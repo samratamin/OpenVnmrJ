@@ -424,7 +424,8 @@ impl Program {
         }
         let mut patterns = Patterns::default();
         let transmitters = startup.channels.len();
-        let elements = sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
+        let (elements, archive_channels) =
+            sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
         if transmitters == 3 && matches!(sequence, Sequence::Custom(_)) {
             super::power::check_custom_rf3(
                 &params,
@@ -620,6 +621,13 @@ impl Program {
             (120.0 + f64::from(scan.nt) * scan_time).clamp(120.0, 86_400.0),
         )
         .max(acquisition_timeout(&params, scan.nt));
+        for (name, channel) in archive_channels {
+            use crate::fid::{EditedRecord, RecordEdit, edit_record};
+            bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
+                EditedRecord::Changed(revised) => revised,
+                _ => anyhow::bail!("Missing saved PSG channel parameter {name}"),
+            };
+        }
         Ok(Self {
             console_id: Some(console_id),
             procpar: bytes,

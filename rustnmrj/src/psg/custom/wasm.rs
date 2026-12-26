@@ -208,7 +208,7 @@ impl Program {
         saved: &Parameters,
         input: super::ScanInput,
         runtime: &Path,
-    ) -> Result<(Vec<Event>, [u32; 3])> {
+    ) -> Result<super::ScanEvents> {
         let engine = self.0.engine();
         let mut store = Store::new(
             engine,
@@ -222,6 +222,8 @@ impl Program {
                 element: input.element,
                 transmitters: input.transmitters,
                 phase_steps: input.phase_steps,
+                pending_archive_channels: super::ArchiveChannels::new(),
+                archive_channels: super::ArchiveChannels::new(),
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
@@ -269,6 +271,7 @@ impl Program {
         linker.func_wrap("psg", "pbox_header", pbox_header)?;
         linker.func_wrap("psg", "define_pbox_shape", define_pbox_shape)?;
         linker.func_wrap("psg", "status", status)?;
+        linker.func_wrap("psg", "archive_command", archive_command)?;
         linker.func_wrap("psg", "receiver_gate", receiver_gate)?;
         linker.func_wrap("psg", "receiver_phase", receiver_phase)?;
         linker.func_wrap("psg", "receiver_step", receiver_step)?;
@@ -346,7 +349,11 @@ impl Program {
                 }),
             "Custom sequence requires a VNMR status block or explicit acquisition"
         );
-        Ok((state.events, state.phase_steps))
+        Ok(super::ScanEvents {
+            events: state.events,
+            phase_steps: state.phase_steps,
+            archive_channels: state.archive_channels,
+        })
     }
 }
 
@@ -377,6 +384,8 @@ struct State<'a> {
     element: [u32; 2],
     transmitters: usize,
     phase_steps: [u32; 3],
+    pending_archive_channels: super::ArchiveChannels,
+    archive_channels: super::ArchiveChannels,
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
@@ -956,6 +965,36 @@ fn parameter_array(
         .write(&mut caller, destination as u32 as usize, &result)
         .map_err(|error| Error::new(error.to_string()))?;
     Ok(count)
+}
+
+fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<(), Error> {
+    let state = caller.data();
+    // NVPSG closes the command stream after compiling element one.
+    if state.element[0] != 1 {
+        return Ok(());
+    }
+    if state.transmitters != 3 {
+        return Err(Error::new(
+            "PSG archive commands require the validated three-channel site",
+        ));
+    }
+    let command = read_string(&caller, ptr)?;
+    let state = caller.data_mut();
+    let (name, channel) = match command.trim() {
+        "chHtppm='dec'" => ("chHtppm", "dec"),
+        "chHspinal='dec'" => ("chHspinal", "dec"),
+        "chYtppm='dec2'" => ("chYtppm", "dec2"),
+        "chYspinal='dec2'" => ("chYspinal", "dec2"),
+        "groupcopy('current','processed','acquisition')" => {
+            state
+                .archive_channels
+                .clone_from(&state.pending_archive_channels);
+            return Ok(());
+        }
+        _ => return Err(Error::new("Unsupported PSG archive command")),
+    };
+    state.pending_archive_channels.insert(name, channel);
+    Ok(())
 }
 
 fn status(mut caller: Caller<'_, State<'_>>, block: i32) -> Result<(), Error> {

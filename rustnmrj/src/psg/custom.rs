@@ -276,6 +276,14 @@ pub(crate) enum Event {
     },
 }
 
+pub(crate) type ArchiveChannels = BTreeMap<&'static str, &'static str>;
+
+pub(crate) struct ScanEvents {
+    pub events: Vec<Event>,
+    pub phase_steps: [u32; 3],
+    pub archive_channels: ArchiveChannels,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ScanInput {
     pub delays: [f64; 2],
@@ -371,7 +379,7 @@ impl Program {
                 phase_steps: [0; 3],
             },
         )
-        .map(|(events, _)| events)
+        .map(|scan| scan.events)
     }
 
     pub fn events_from_saved(
@@ -379,7 +387,7 @@ impl Program {
         params: &Parameters,
         saved: &Parameters,
         input: ScanInput,
-    ) -> Result<(Vec<Event>, [u32; 3])> {
+    ) -> Result<ScanEvents> {
         let [d1, d2] = input.delays;
         let statements = match &self.0 {
             Source::Native(statements) => statements,
@@ -402,7 +410,11 @@ impl Program {
             context.status.is_some(),
             "Custom sequence requires a VNMR status block"
         );
-        Ok((context.events, input.phase_steps))
+        Ok(ScanEvents {
+            events: context.events,
+            phase_steps: input.phase_steps,
+            archive_channels: ArchiveChannels::new(),
+        })
     }
 }
 

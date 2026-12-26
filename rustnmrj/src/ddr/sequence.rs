@@ -1381,8 +1381,9 @@ impl Sequence {
         runtime: &Path,
         patterns: &mut Patterns,
         transmitters: usize,
-    ) -> Result<Vec<Element>> {
+    ) -> Result<(Vec<Element>, custom::ArchiveChannels)> {
         let mut elements = Vec::with_capacity(self.count() as usize);
+        let mut archive_channels = custom::ArchiveChannels::new();
         match self {
             Self::PboxOnepul(pulses) => {
                 for pulse in pulses {
@@ -1596,6 +1597,7 @@ impl Sequence {
                 let mut registers = CustomElementState {
                     fine_steps: [16; 2],
                     phase_steps: [0; 3],
+                    archive_channels: custom::ArchiveChannels::new(),
                 };
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
@@ -1654,6 +1656,7 @@ impl Sequence {
                         &mut registers,
                     )?);
                 }
+                archive_channels = registers.archive_channels;
             }
             Self::Heteronuclear(correlation) => {
                 for index in 0..correlation.plan.increments {
@@ -1692,7 +1695,7 @@ impl Sequence {
                 }
             }
         }
-        Ok(elements)
+        Ok((elements, archive_channels))
     }
 }
 
@@ -1847,6 +1850,7 @@ struct ConditionalFrame {
 struct CustomElementState {
     fine_steps: [u32; 2],
     phase_steps: [u32; 3],
+    archive_channels: custom::ArchiveChannels,
 }
 
 impl Custom {
@@ -1861,7 +1865,11 @@ impl Custom {
         element: [u32; 2],
         registers: &mut CustomElementState,
     ) -> Result<Element> {
-        let (input, phase_steps) = self.program.events_from_saved(
+        let custom::ScanEvents {
+            events: input,
+            phase_steps,
+            archive_channels,
+        } = self.program.events_from_saved(
             params,
             saved,
             custom::ScanInput {
@@ -1876,6 +1884,7 @@ impl Custom {
             },
         )?;
         registers.phase_steps = phase_steps;
+        registers.archive_channels.extend(archive_channels);
         if transmitters == 3 {
             ensure!(
                 params
@@ -1902,8 +1911,13 @@ impl Custom {
                             | custom::Event::InitialPhase { force: false, .. }
                             | custom::Event::ProgramStart { channel: 2, .. }
                             | custom::Event::ProgramStop(2)
-                            | custom::Event::SolidDseqStart { channel: 2, .. }
-                            | custom::Event::SolidDseqStop { channel: 2, .. }
+                            | custom::Event::SolidDseqStart { channel: 1 | 2, .. }
+                            | custom::Event::SolidDseqStop { channel: 1 | 2, .. }
+                            | custom::Event::SpareLine {
+                                channel: 0,
+                                line: 0,
+                                ..
+                            }
                             | custom::Event::ObserveFinePower(_)
                             | custom::Event::DecouplerFinePower(_)
                             | custom::Event::ThirdFinePower(_)

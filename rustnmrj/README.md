@@ -424,7 +424,10 @@ in the new acquisition's parameter copy.
   for saved Solidspack waveforms. The Rust compiler generates the patterns
   for TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS on RF1 or RF2. On the
   validated `123` route, custom C RF3 DSEQ readout supports TPPM CW and
-  shaped SPINAL over one explicit full-FID receiver window. An RF amplitude
+  shaped SPINAL over one explicit full-FID receiver window.
+  The original custom C `onepuldec2` uses both decouplers on this route.
+  Its first-element `putCmd` channel labels are stored in the acquired
+  parameter archive alongside the original record metadata. An RF amplitude
   of zero leaves the channel idle. An explicitly timed sequence can open and
   close the receiver without a status block.
   `rotorsync` uses the console rotor-trigger opcode with bounded runtime
