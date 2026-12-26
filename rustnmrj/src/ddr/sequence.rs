@@ -175,6 +175,10 @@ impl PulseArray {
                         | "dpwr2"
                         | "tpwrf"
                         | "dpwrf"
+                        | "dpwrf2"
+                        | "tpwrm"
+                        | "dpwrm"
+                        | "dpwrm2"
                         | "pad"
                         | "spin"
                         | "load"
@@ -185,7 +189,8 @@ impl PulseArray {
                         | "alock"
                         | "expargs"
                 ) && !name.starts_with("ddr")
-                    && !name.starts_with("rcvr"),
+                    && !name.starts_with("rcvr")
+                    && !name.starts_with("maxattench"),
                 "400-MR arrayed startup or receiver parameter {name} needs a calibrated acquisition path"
             );
             if let Some(group) = &mut grouped {
@@ -650,10 +655,16 @@ impl Element {
     }
 
     pub(super) fn uses_third_transmitter(&self) -> bool {
-        Event::any(
-            &self.events,
-            &|event| matches!(event, Event::ShapedTriplet(group) if group.shapes[2].is_some()),
-        )
+        Event::any(&self.events, &|event| {
+            matches!(
+                event,
+                Event::Pulse { channel: 2, .. }
+                    | Event::TransmitGate {
+                        channel: 2,
+                        on: true
+                    }
+            ) || matches!(event, Event::ShapedTriplet(group) if group.shapes[2].is_some())
+        })
     }
 
     pub fn needs_rf2(&self) -> bool {
@@ -1339,6 +1350,7 @@ impl Sequence {
         scan: Scan,
         runtime: &Path,
         patterns: &mut Patterns,
+        transmitters: usize,
     ) -> Result<Vec<Element>> {
         let mut elements = Vec::with_capacity(self.count() as usize);
         match self {
@@ -1565,6 +1577,7 @@ impl Sequence {
                                 scan,
                                 runtime,
                                 patterns,
+                                transmitters,
                                 [index * plan.phases + phase, index],
                                 &mut fine_steps,
                             )?);
@@ -1581,6 +1594,7 @@ impl Sequence {
                                 scan,
                                 runtime,
                                 patterns,
+                                transmitters,
                                 [
                                     index + 1,
                                     plan.d2_axis()
@@ -1597,6 +1611,7 @@ impl Sequence {
                         scan,
                         runtime,
                         patterns,
+                        transmitters,
                         [1, 0],
                         &mut fine_steps,
                     )?);
@@ -1778,8 +1793,8 @@ struct LoopFrame {
     counter: u32,
     repetitions: [u32; 2],
     outer: Vec<Event>,
-    programmed: [bool; 2],
-    transmit: [bool; 2],
+    programmed: [bool; 3],
+    transmit: [bool; 3],
     gradient: u32,
     acquisition: Option<ExplicitAcquisition>,
 }
@@ -1799,28 +1814,63 @@ impl Custom {
         scan: Scan,
         runtime: &Path,
         patterns: &mut Patterns,
+        transmitters: usize,
         element: [u32; 2],
         fine_steps: &mut [u32; 2],
     ) -> Result<Element> {
         let input = self.program.events_from_saved(
             params,
             saved,
-            params.number("d1").context("Missing d1")?,
-            params.number("d2").context("Missing d2")?,
-            [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
-            element,
+            custom::ScanInput {
+                delays: [
+                    params.number("d1").context("Missing d1")?,
+                    params.number("d2").context("Missing d2")?,
+                ],
+                recovery: [scan.rof1 as f64 / CLOCK, scan.rof2 as f64 / CLOCK],
+                element,
+                transmitters,
+            },
         )?;
+        if transmitters == 3 {
+            ensure!(
+                ["dm", "dm2"].into_iter().all(|name| {
+                    params
+                        .text(name)
+                        .is_none_or(|mode| mode.bytes().all(|flag| flag == b'n'))
+                }) && input.iter().all(|event| matches!(
+                    event,
+                    custom::Event::Status { .. }
+                        | custom::Event::Delay(_)
+                        | custom::Event::PhaseCode(_)
+                        | custom::Event::ReceiverPhase(_)
+                        | custom::Event::ReceiverStep(_)
+                        | custom::Event::ReceiverGate(_)
+                        | custom::Event::SetPhase {
+                            increment: None,
+                            ..
+                        }
+                        | custom::Event::Pulse { shape: None, .. }
+                        | custom::Event::ObserveFinePower(_)
+                        | custom::Event::DecouplerFinePower(_)
+                        | custom::Event::ThirdFinePower(_)
+                        | custom::Event::CoarsePower { .. }
+                        | custom::Event::AmplifierBlank { .. }
+                        | custom::Event::TransmitGate { .. }
+                )),
+                "Custom RF3 requires sequential hard pulses and idle status decoupling"
+            );
+        }
         let mut events = Vec::new();
         let mut phase_code = Vec::new();
         let mut initial_phase = Vec::new();
         let mut gradient_level = 0;
         let mut loops: Vec<LoopFrame> = Vec::new();
         let mut conditionals: Vec<ConditionalFrame> = Vec::new();
-        let mut programmed = [false; 2];
-        let mut solid_dseq = [None; 2];
+        let mut programmed = [false; 3];
+        let mut solid_dseq = [None; 3];
         let mut contact_ticks = 0;
         let mut acquisition_program = false;
-        let mut transmit = [false; 2];
+        let mut transmit = [false; 3];
         let mut receiver_on = false;
         let mut spare_lines = [0; 2];
         let saved_offsets = ["tof", "dof"].map(|name| params.number(name).unwrap_or_default());
@@ -2324,7 +2374,7 @@ impl Custom {
                 } => {
                     ensure!(
                         !programmed.iter().any(|&active| active)
-                            && transmit == [true, true]
+                            && transmit == [true, true, false]
                             && !receiver_on
                             && !acquisition.active
                             && loops.is_empty()
@@ -2591,6 +2641,9 @@ impl Custom {
                 custom::Event::DecouplerFinePower(value) if !programmed[1] => {
                     events.push(Event::DecFinePower(nf(value)?))
                 }
+                custom::Event::ThirdFinePower(value) => {
+                    events.push(Event::ThirdFinePower(nf(value)?))
+                }
                 custom::Event::CoarsePower { channel, power } if !programmed[channel] => {
                     events.push(Event::CoarsePower { channel, power })
                 }
@@ -2692,6 +2745,10 @@ impl Custom {
                         !programmed[channel],
                         "Cannot pulse RF{} during its programmed decoupling",
                         channel + 1
+                    );
+                    ensure!(
+                        transmitters != 3 || !transmit[channel],
+                        "Stop a custom transmitter gate before pulsing the same RF channel"
                     );
                     transmit[channel] = false;
                     let shape = shape

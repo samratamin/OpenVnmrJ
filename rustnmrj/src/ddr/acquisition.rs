@@ -182,6 +182,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-dual-hetcorxyr-single.par", 2),
     ("400mr-dual-hetcorxyr-off.par", 2),
     ("400mr-dual-hetcorxyr-tilt-offset.par", 8),
+    ("400mr-rf3-rnrfthree-active.par", 1),
+    ("400mr-rf3-rnrfthree-idle.par", 1),
+    ("400mr-rf3-rnrfthree-array.par", 2),
     ("400mr-rf3-pboxonepul.par", 1),
     ("400mr-rf3-pboxonepul-longest.par", 1),
     ("400mr-rf3-pboxonepul-array.par", 2),
@@ -2643,6 +2646,133 @@ mod tests {
                 &fixtures.join("sites/400mr-dual"),
             );
         }
+    }
+
+    #[test]
+    fn custom_rf3_hard_gate_and_phase_match_original_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in ["active", "idle", "array"] {
+            eprintln!("Original custom RF3 {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrfthree-{case}.par"),
+                &site,
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_rejects_unclosed_gates_and_uses_emitted_relaxation() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfthree-active.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        fs::copy(site.join("conpar"), root.path().join("conpar")).unwrap();
+        let nuclei = root.path().join("nuctables");
+        fs::create_dir(&nuclei).unwrap();
+        fs::copy(
+            site.join("nuctables/lockfreqtab"),
+            nuclei.join("lockfreqtab"),
+        )
+        .unwrap();
+        let library = root.path().join("psglib");
+        fs::create_dir(&library).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrfthree.c")).unwrap();
+        let path = library.join("rnrfthree.c");
+        let original_globals = fixtures.join("global");
+        let globals = root.path().join("global");
+        let mut limits = fs::read(&original_globals).unwrap();
+        limits.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00008\n0\n");
+        fs::write(&globals, limits).unwrap();
+
+        let compile = |source: &str, calibration: &Path| {
+            fs::write(&path, source).unwrap();
+            Program::from_mr_site(&procpar, root.path(), calibration, &BTreeMap::new(), None)
+        };
+        compile(&source, &globals).unwrap();
+        for (changed, calibration, expected) in [
+            (
+                source.replace("delay(d1);", ""),
+                &globals,
+                "RF3 thermal energy",
+            ),
+            (
+                source.replace("dec2off();", ""),
+                &original_globals,
+                "amplifier blanking requires idle RF",
+            ),
+            (
+                source.replace("dec2pwrf(1300)", "dec2pwrf(4096)"),
+                &original_globals,
+                "fine power is outside",
+            ),
+            (
+                source.replace("dec2power(44)", "dec2power(64)"),
+                &original_globals,
+                "coarse power 64 is outside",
+            ),
+        ] {
+            let error = compile(&changed, calibration).err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+
+        let wrong = root.path().join("procpar");
+        let saved = fs::read(&procpar).unwrap();
+        let reconfigured =
+            crate::fid::apply_scalar_overrides(saved, &BTreeMap::new(), Some(("rfchannel", "132")))
+                .unwrap();
+        fs::write(&wrong, reconfigured).unwrap();
+        fs::write(&path, source).unwrap();
+        let error = Program::from_mr_site(
+            &wrong,
+            root.path(),
+            &original_globals,
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("validated three-transmitter receiver route"),
+            "{error:#}"
+        );
+        let mut saved = fs::read_to_string(&procpar).unwrap();
+        let header = saved.find("\ndm2 ").unwrap();
+        let line = header + 1 + saved[header + 1..].find('\n').unwrap() + 1;
+        let end = line + saved[line..].find('\n').unwrap();
+        saved.replace_range(line..end, "2 \"nnn\" \"yyy\"");
+        let array = crate::fid::edit_archive_parameters(
+            saved.into_bytes(),
+            &BTreeMap::from([
+                ("array".to_owned(), crate::magic::Value::Text("dm2".into())),
+                ("arraydim".to_owned(), crate::magic::Value::Real(2.0)),
+                ("acqcycles".to_owned(), crate::magic::Value::Real(2.0)),
+            ]),
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        fs::write(&wrong, array).unwrap();
+        let error = Program::from_mr_site(
+            &wrong,
+            root.path(),
+            &original_globals,
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("idle status decoupling"),
+            "{error:#}"
+        );
     }
 
     #[test]

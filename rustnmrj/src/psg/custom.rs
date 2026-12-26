@@ -93,6 +93,7 @@ pub(crate) enum Event {
     Delay(f64),
     ObserveFinePower(f64),
     DecouplerFinePower(f64),
+    ThirdFinePower(f64),
     VariableFineStep {
         channel: usize,
         step: u32,
@@ -260,6 +261,14 @@ pub(crate) enum Event {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScanInput {
+    pub delays: [f64; 2],
+    pub recovery: [f64; 2],
+    pub element: [u32; 2],
+    pub transmitters: usize,
+}
+
 impl Program {
     pub fn open(name: &str, runtime: &Path) -> Result<Self> {
         Self::open_source(name, runtime, false)
@@ -335,29 +344,36 @@ impl Program {
         d2: f64,
         rof: [f64; 2],
     ) -> Result<Vec<Event>> {
-        self.events_from_saved(params, params, d1, d2, rof, [1, 0])
+        self.events_from_saved(
+            params,
+            params,
+            ScanInput {
+                delays: [d1, d2],
+                recovery: rof,
+                element: [1, 0],
+                transmitters: 2,
+            },
+        )
     }
 
     pub fn events_from_saved(
         &self,
         params: &Parameters,
         saved: &Parameters,
-        d1: f64,
-        d2: f64,
-        rof: [f64; 2],
-        element: [u32; 2],
+        input: ScanInput,
     ) -> Result<Vec<Event>> {
+        let [d1, d2] = input.delays;
         let statements = match &self.0 {
             Source::Native(statements) => statements,
             Source::C(program, runtime) => {
-                return program.events(params, saved, d1, d2, rof, element, runtime);
+                return program.events(params, saved, input, runtime);
             }
         };
         let mut context = Evaluate {
             params,
             d1,
             d2,
-            rof,
+            rof: input.recovery,
             scopes: Vec::new(),
             events: Vec::new(),
             status: None,
@@ -1020,6 +1036,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::TransmitGate { .. }
             | Event::GradientLevel(_)
             | Event::DecouplerFinePower(_)
+            | Event::ThirdFinePower(_)
             | Event::VariableFinePower { .. }
             | Event::CoarsePower { .. }
             | Event::ReceiverGate(_)

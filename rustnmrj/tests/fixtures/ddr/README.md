@@ -533,3 +533,13 @@ VARDDS site with one DDR receiver. The fixtures cover three r-SNOB pulses,
 an RF3 pulse longer than both other pulses, signed per-channel offsets and
 a saved two-element RF3 offset array. Readout covers TPPM, CW and inactive
 RF2. Controller records include the RF3 waveform and matched pulse centers.
+
+### Custom RF3 hard-pulse records
+
+`400mr-rf3-rnrfthree-{active,idle,array}.par` stores the original NVPSG
+controller output from the custom source in `sites/400mr-rf3/psglib`. The
+three profiles exercise RF3 fixed power, phase tables and blanking, a hard
+pulse with recovery delays, a timed gate, zero-width and inactive RF3, and
+a two-element saved RF3 width array. The low-core and Acode records are
+compared for all seven controllers. The loopback simulator runs completion
+and firmware-confirmed abort for each fixture.

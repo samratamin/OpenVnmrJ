@@ -674,6 +674,15 @@ coarse power and peak-weighted thermal exposure on each transmitter and
 checks the discovered controller set again before start. The site fixture
 uses synthetic calibration values for testing.
 
+On the same `123` single-receiver site, custom C PSG can use
+`dec2power`, `dec2pwrf`, `dec2phase`, `dec2blank`, `dec2unblank`,
+`dec2on`, `dec2off`, and sequential `dec2rgpulse`. Power settings,
+phase tables, RF3 activity and the scan duration match original active,
+idle and saved-width array cases. The preflight checks actual emitted
+relaxation and per-transmitter power and heat across transients and FIDs.
+The custom RF3 path requires inactive status decoupling for every saved
+element and currently accepts sequential hard pulses and explicit gates.
+
 `onepuldec2` and `tancpxdec2` also compile for this three-transmitter site.
 H and Y use independent TPPM, SPINAL, CW, or zero-amplitude readout windows.
 `decorcptan2d` uses its saved F1 timing and States phases, on-carrier constant

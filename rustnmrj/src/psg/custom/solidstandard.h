@@ -17,7 +17,7 @@
 #include "string.h"
 
 /* The two-channel 400-MR has no amplifiers on RF3 or RF4. */
-static inline void _blank34(void) {}
-static inline void _unblank34(void) {}
+void _blank34(void);
+void _unblank34(void);
 
 #endif

@@ -206,10 +206,7 @@ impl Program {
         &self,
         params: &Parameters,
         saved: &Parameters,
-        d1: f64,
-        d2: f64,
-        rof: [f64; 2],
-        element: [u32; 2],
+        input: super::ScanInput,
         runtime: &Path,
     ) -> Result<Vec<Event>> {
         let engine = self.0.engine();
@@ -219,10 +216,11 @@ impl Program {
                 params,
                 saved,
                 runtime,
-                d1,
-                d2,
-                rof,
-                element,
+                d1: input.delays[0],
+                d2: input.delays[1],
+                rof: input.recovery,
+                element: input.element,
+                transmitters: input.transmitters,
                 phase_steps: [0; 2],
                 status: None,
                 tables: BTreeMap::new(),
@@ -260,6 +258,9 @@ impl Program {
         )?;
         linker.func_wrap("psg", "text", string)?;
         linker.func_wrap("psg", "arrayed", arrayed)?;
+        linker.func_wrap("psg", "transmitters", |caller: Caller<'_, State<'_>>| {
+            caller.data().transmitters as i32
+        })?;
         linker.func_wrap("psg", "parameter_active", parameter_active)?;
         linker.func_wrap("psg", "parameter_array", parameter_array)?;
         linker.func_wrap("psg", "pbox_header", pbox_header)?;
@@ -369,6 +370,7 @@ struct State<'a> {
     d2: f64,
     rof: [f64; 2],
     element: [u32; 2],
+    transmitters: usize,
     phase_steps: [u32; 2],
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
@@ -1561,10 +1563,20 @@ fn solid_dseq_off(
 }
 
 fn transmit_gate(mut caller: Caller<'_, State<'_>>, channel: i32, on: i32) -> Result<(), Error> {
+    let channel = physical_channel(caller.data(), channel)?;
     caller.data_mut().emit(Event::TransmitGate {
-        channel: checked_channel(channel)?,
+        channel,
         on: on != 0,
     })
+}
+
+fn physical_channel(state: &State<'_>, channel: i32) -> Result<usize, Error> {
+    if !(0..state.transmitters as i32).contains(&channel) {
+        return Err(Error::new(
+            "RF channel is absent from the validated 400-MR site",
+        ));
+    }
+    Ok(channel as usize)
 }
 
 fn checked_channel(channel: i32) -> Result<usize, Error> {
@@ -1587,10 +1599,11 @@ fn fine_power(
     if !(0.0..=4095.0).contains(&amplitude) {
         return Err(Error::new("C PSG fine power is outside 0–4095"));
     }
-    let event = match channel {
+    let event = match physical_channel(caller.data(), channel)? {
         0 => Event::ObserveFinePower(amplitude),
         1 => Event::DecouplerFinePower(amplitude),
-        _ => return Err(Error::new("Invalid 400-MR RF channel")),
+        2 => Event::ThirdFinePower(amplitude),
+        _ => unreachable!("RF site is limited to three transmitters"),
     };
     caller.data_mut().emit(event)
 }
@@ -1635,13 +1648,13 @@ fn variable_fine_power(
 }
 
 fn coarse_power(mut caller: Caller<'_, State<'_>>, channel: i32, power: f64) -> Result<(), Error> {
-    if !(0..=1).contains(&channel) || !power.is_finite() {
-        return Err(Error::new("Invalid C PSG coarse power or RF channel"));
+    if !power.is_finite() {
+        return Err(Error::new("Invalid C PSG coarse power"));
     }
-    caller.data_mut().emit(Event::CoarsePower {
-        channel: channel as usize,
-        power,
-    })
+    let channel = physical_channel(caller.data(), channel)?;
+    caller
+        .data_mut()
+        .emit(Event::CoarsePower { channel, power })
 }
 
 fn carrier_offset(
@@ -1686,13 +1699,9 @@ fn amplifier_blank(
     channel: i32,
     blank: i32,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) {
-        return Err(Error::new(
-            "Invalid 400-MR RF channel for amplifier blanking",
-        ));
-    }
+    let channel = physical_channel(caller.data(), channel)?;
     caller.data_mut().emit(Event::AmplifierBlank {
-        channel: channel as usize,
+        channel,
         blank: blank != 0,
     })
 }
@@ -1888,8 +1897,11 @@ fn pulse(
     before: f64,
     after: f64,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) {
-        return Err(Error::new("Invalid 400-MR RF channel"));
+    let channel = physical_channel(caller.data(), channel)?;
+    if channel == 2 && shape != 0 {
+        return Err(Error::new(
+            "Custom RF3 shaped playback requires a verified waveform path",
+        ));
     }
     for (time, label) in [
         (width, "pulse width"),
@@ -1912,7 +1924,7 @@ fn pulse(
         pulse_phase(state, phase)?
     };
     state.emit(Event::Pulse {
-        channel: channel as usize,
+        channel,
         width,
         phase,
         table,
@@ -1990,8 +2002,11 @@ fn set_phase(
     phase: i32,
     fine: i32,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1) {
-        return Err(Error::new("Invalid C PSG phase channel"));
+    let channel = physical_channel(caller.data(), channel)?;
+    if channel == 2 && fine != 0 {
+        return Err(Error::new(
+            "RF3 fine-step phase requires a verified register mode",
+        ));
     }
     let state = caller.data_mut();
     let (register, table) = if let Some(table) = state.phase_table(phase)? {
@@ -2004,10 +2019,10 @@ fn set_phase(
         (if phase == 6 { 13 } else { u32::from(phase) + 8 }, None)
     };
     state.emit(Event::SetPhase {
-        channel: channel as usize,
+        channel,
         register,
         table,
-        increment: (fine != 0).then_some(state.phase_steps[channel as usize]),
+        increment: (fine != 0).then(|| state.phase_steps[channel]),
     })
 }
 
@@ -2074,10 +2089,12 @@ void pulsesequence(void)
             .events(
                 &parameters,
                 &parameters,
-                0.0,
-                0.0,
-                [0.0, 0.0],
-                [1, 0],
+                super::super::ScanInput {
+                    delays: [0.0; 2],
+                    recovery: [0.0; 2],
+                    element: [1, 0],
+                    transmitters: 2,
+                },
                 work.path(),
             )
             .err()

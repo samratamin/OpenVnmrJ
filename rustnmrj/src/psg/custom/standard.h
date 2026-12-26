@@ -90,6 +90,7 @@ void elsenz(codeint register_index);
 void endif(codeint register_index);
 void txphase(codeint phase);
 void decphase(codeint phase);
+void dec2phase(codeint phase);
 void obsstepsize(double step);
 void decstepsize(double step);
 void xmtrphase(codeint phase);
@@ -104,6 +105,8 @@ void xmtron(void);
 void xmtroff(void);
 void decon(void);
 void decoff(void);
+void dec2on(void);
+void dec2off(void);
 void status(int block);
 void statusdelay(int block, double seconds);
 void rcvron(void);
@@ -129,23 +132,29 @@ void delay(double seconds);
 void hsdelay(double seconds);
 void obspwrf(double amplitude);
 void decpwrf(double amplitude);
+void dec2pwrf(double amplitude);
 void vobspwrf(codeint amplitude);
 void vdecpwrf(codeint amplitude);
 void vobspwrfstepsize(double step);
 void vdecpwrfstepsize(double step);
 void obspower(double power);
 void decpower(double power);
+void dec2power(double power);
 void obsoffset(double offset);
 void decoffset(double offset);
 void obsblank(void);
 void obsunblank(void);
 void decblank(void);
 void decunblank(void);
+void dec2blank(void);
+void dec2unblank(void);
 void zgradpulse(double amplitude, double duration);
 void rgradient(char axis, double amplitude);
 void pulse(double width, codeint phase);
 void rgpulse(double width, codeint phase, double before, double after);
 void decrgpulse(double width, codeint phase, double before, double after);
+void dec2rgpulse(double width, codeint phase, double before, double after);
+#define dec2pulse(width, phase) dec2rgpulse((width), (phase), 0.0, 0.0)
 #define decpulse(width, phase) decrgpulse((width), (phase), 0.0, 0.0)
 void simpulse(double observe_width, double decoupler_width,
               codeint observe_phase, codeint decoupler_phase,

@@ -316,3 +316,101 @@ pub(super) fn check_pbox_rf3(
     }
     Ok(())
 }
+
+// For the sequential custom RF3 path, conservatively combine all emitted RF
+// time at the largest power in each element. Only explicit leading delay
+// events cool the channel before a scan. Saved d1 does not imply a delay.
+pub(super) fn check_custom_rf3(
+    params: &Parameters,
+    globals: &Parameters,
+    startup: &Startup,
+    scan: Scan,
+    elements: &[Element],
+) -> Result<()> {
+    for (channel, (rf, coarse_name)) in startup
+        .channels
+        .iter()
+        .zip(startup.coarse_parameters())
+        .enumerate()
+    {
+        let number = channel + 1;
+        let alarm = Alarm::from_site(globals, &startup.system, &format!("rf{number}"))?;
+        let initial_coarse = params
+            .number(coarse_name)
+            .with_context(|| format!("Missing RF{number} {coarse_name}"))?;
+        let initial_coarse = rf.upper_coarse_power(initial_coarse)?;
+        let mut energy = 0.0;
+        for (index, element) in elements.iter().enumerate() {
+            let mut maximum_coarse = initial_coarse;
+            let mut maximum_fine = rf.initial_fine_word();
+            let mut transmitting = false;
+            let mut emitted = false;
+            let mut on_ticks = 0;
+            let mut cooling_ticks = 0;
+            for event in &element.events {
+                if transmitting {
+                    on_ticks += event.ticks();
+                }
+                match *event {
+                    Event::CoarsePower {
+                        channel: target,
+                        power,
+                    } if target == channel => {
+                        maximum_coarse = maximum_coarse.max(rf.upper_coarse_power(power)?);
+                    }
+                    Event::FinePower(word) if channel == 0 => maximum_fine = maximum_fine.max(word),
+                    Event::DecFinePower(word) if channel == 1 => {
+                        maximum_fine = maximum_fine.max(word)
+                    }
+                    Event::ThirdFinePower(word) if channel == 2 => {
+                        maximum_fine = maximum_fine.max(word)
+                    }
+                    Event::Pulse {
+                        channel: target,
+                        width,
+                        ..
+                    } if target == channel => {
+                        on_ticks += width;
+                        emitted = true;
+                    }
+                    Event::TransmitGate {
+                        channel: target,
+                        on,
+                    } if target == channel => {
+                        transmitting = on;
+                        emitted |= on;
+                    }
+                    Event::Delay(ticks) if !emitted => cooling_ticks += ticks,
+                    _ => {}
+                }
+            }
+            ensure!(
+                !transmitting,
+                "Custom RF{number} gate remains open at the end of a scan"
+            );
+            let cooling = cooling_ticks as f64 / CLOCK;
+            if on_ticks == 0 {
+                energy = alarm.cool(energy, cooling * f64::from(scan.nt));
+                continue;
+            }
+            let on_time = on_ticks as f64 / CLOCK;
+            let decay = -(cooling + on_time) / alarm.time_constant;
+            let repeated = decay * f64::from(scan.nt);
+            let amplitude = f64::from((maximum_fine + 1).min(65535)) / 65535.0;
+            let heat = alarm.calibration
+                * 10.0_f64.powf((maximum_coarse - 47.0) / 10.0)
+                * amplitude.powi(2)
+                * alarm.pulse_integral(on_time);
+            let first = energy * decay.exp() + heat;
+            energy = energy * repeated.exp() + heat * repeated.exp_m1() / decay.exp_m1();
+            let peak = first.max(energy);
+            ensure!(
+                first.is_finite() && energy.is_finite() && peak <= alarm.limit,
+                "RF{number} thermal energy {peak:.4} exceeds the site limit {:.4} in custom PSG FID {}",
+                alarm.limit,
+                index + 1
+            );
+        }
+    }
+    Ok(())
+}

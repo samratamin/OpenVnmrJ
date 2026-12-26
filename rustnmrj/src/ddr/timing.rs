@@ -284,7 +284,7 @@ impl Program {
             "Use a 400-MR s2pul calibration with a single FIFO delay word for d1"
         );
         let mut patterns = Patterns::default();
-        let elements = sequence.elements(&params, scan, runtime, &mut patterns)?;
+        let elements = sequence.elements(&params, scan, runtime, &mut patterns, 2)?;
         sequence.verify_legacy_timing(&elements)?;
         let mut code_bytes = 0;
 

@@ -208,6 +208,7 @@ impl PsgParameters {
                             | custom::Event::TransmitGate { .. }
                             | custom::Event::GradientLevel(_)
                             | custom::Event::DecouplerFinePower(_)
+                            | custom::Event::ThirdFinePower(_)
                             | custom::Event::VariableFinePower { .. }
                             | custom::Event::CoarsePower { .. }
                             | custom::Event::PulsePair { .. }

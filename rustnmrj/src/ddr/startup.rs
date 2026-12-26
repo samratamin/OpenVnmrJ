@@ -135,7 +135,7 @@ impl Startup {
             && console_id == ConsoleId::Mr
             && params.text("rfchannel") == Some("123")
             && ((params.text("seqfil") == Some("s2pul") && mapping == (Some("H1"), Some("C13")))
-                || (third_channel_solids && mapping == (Some("C13"), Some("H1"))))
+                || ((third_channel_solids || custom_adc) && mapping == (Some("C13"), Some("H1"))))
             && params.text("dn2") == Some("N15")
             && params
                 .text("dm2")
@@ -914,6 +914,10 @@ impl Rf {
             "400-MR offset {offset} Hz puts {actual} MHz outside the supported RF profile"
         );
         tuning(actual + self.system_if)
+    }
+
+    pub(super) fn initial_fine_word(&self) -> u32 {
+        self.fine & 0xffff
     }
 
     pub fn uses_icat(&self) -> bool {

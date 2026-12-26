@@ -20,6 +20,7 @@ HOST("define_pbox_shape") void psg_define_pbox_shape(const char *name, double wi
 HOST("pbox_header") int psg_pbox_header(const char *name, int decoupling, double *values);
 HOST("number") double psg_number(const char *name, int required);
 HOST("element") int psg_element(int part);
+HOST("transmitters") int psg_transmitters(void);
 HOST("text") void psg_text(const char *name, char *result);
 HOST("arrayed") int psg_arrayed(const char *parameter);
 HOST("parameter_active") int psg_parameter_active(const char *name, int tree);
@@ -257,6 +258,7 @@ void elsenz(codeint register_index) { psg_branch(2, register_index); }
 void endif(codeint register_index) { psg_branch(3, register_index); }
 void txphase(codeint phase) { psg_set_phase(0, phase, 0); }
 void decphase(codeint phase) { psg_set_phase(1, phase, 0); }
+void dec2phase(codeint phase) { psg_set_phase(2, phase, 0); }
 void obsstepsize(double step) { psg_phase_step(0, step); }
 void decstepsize(double step) { psg_phase_step(1, step); }
 void xmtrphase(codeint phase) { psg_set_phase(0, phase, 1); }
@@ -518,6 +520,8 @@ void xmtron(void) { psg_transmit_gate(0, 1); }
 void xmtroff(void) { psg_transmit_gate(0, 0); }
 void decon(void) { psg_transmit_gate(1, 1); }
 void decoff(void) { psg_transmit_gate(1, 0); }
+void dec2on(void) { psg_transmit_gate(2, 1); }
+void dec2off(void) { psg_transmit_gate(2, 0); }
 void status(int block) { psg_status(block); }
 void statusdelay(int block, double seconds) { status(block); delay(seconds); }
 void rcvron(void) { psg_receiver_gate(1); }
@@ -531,6 +535,7 @@ void delay(double seconds) { psg_delay(seconds); }
 void hsdelay(double seconds) { delay(seconds); }
 void obspwrf(double amplitude) { psg_fine_power(0, amplitude); }
 void decpwrf(double amplitude) { psg_fine_power(1, amplitude); }
+void dec2pwrf(double amplitude) { psg_fine_power(2, amplitude); }
 void vobspwrf(codeint amplitude) { psg_variable_fine_power(0, amplitude); }
 void vdecpwrf(codeint amplitude) { psg_variable_fine_power(1, amplitude); }
 /* The 400-MR keeps its factory increment when NVPSG sets these values. */
@@ -538,6 +543,7 @@ void vobspwrfstepsize(double step) { psg_variable_fine_step(0, step); }
 void vdecpwrfstepsize(double step) { psg_variable_fine_step(1, step); }
 void obspower(double power) { psg_coarse_power(0, power); }
 void decpower(double power) { psg_coarse_power(1, power); }
+void dec2power(double power) { psg_coarse_power(2, power); }
 void obsoffset(double offset) { psg_carrier_offset(0, offset); }
 void decoffset(double offset) { psg_carrier_offset(1, offset); }
 void _obsdoffset(double seconds, double offset) { psg_offset_delay(0, seconds, offset); }
@@ -546,6 +552,10 @@ void obsblank(void) { psg_amplifier_blank(0, 1); }
 void obsunblank(void) { psg_amplifier_blank(0, 0); }
 void decblank(void) { psg_amplifier_blank(1, 1); }
 void decunblank(void) { psg_amplifier_blank(1, 0); }
+void dec2blank(void) { psg_amplifier_blank(2, 1); }
+void dec2unblank(void) { psg_amplifier_blank(2, 0); }
+void _blank34(void) { if (psg_transmitters() == 3) dec2blank(); }
+void _unblank34(void) { if (psg_transmitters() == 3) dec2unblank(); }
 void zgradpulse(double amplitude, double duration) { psg_gradient(amplitude, duration); }
 void rgradient(char axis, double amplitude) { psg_gradient_level(axis, amplitude); }
 
@@ -562,6 +572,11 @@ void rgpulse(double width, codeint phase, double before, double after)
 void decrgpulse(double width, codeint phase, double before, double after)
 {
     psg_pulse(1, 0, width, phase, before, after);
+}
+
+void dec2rgpulse(double width, codeint phase, double before, double after)
+{
+    psg_pulse(2, 0, width, phase, before, after);
 }
 
 void simpulse(double observe_width, double decoupler_width, codeint observe_phase,
@@ -1701,6 +1716,8 @@ void _pboxpulse(PBOXPULSE pulse, codeint phase)
 
 static void pbox_simultaneous(PBOXPULSE *pulses, const codeint *phases, int count)
 {
+    if (psg_transmitters() == 3)
+        psg_abort("Custom three-transmitter Pbox playback requires a verified waveform path");
     int active[2] = {-1, -1};
     int used[3] = {0};
     int channels[3];
