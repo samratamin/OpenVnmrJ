@@ -204,6 +204,7 @@ pub(crate) enum Event {
     Contact {
         programmed: bool,
         channel: usize,
+        fixed: usize,
         name: String,
         mean: f64,
         span: f64,
@@ -276,13 +277,28 @@ pub(crate) enum Event {
     },
 }
 
-pub(crate) type ArchiveChannels = BTreeMap<&'static str, &'static str>;
+pub(crate) type AcquisitionEdits = BTreeMap<&'static str, AcquisitionValue>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AcquisitionValue {
+    Channel(&'static str),
+    IndirectTime(f64),
+}
+
+impl AcquisitionValue {
+    pub fn record_edit(self) -> crate::fid::RecordEdit<'static> {
+        match self {
+            Self::Channel(channel) => crate::fid::RecordEdit::SetAcquisitionChannel(channel),
+            Self::IndirectTime(seconds) => crate::fid::RecordEdit::SetAcquisitionTime(seconds),
+        }
+    }
+}
 
 pub(crate) struct ScanEvents {
     pub events: Vec<Event>,
     pub phase_steps: [u32; 3],
-    pub archive_channels: ArchiveChannels,
-    pub current_channels: ArchiveChannels,
+    pub archive_edits: AcquisitionEdits,
+    pub current_edits: AcquisitionEdits,
 }
 
 #[derive(Default)]
@@ -419,8 +435,8 @@ impl Program {
         Ok(ScanEvents {
             events: context.events,
             phase_steps: input.phase_steps,
-            archive_channels: ArchiveChannels::new(),
-            current_channels: ArchiveChannels::new(),
+            archive_edits: AcquisitionEdits::new(),
+            current_edits: AcquisitionEdits::new(),
         })
     }
 }

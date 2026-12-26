@@ -366,8 +366,8 @@ struct GradientSelection {
 
 pub(super) struct CompiledElements {
     pub elements: Vec<Element>,
-    pub archive_channels: custom::ArchiveChannels,
-    pub current_channels: custom::ArchiveChannels,
+    pub archive_edits: custom::AcquisitionEdits,
+    pub current_edits: custom::AcquisitionEdits,
 }
 
 pub(super) struct Element {
@@ -1389,8 +1389,8 @@ impl Sequence {
         transmitters: usize,
     ) -> Result<CompiledElements> {
         let mut elements = Vec::with_capacity(self.count() as usize);
-        let mut archive_channels = custom::ArchiveChannels::new();
-        let mut current_channels = custom::ArchiveChannels::new();
+        let mut archive_edits = custom::AcquisitionEdits::new();
+        let mut current_edits = custom::AcquisitionEdits::new();
         match self {
             Self::PboxOnepul(pulses) => {
                 for pulse in pulses {
@@ -1604,8 +1604,8 @@ impl Sequence {
                 let mut registers = CustomElementState {
                     fine_steps: [16; 2],
                     phase_steps: [0; 3],
-                    archive_channels: custom::ArchiveChannels::new(),
-                    current_channels: custom::ArchiveChannels::new(),
+                    archive_edits: custom::AcquisitionEdits::new(),
+                    current_edits: custom::AcquisitionEdits::new(),
                     scan_memory: custom::ScanMemory::default(),
                 };
                 if let CustomPlan::Indirect(plan) = &source.plan {
@@ -1665,8 +1665,8 @@ impl Sequence {
                         &mut registers,
                     )?);
                 }
-                archive_channels = registers.archive_channels;
-                current_channels = registers.current_channels;
+                archive_edits = registers.archive_edits;
+                current_edits = registers.current_edits;
             }
             Self::Heteronuclear(correlation) => {
                 for index in 0..correlation.plan.increments {
@@ -1707,8 +1707,8 @@ impl Sequence {
         }
         Ok(CompiledElements {
             elements,
-            archive_channels,
-            current_channels,
+            archive_edits,
+            current_edits,
         })
     }
 }
@@ -1864,8 +1864,8 @@ struct ConditionalFrame {
 struct CustomElementState {
     fine_steps: [u32; 2],
     phase_steps: [u32; 3],
-    archive_channels: custom::ArchiveChannels,
-    current_channels: custom::ArchiveChannels,
+    archive_edits: custom::AcquisitionEdits,
+    current_edits: custom::AcquisitionEdits,
     scan_memory: custom::ScanMemory,
 }
 
@@ -1884,8 +1884,8 @@ impl Custom {
         let custom::ScanEvents {
             events: input,
             phase_steps,
-            archive_channels,
-            current_channels,
+            archive_edits,
+            current_edits,
         } = self.program.events_from_saved(
             params,
             saved,
@@ -1902,8 +1902,8 @@ impl Custom {
             &mut registers.scan_memory,
         )?;
         registers.phase_steps = phase_steps;
-        registers.archive_channels.extend(archive_channels);
-        registers.current_channels.extend(current_channels);
+        registers.archive_edits.extend(archive_edits);
+        registers.current_edits.extend(current_edits);
         if transmitters == 3 {
             ensure!(
                 params
@@ -1930,7 +1930,7 @@ impl Custom {
                             | custom::Event::InitialPhase { force: false, .. }
                             | custom::Event::ProgramStart { channel: 2, .. }
                             | custom::Event::ProgramStop(_)
-                            | custom::Event::Contact { channel: 0 | 1, .. }
+                            | custom::Event::Contact { .. }
                             | custom::Event::SolidDseqStart { channel: 1 | 2, .. }
                             | custom::Event::SolidDseqStop { channel: 1 | 2, .. }
                             | custom::Event::SpareLine {
@@ -2560,6 +2560,7 @@ impl Custom {
                 custom::Event::Contact {
                     programmed: shaped,
                     channel,
+                    fixed,
                     name,
                     mean,
                     span,
@@ -2567,14 +2568,27 @@ impl Custom {
                     offset,
                     duration,
                 } => {
+                    let idle_or_dseq = if channel == 2 || fixed == 2 {
+                        // RF2 may decouple throughout a YX contact. Its DSEQ
+                        // remains independent of both contact transmitters.
+                        match solid_dseq[1] {
+                            Some(shaped) => transmit[1] && programmed[1] == shaped,
+                            None => !transmit[1] && !programmed[1],
+                        }
+                    } else {
+                        !transmit[2] && !programmed[2]
+                    };
                     ensure!(
-                        !programmed.iter().any(|&active| active)
-                            && transmit == [true, true, false]
+                        idle_or_dseq
+                            && [channel, fixed].into_iter().all(|rf| {
+                                transmit[rf] && !programmed[rf] && solid_dseq[rf].is_none()
+                            })
                             && !receiver_on
                             && !acquisition.active
+                            && !acquisition.closed
                             && loops.is_empty()
                             && conditionals.is_empty(),
-                        "400-MR custom CP requires two enabled transmitters and a closed receiver outside runtime branches and loops"
+                        "400-MR custom CP requires two dedicated transmitters and a closed receiver outside runtime branches and loops"
                     );
                     let ticks = delay_ticks(duration) as u32;
                     contact_ticks += u64::from(ticks);

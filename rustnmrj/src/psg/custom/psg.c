@@ -13,6 +13,7 @@
 #include "solidhhdec.h"
 #include "solidobjects.h"
 #include "string.h"
+#include <stdarg.h>
 
 #define HOST(name) __attribute__((import_module("psg"), import_name(name)))
 
@@ -56,14 +57,14 @@ HOST("offset_pulse_phase") double psg_offset_pulse_phase(double width, double of
                                                          double remainder);
 HOST("homonuclear_duration") double psg_homonuclear_duration(int index);
 HOST("homonuclear_start") void psg_homonuclear_start(int channel, int index, int record);
-HOST("contact") void psg_contact(int channel, const char *name, int programmed, double mean,
+HOST("contact") void psg_contact(int channel, int fixed, const char *name, int programmed, double mean,
                                           double span, double slope, double offset, double duration);
 HOST("solid_dseq_on") void psg_solid_dseq_on(int channel, const char *suffix, const char *mode,
                                            double power, double width, double phase, double increment, int preset);
 HOST("solid_dseq_off") void psg_solid_dseq_off(int channel, int preset);
 HOST("transmit_gate") void psg_transmit_gate(int channel, int on);
 HOST("status") void psg_status(int block);
-HOST("archive_command") void psg_archive_command(const char *command);
+HOST("archive_command") void psg_archive_command(const char *command, double number);
 HOST("receiver_phase") void psg_receiver_phase(codeint register_index);
 HOST("receiver_step") void psg_receiver_step(double step);
 HOST("receiver_gate") void psg_receiver_gate(int on);
@@ -390,7 +391,8 @@ static int cp_channel(const char *channel)
 {
     if (text_equal(channel, "obs")) return 0;
     if (text_equal(channel, "dec")) return 1;
-    psg_abort("400-MR CP requires RF1 obs and RF2 dec");
+    if (text_equal(channel, "dec2") && psg_transmitters() == 3) return 2;
+    psg_abort("400-MR CP requires obs, dec or a validated dec2");
     return 0;
 }
 
@@ -400,8 +402,8 @@ void _cp_(CP contact, codeint from_phase, codeint to_phase)
         psg_abort("400-MR CP needs the standard transmitter gate presets");
     int from = cp_channel(contact.fr);
     int to = cp_channel(contact.to);
-    if (from == to)
-        psg_abort("400-MR CP requires two distinct RF channels");
+    if ((from == 0) == (to == 0))
+        psg_abort("400-MR CP requires obs and one decoupler");
     int ramp_from = text_equal(contact.ch, "fr");
     if (!ramp_from && !text_equal(contact.ch, "to"))
         psg_abort("400-MR CP ramp direction must be fr or to");
@@ -419,7 +421,7 @@ void _cp_(CP contact, codeint from_phase, codeint to_phase)
     psg_transmit_gate(ramp, 1);
     psg_fine_power(ramp, ramp_level + __builtin_fabs(contact.d));
     psg_fine_power(fixed, fixed_level);
-    psg_contact(ramp, contact.seqName, programmed, ramp_level, contact.d, contact.b, contact.of, contact.t);
+    psg_contact(ramp, fixed, contact.seqName, programmed, ramp_level, contact.d, contact.b, contact.of, contact.t);
     delay(contact.t);
     if (programmed)
         psg_program_stop(ramp);
@@ -573,7 +575,17 @@ void dec2blank(void) { psg_amplifier_blank(2, 1); }
 void dec2unblank(void) { psg_amplifier_blank(2, 0); }
 void dec3blank(void) { psg_amplifier_blank(3, 1); }
 void dec3unblank(void) { psg_amplifier_blank(3, 0); }
-void putCmd(const char *literal, ...) { psg_archive_command(literal); }
+void putCmd(const char *literal, ...)
+{
+    double value = 0.0;
+    if (text_equal(literal, "d2acqret = %f\n") || text_equal(literal, "d2dwret = %f\n")) {
+        va_list arguments;
+        va_start(arguments, literal);
+        value = va_arg(arguments, double);
+        va_end(arguments);
+    }
+    psg_archive_command(literal, value);
+}
 void _blank34(void) { if (psg_transmitters() == 3) dec2blank(); }
 void _unblank34(void) { if (psg_transmitters() == 3) dec2unblank(); }
 void zgradpulse(double amplitude, double duration) { psg_gradient(amplitude, duration); }

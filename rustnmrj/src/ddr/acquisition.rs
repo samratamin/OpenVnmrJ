@@ -74,7 +74,7 @@ struct Record {
 struct Program {
     console_id: Option<ConsoleId>,
     procpar: Vec<u8>,
-    current_channels: crate::psg::custom::ArchiveChannels,
+    current_edits: crate::psg::custom::AcquisitionEdits,
     points: u32,
     width: u32,
     elements: u32,
@@ -241,6 +241,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrforgcp-constant.par", 1),
     ("400mr-rf3-rnrforgcp-spinal.par", 1),
     ("400mr-rf3-rnrforgcp-programmed.par", 1),
+    ("400mr-rf3-rnrforg2d-constant.par", 4),
+    ("400mr-rf3-rnrforg2d-programmed.par", 6),
+    ("400mr-rf3-rnrforg2d-mixed.par", 6),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -819,7 +822,7 @@ impl Program {
         Ok(Self {
             console_id,
             procpar,
-            current_channels: crate::psg::custom::ArchiveChannels::new(),
+            current_edits: crate::psg::custom::AcquisitionEdits::new(),
             points,
             width,
             elements,
@@ -1659,7 +1662,7 @@ pub(crate) fn run_dds_experiment(
         return Ok(canceled());
     }
     let parameters = Parameters::load_bytes(&program.procpar)?;
-    progress(Progress::DdsCompiled(program.current_channels.clone()));
+    progress(Progress::DdsCompiled(program.current_edits.clone()));
     log(format!(
         "Compiled {} {}\n{}",
         family.label(),
@@ -3224,14 +3227,20 @@ mod tests {
         fs::write(source, command).unwrap();
         let program =
             Program::from_mr_site(&input, root.path(), &global, &BTreeMap::new(), None).unwrap();
-        assert_eq!(program.current_channels.get("chHspinal"), Some(&"dec"));
+        assert_eq!(
+            program.current_edits.get("chHspinal"),
+            Some(&crate::psg::custom::AcquisitionValue::Channel("dec"))
+        );
         let archive = Parameters::load_bytes(&program.procpar).unwrap();
         assert_eq!(archive.text("chHspinal"), Some("obs"));
         assert_eq!(archive.text("chHtppm"), Some("dec"));
 
         let stock = fixtures.join("400mr-rf3-onepuldec2-y-only.par/procpar");
         let native = Program::from_mr_site(&stock, &site, &global, &BTreeMap::new(), None).unwrap();
-        assert_eq!(native.current_channels.get("chYtppm"), Some(&"dec2"));
+        assert_eq!(
+            native.current_edits.get("chYtppm"),
+            Some(&crate::psg::custom::AcquisitionValue::Channel("dec2"))
+        );
     }
 
     #[test]
@@ -3269,6 +3278,197 @@ mod tests {
             .err()
             .expect("A value-protected PSG archive parameter cannot be reassigned");
         assert!(format!("{error:#}").contains("editable scalar acquisition string"));
+    }
+
+    #[test]
+    fn unchanged_decorcptan2d_c_matches_original_states_and_archive_timing() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for (case, extent, dwell) in [
+            ("constant", 118e-6, 100e-6),
+            ("programmed", 189e-6, 73e-6),
+            ("mixed", 189e-6, 73e-6),
+        ] {
+            eprintln!("Unchanged Solidspack decorcptan2d C {case}");
+            let fixture = format!("400mr-rf3-rnrforg2d-{case}.par");
+            compare_rf3_records(&fixture);
+            let input = fixtures.join(fixture).join("procpar");
+            let program = Program::from_mr_site(
+                &input,
+                &site,
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            let archive = Parameters::load_bytes(&program.procpar).unwrap();
+            let saved = Parameters::open(&input).unwrap();
+            for (name, expected) in [("d2acqret", extent), ("d2dwret", dwell)] {
+                assert_eq!(saved.number(name), Some(0.0));
+                assert_eq!(archive.number(name), Some(expected));
+                assert_eq!(archive.group(name), Some(2));
+                let Some(crate::psg::custom::AcquisitionValue::IndirectTime(actual)) =
+                    program.current_edits.get(name)
+                else {
+                    panic!("Missing CURRENT {name}");
+                };
+                assert!((actual - expected).abs() < 1e-14);
+            }
+            for (name, expected) in [
+                ("frYX", "dec2"),
+                ("toYX", "obs"),
+                ("chHtppm", "dec"),
+                ("chYspinal", "dec2"),
+            ] {
+                assert_eq!(archive.text(name), Some(expected));
+            }
+            assert_eq!(archive.number("d2"), saved.number("d2"));
+            assert_eq!(archive.values("phase"), saved.values("phase"));
+            assert_eq!(archive.values("rp"), saved.values("rp"));
+            assert_eq!(
+                crate::fid::archive_protection_masks(&program.procpar).unwrap(),
+                crate::fid::archive_protection_masks(&std::fs::read(&input).unwrap()).unwrap(),
+            );
+        }
+
+        let stock = fixtures.join("400mr-rf3-decorcptan2d-dual.par/procpar");
+        let native = Program::from_mr_site(
+            &stock,
+            &site,
+            &fixtures.join("global"),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let archive = Parameters::load_bytes(&native.procpar).unwrap();
+        assert_eq!(archive.number("d2acqret"), Some(118e-6));
+        let Some(crate::psg::custom::AcquisitionValue::IndirectTime(seconds)) =
+            native.current_edits.get("d2acqret")
+        else {
+            panic!("Missing stock decorcptan2d CURRENT timing");
+        };
+        assert!((seconds - 118e-6).abs() < 1e-14);
+
+        use crate::fid::{EditedRecord, RecordEdit, edit_record};
+        let raw = fs::read(fixtures.join("400mr-rf3-rnrforg2d-programmed.par/procpar")).unwrap();
+        let mut limited = raw.clone();
+        for (name, values) in [
+            ("d2acqret", [1e-4, 0.0, 0.0]),
+            ("d2dwret", [1.0, 0.0, 5e-5]),
+        ] {
+            let EditedRecord::Changed(bytes) = edit_record(
+                &limited,
+                name,
+                RecordEdit::SetLimits {
+                    values,
+                    indexed: false,
+                },
+            )
+            .unwrap() else {
+                panic!("Missing saved {name}");
+            };
+            limited = bytes;
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let input = temporary.path().join("procpar");
+        for (raw, oracle) in [
+            (
+                raw,
+                include_bytes!("../../tests/fixtures/ddr/rf3-decorcptan2d-default.procpar")
+                    .as_slice(),
+            ),
+            (
+                limited,
+                include_bytes!("../../tests/fixtures/ddr/rf3-decorcptan2d-limits.procpar")
+                    .as_slice(),
+            ),
+        ] {
+            fs::write(&input, raw).unwrap();
+            let compiled = Program::from_mr_site(
+                &input,
+                &site,
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            let archive = Parameters::load_bytes(&compiled.procpar).unwrap();
+            let expected = Parameters::load_bytes(oracle).unwrap();
+            let archived_text = std::str::from_utf8(&compiled.procpar).unwrap();
+            let oracle_text = std::str::from_utf8(oracle).unwrap();
+            for (name, _) in expected.iter() {
+                let prefix = format!("{name} ");
+                let header = |text: &str| {
+                    text.lines()
+                        .find(|line| line.starts_with(&prefix))
+                        .unwrap()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                let actual_header = header(archived_text);
+                let original_header = header(oracle_text);
+                assert_eq!(&actual_header[..3], &original_header[..3], "{name}");
+                for index in 3..=5 {
+                    assert_eq!(
+                        actual_header[index].parse::<f64>().unwrap(),
+                        original_header[index].parse::<f64>().unwrap(),
+                        "{name}"
+                    );
+                }
+                assert_eq!(&actual_header[6..], &original_header[6..], "{name}");
+                if expected.is_string(name) {
+                    assert_eq!(archive.values(name), expected.values(name), "{name}");
+                } else {
+                    assert_eq!(archive.number(name), expected.number(name), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_yx_contact_rejects_unowned_rf_and_arbitrary_numeric_edits() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let temporary = tempfile::tempdir().unwrap();
+        let runtime = temporary.path();
+        for relative in ["conpar", "nuctables/lockfreqtab"] {
+            let destination = runtime.join(relative);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), destination).unwrap();
+        }
+        let source_path = runtime.join("psglib/rnrforg2d.c");
+        fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+        let original = fs::read_to_string(site.join("psglib/rnrforg2d.c")).unwrap();
+        let input = fixtures.join("400mr-rf3-rnrforg2d-mixed.par/procpar");
+        let global = fixtures.join("global");
+        for (source, expected) in [
+            (
+                original.replace("_dseqon(dec);", "decon();"),
+                "requires two dedicated transmitters",
+            ),
+            (
+                original.replace("d2acqret = %f", "tpwr = %f"),
+                "Unsupported PSG archive command",
+            ),
+            (
+                original.replace("roundoff(d2_,12.5e-9)", "-1.0"),
+                "Invalid PSG indirect acquisition time",
+            ),
+        ] {
+            assert_ne!(source, original);
+            fs::write(&source_path, source).unwrap();
+            let error = Program::from_mr_site(&input, runtime, &global, &BTreeMap::new(), None)
+                .err()
+                .expect("Expected unsafe YX PSG to fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
@@ -5261,8 +5461,14 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             let rust_psg = domain == 0;
             let cancel_before_start = domain == 120;
             let volume = fixture_name.starts_with("400mr-rf3-dcp") && fixture_name.contains("3d");
-            let states = fixture_name.starts_with("400mr-rf3-rnrf2drx-");
-            let abort_block = if fixture_name == "400mr-rf3-rnrf2drx-unequal.par" {
+            let states = fixture_name.starts_with("400mr-rf3-rnrf2drx-")
+                || fixture_name.starts_with("400mr-rf3-rnrfstat2d-")
+                || fixture_name.starts_with("400mr-rf3-rnrforg2d-");
+            let late_states_abort = matches!(
+                fixture_name,
+                "400mr-rf3-rnrf2drx-unequal.par" | "400mr-rf3-rnrforg2d-mixed.par"
+            );
+            let abort_block = if late_states_abort {
                 3 // one full phase pair and the next increment's first FID
             } else if volume {
                 match fixture_name {
@@ -6430,7 +6636,7 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                     assert_eq!(trace.points[0].re, 42.0 + index as f32);
                     assert_eq!(trace.transients, transients as i32);
                 }
-                if fixture_name == "400mr-rf3-rnrf2drx-unequal.par" {
+                if late_states_abort {
                     let mut current = dataset.params.clone();
                     for (name, value) in [
                         ("fn", "1024"),
@@ -6452,7 +6658,7 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                             .err()
                             .expect("A partial phase pair must not create a complete spectrum");
                         assert!(error.to_string().contains("complete trace"));
-                    } else {
+                    } else if fixture_name == "400mr-rf3-rnrf2drx-unequal.par" {
                         // At the shifted DC bin the first point has half
                         // weight on both axes. The eight transients set the
                         // saved DDR scale. A 90° F1 phase exposes the other
@@ -6580,6 +6786,19 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             }
             if !dual && !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
+            }
+            if fixture_name.starts_with("400mr-rf3-rnrforg2d-") {
+                let [extent, dwell] = if fixture_name.ends_with("-constant.par") {
+                    [118e-6, 100e-6]
+                } else {
+                    [189e-6, 73e-6]
+                };
+                assert_eq!(dataset.params.number("d2acqret"), Some(extent));
+                assert_eq!(dataset.params.number("d2dwret"), Some(dwell));
+                assert_eq!(dataset.params.values("phase"), saved.values("phase"));
+                assert_eq!(dataset.params.number("d2"), saved.number("d2"));
+                assert_eq!(dataset.params.text("frYX"), Some("dec2"));
+                assert_eq!(dataset.params.text("toYX"), Some("obs"));
             }
             if fixture_name.starts_with("400mr-rf3-rnrforgcp-") {
                 for (name, channel) in [

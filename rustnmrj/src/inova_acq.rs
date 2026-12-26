@@ -53,7 +53,7 @@ pub(crate) struct Job {
 pub(crate) enum Event {
     Progress(String),
     Status(control::Snapshot),
-    DdsCompiled(crate::psg::custom::ArchiveChannels),
+    DdsCompiled(crate::psg::custom::AcquisitionEdits),
     Complete(Result<Outcome>),
 }
 

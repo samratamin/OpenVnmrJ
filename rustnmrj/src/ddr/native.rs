@@ -17,7 +17,7 @@ pub(in crate::ddr::acquisition) struct PreparedExperiment {
     bytes: Vec<u8>,
     params: Parameters,
     sequence: Sequence,
-    current_channels: crate::psg::custom::ArchiveChannels,
+    current_edits: crate::psg::custom::AcquisitionEdits,
 }
 
 impl Program {
@@ -229,7 +229,7 @@ impl Program {
             }
             params = Parameters::load_bytes(&bytes)?;
         }
-        let mut current_channels = crate::psg::custom::ArchiveChannels::new();
+        let mut current_edits = crate::psg::custom::AcquisitionEdits::new();
         if params.text("rfchannel") == Some("123")
             && matches!(
                 params.text("seqfil"),
@@ -248,7 +248,7 @@ impl Program {
                 channels.extend([("frHX", "dec"), ("toHX", "obs")]);
             }
             for (name, channel) in channels {
-                current_channels.insert(name, channel);
+                current_edits.insert(name, crate::psg::custom::AcquisitionValue::Channel(channel));
                 if params.text(name) != Some(channel) {
                     bytes = apply_scalar_overrides(bytes, &BTreeMap::new(), Some((name, channel)))?;
                 }
@@ -260,7 +260,7 @@ impl Program {
             bytes,
             params,
             sequence,
-            current_channels,
+            current_edits,
         })
     }
 
@@ -275,7 +275,7 @@ impl Program {
             mut bytes,
             mut params,
             sequence,
-            mut current_channels,
+            mut current_edits,
         } = prepared;
         if params.values("consoleIdNumber").is_some() {
             bytes = apply_numeric_overrides(
@@ -371,6 +371,19 @@ impl Program {
         let archive_blocks = count * u32::from(receivers);
         let phases = sequence.phases();
         let volume = sequence.volume();
+        let native_yx_timing = sequence
+            .solid_indirect_timing()
+            .filter(|_| params.text("seqfil") == Some("decorcptan2d"))
+            .into_iter()
+            .flat_map(|timing| ["d2acqret", "d2dwret"].into_iter().zip(timing))
+            .filter(|(name, _)| params.values(name).is_some())
+            .map(|(name, seconds)| {
+                (
+                    name,
+                    crate::psg::custom::AcquisitionValue::IndirectTime(seconds),
+                )
+            })
+            .collect::<crate::psg::custom::AcquisitionEdits>();
         if count > 1
             || startup.is_paired()
             || sequence.solid_indirect_timing().is_some()
@@ -431,8 +444,8 @@ impl Program {
         let transmitters = startup.channels.len();
         let super::sequence::CompiledElements {
             elements,
-            archive_channels,
-            current_channels: custom_current,
+            mut archive_edits,
+            current_edits: mut custom_current,
         } = sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
         if transmitters == 3 && matches!(sequence, Sequence::Custom(_)) {
             super::power::check_custom_rf3(
@@ -629,15 +642,19 @@ impl Program {
             (120.0 + f64::from(scan.nt) * scan_time).clamp(120.0, 86_400.0),
         )
         .max(acquisition_timeout(&params, scan.nt));
-        if custom_current != archive_channels {
-            apply_psg_channel_labels(bytes.clone(), &custom_current)?;
+        archive_edits.extend(&native_yx_timing);
+        custom_current.extend(native_yx_timing);
+        normalize_psg_indirect_times(&mut archive_edits, &params, &startup.system)?;
+        normalize_psg_indirect_times(&mut custom_current, &params, &startup.system)?;
+        if custom_current != archive_edits {
+            apply_psg_acquisition_edits(bytes.clone(), &custom_current)?;
         }
-        bytes = apply_psg_channel_labels(bytes, &archive_channels)?;
-        current_channels.extend(custom_current);
+        bytes = apply_psg_acquisition_edits(bytes, &archive_edits)?;
+        current_edits.extend(custom_current);
         Ok(Self {
             console_id: Some(console_id),
             procpar: bytes,
-            current_channels,
+            current_edits,
             points: startup.points,
             width: 4,
             elements: archive_blocks,
@@ -1384,15 +1401,56 @@ pub(super) fn set_gradient(fifo: &mut Fifo, amplitude: u32) {
     fifo.code.extend([SET_Z, Z_AMPLITUDE | amplitude]);
 }
 
-fn apply_psg_channel_labels(
+fn normalize_psg_indirect_times(
+    edits: &mut crate::psg::custom::AcquisitionEdits,
+    current: &Parameters,
+    system: &Parameters,
+) -> Result<()> {
+    for (&name, edit) in edits {
+        let crate::psg::custom::AcquisitionValue::IndirectTime(seconds) = edit else {
+            continue;
+        };
+        let [max, min, step, _] = current
+            .limit_report(name, Some(system))
+            .with_context(|| format!("Missing saved PSG delay limits for {name}"))?;
+        ensure!(
+            min.is_finite() && max.is_finite() && min <= max && step.is_finite() && step >= 0.0,
+            "Unsupported saved PSG delay limits for {name}"
+        );
+        let mut adjusted = seconds.clamp(min, max);
+        // Match VNMR's real assignment limits and ordinary step rounding.
+        // Negative steps encode Fourier/sweep rules, not delay parameters.
+        if step != 0.0 {
+            let origin = if step > 1.0 { min } else { 0.0 };
+            let rounding = step / 2.0;
+            let count = ((adjusted.abs() - origin) + rounding) / step;
+            if (f64::from(i32::MIN)..f64::from(i32::MAX)).contains(&count) {
+                let sign = if adjusted < 0.0 { -1.0 } else { 1.0 };
+                adjusted = (step * count.trunc() + origin) * sign;
+            }
+            if adjusted > max {
+                adjusted -= step;
+            } else if adjusted < min {
+                adjusted += step;
+            }
+            if adjusted.abs() < rounding {
+                adjusted = 0.0;
+            }
+        }
+        *seconds = adjusted;
+    }
+    Ok(())
+}
+
+fn apply_psg_acquisition_edits(
     mut bytes: Vec<u8>,
-    labels: &crate::psg::custom::ArchiveChannels,
+    edits: &crate::psg::custom::AcquisitionEdits,
 ) -> Result<Vec<u8>> {
-    use crate::fid::{EditedRecord, RecordEdit, edit_record};
-    for (&name, &channel) in labels {
-        bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
+    use crate::fid::{EditedRecord, edit_record};
+    for (&name, &value) in edits {
+        bytes = match edit_record(&bytes, name, value.record_edit())? {
             EditedRecord::Changed(revised) => revised,
-            _ => anyhow::bail!("Missing saved PSG channel parameter {name}"),
+            _ => anyhow::bail!("Missing saved PSG acquisition parameter {name}"),
         };
     }
     Ok(bytes)

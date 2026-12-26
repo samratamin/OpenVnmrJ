@@ -223,8 +223,8 @@ impl Program {
                 element: input.element,
                 transmitters: input.transmitters,
                 phase_steps: input.phase_steps,
-                current_channels: super::ArchiveChannels::new(),
-                archive_channels: super::ArchiveChannels::new(),
+                current_edits: super::AcquisitionEdits::new(),
+                archive_edits: super::AcquisitionEdits::new(),
                 status: None,
                 tables: BTreeMap::new(),
                 active_phases: BTreeSet::new(),
@@ -371,8 +371,8 @@ impl Program {
         Ok(super::ScanEvents {
             events: state.events,
             phase_steps: state.phase_steps,
-            archive_channels: state.archive_channels,
-            current_channels: state.current_channels,
+            archive_edits: state.archive_edits,
+            current_edits: state.current_edits,
         })
     }
 }
@@ -404,8 +404,8 @@ struct State<'a> {
     element: [u32; 2],
     transmitters: usize,
     phase_steps: [u32; 3],
-    current_channels: super::ArchiveChannels,
-    archive_channels: super::ArchiveChannels,
+    current_edits: super::AcquisitionEdits,
+    archive_edits: super::AcquisitionEdits,
     status: Option<i32>,
     tables: BTreeMap<u32, PhaseTable>,
     active_phases: BTreeSet<i32>,
@@ -987,7 +987,8 @@ fn parameter_array(
     Ok(count)
 }
 
-fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<(), Error> {
+fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32, number: f64) -> Result<(), Error> {
+    use super::AcquisitionValue::{Channel, IndirectTime};
     let state = caller.data();
     // NVPSG closes the command stream after compiling element one.
     if state.element[0] != 1 {
@@ -1000,20 +1001,40 @@ fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<(), Er
     }
     let command = read_string(&caller, ptr)?;
     let state = caller.data_mut();
-    let (name, channel) = match command.trim() {
-        "frHX='dec'" => ("frHX", "dec"),
-        "toHX='obs'" => ("toHX", "obs"),
-        "chHtppm='dec'" => ("chHtppm", "dec"),
-        "chHspinal='dec'" => ("chHspinal", "dec"),
-        "chYtppm='dec2'" => ("chYtppm", "dec2"),
-        "chYspinal='dec2'" => ("chYspinal", "dec2"),
-        "groupcopy('current','processed','acquisition')" => {
-            state.archive_channels.clone_from(&state.current_channels);
-            return Ok(());
+    let (name, value) = match command.as_str() {
+        "d2acqret = %f\n" | "d2dwret = %f\n" => {
+            let name = if command.starts_with("d2acqret") {
+                "d2acqret"
+            } else {
+                "d2dwret"
+            };
+            if !(0.0..=8190.0).contains(&number) {
+                return Err(Error::new("Invalid PSG indirect acquisition time"));
+            }
+            // NVPSG puts the assignment on the command stream with
+            // printf's default six places for %f.
+            let seconds = format!("{number:.6}")
+                .parse::<f64>()
+                .map_err(|_| Error::new("Invalid PSG indirect acquisition time"))?;
+            (name, IndirectTime(seconds))
         }
-        _ => return Err(Error::new("Unsupported PSG archive command")),
+        literal => match literal.trim() {
+            "frHX='dec'" => ("frHX", Channel("dec")),
+            "toHX='obs'" => ("toHX", Channel("obs")),
+            "frYX='dec2'" => ("frYX", Channel("dec2")),
+            "toYX='obs'" => ("toYX", Channel("obs")),
+            "chHtppm='dec'" => ("chHtppm", Channel("dec")),
+            "chHspinal='dec'" => ("chHspinal", Channel("dec")),
+            "chYtppm='dec2'" => ("chYtppm", Channel("dec2")),
+            "chYspinal='dec2'" => ("chYspinal", Channel("dec2")),
+            "groupcopy('current','processed','acquisition')" => {
+                state.archive_edits.clone_from(&state.current_edits);
+                return Ok(());
+            }
+            _ => return Err(Error::new("Unsupported PSG archive command")),
+        },
     };
-    state.current_channels.insert(name, channel);
+    state.current_edits.insert(name, value);
     Ok(())
 }
 
@@ -1559,6 +1580,7 @@ fn program_stop(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), E
 fn contact(
     mut caller: Caller<'_, State<'_>>,
     channel: i32,
+    fixed: i32,
     name: i32,
     programmed: i32,
     mean: f64,
@@ -1567,7 +1589,11 @@ fn contact(
     offset: f64,
     duration: f64,
 ) -> Result<(), Error> {
-    let channel = checked_channel(channel)?;
+    let channel = physical_channel(caller.data(), channel)?;
+    let fixed = physical_channel(caller.data(), fixed)?;
+    if (channel == 0) == (fixed == 0) {
+        return Err(Error::new("400-MR CP requires obs and one decoupler"));
+    }
     let name = read_string(&caller, name)?;
     if !(0.2e-6..=0.1).contains(&duration) || !(-50_000.0..=50_000.0).contains(&offset) {
         return Err(Error::new(
@@ -1577,6 +1603,7 @@ fn contact(
     caller.data_mut().emit(Event::Contact {
         programmed: programmed != 0,
         channel,
+        fixed,
         name,
         mean,
         span,

@@ -750,12 +750,12 @@ impl App {
         }
     }
 
-    fn apply_psg_current_labels(
+    fn apply_psg_current_edits(
         &mut self,
         origin: &PsgCurrentOrigin,
-        labels: psg::custom::ArchiveChannels,
+        edits: psg::custom::AcquisitionEdits,
     ) -> anyhow::Result<bool> {
-        use fid::{EditedRecord, RecordEdit, edit_record};
+        use fid::{EditedRecord, edit_record};
         let Some((snapshot, notes)) = self.current_parameter_snapshot() else {
             return Ok(false);
         };
@@ -766,15 +766,15 @@ impl App {
         }
         let mut bytes = snapshot.to_vec();
         let mut changed = Vec::new();
-        for (name, channel) in labels {
+        for (name, value) in edits {
             if self.recipe.get(name) != origin.recipe.get(name)
                 || self.recipe_active.get(name) != origin.active.get(name)
             {
                 continue;
             }
-            bytes = match edit_record(&bytes, name, RecordEdit::SetAcquisitionChannel(channel))? {
+            bytes = match edit_record(&bytes, name, value.record_edit())? {
                 EditedRecord::Changed(revised) => revised,
-                _ => anyhow::bail!("Missing CURRENT PSG channel parameter {name}"),
+                _ => anyhow::bail!("Missing CURRENT PSG parameter {name}"),
             };
             changed.push(name.to_owned());
         }
@@ -789,13 +789,13 @@ impl App {
         Ok(true)
     }
 
-    fn finish_psg_current_labels(&mut self, labels: psg::custom::ArchiveChannels) {
+    fn finish_psg_current_edits(&mut self, edits: psg::custom::AcquisitionEdits) {
         let Some(origin) = self.psg_current_origin.take() else {
             return;
         };
-        let updated = self.apply_psg_current_labels(&origin, labels);
+        let updated = self.apply_psg_current_edits(&origin, edits);
         if let Err(error) = &updated {
-            self.append_inova_output(&format!("CURRENT PSG label update: {error:#}"));
+            self.append_inova_output(&format!("CURRENT PSG parameter update: {error:#}"));
         }
         if let Some((reply, values)) = origin.macro_reply {
             let result = updated.and_then(|same_workspace| {
@@ -1140,7 +1140,7 @@ impl App {
                     self.append_inova_output(&message);
                 }
                 Ok(NativeAcquisitionEvent::DdsCompiled(labels)) => {
-                    self.finish_psg_current_labels(labels);
+                    self.finish_psg_current_edits(labels);
                 }
                 Ok(NativeAcquisitionEvent::Complete(result)) => {
                     self.inova_job = None;
@@ -4125,6 +4125,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         let labels = || {
             [("chHtppm", "dec"), ("chYtppm", "dec2")]
                 .into_iter()
+                .map(|(name, channel)| (name, psg::custom::AcquisitionValue::Channel(channel)))
                 .collect()
         };
         let origin = |app: &App| {
@@ -4133,7 +4134,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         };
         let launch = origin(&app);
         app.recipe.insert("rp".to_owned(), Value::Real(35.0));
-        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        app.apply_psg_current_edits(&launch, labels()).unwrap();
         assert_eq!(
             app.current_parameters().unwrap().text("chHtppm"),
             Some("dec")
@@ -4151,7 +4152,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         app.recall_parameters(original.clone(), false).unwrap();
         let launch = origin(&app);
         app.recall_parameters(other, false).unwrap();
-        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        app.apply_psg_current_edits(&launch, labels()).unwrap();
         assert_eq!(
             app.current_parameters().unwrap().text("chHtppm"),
             Some("obs")
@@ -4160,7 +4161,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         app.recall_parameters(original.clone(), false).unwrap();
         let launch = origin(&app);
         app.recall_parameters(original.clone(), false).unwrap();
-        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        app.apply_psg_current_edits(&launch, labels()).unwrap();
         assert_eq!(
             app.current_parameters().unwrap().text("chHtppm"),
             Some("obs")
@@ -4168,7 +4169,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
 
         let launch = origin(&app);
         app.recipe_active.insert("chHtppm".to_owned(), false);
-        app.apply_psg_current_labels(&launch, labels()).unwrap();
+        app.apply_psg_current_edits(&launch, labels()).unwrap();
         assert_eq!(
             app.current_parameters().unwrap().text("chHtppm"),
             Some("obs")

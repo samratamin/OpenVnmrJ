@@ -1963,7 +1963,12 @@ mod tests {
     fn macro_go_reads_current_after_psg_compile_and_unblocks_on_failure() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("procpar");
-        std::fs::write(&path, b"chYtppm 2 2 8 0 0 2 1 16384 1 64\n1 \"obs\"\n0\n").unwrap();
+        std::fs::write(
+            &path,
+            b"chYtppm 2 2 8 0 0 2 1 16384 1 64\n1 \"obs\"\n0\n\
+            d2acqret 3 1 14 14 14 2 3 24576 1 64\n1 0\n0\n",
+        )
+        .unwrap();
         let context = eframe::egui::Context::default();
         let mut app = App::with_profile(crate::Profile::default(), context.clone());
         app.recall_parameters(path.clone(), false).unwrap();
@@ -1974,7 +1979,11 @@ mod tests {
 
         let start = |app: &mut App| {
             let libraries = AppDirs::for_workspace(root.path(), None, None).unwrap();
-            let task = ScriptTask::start("go\n$channel=chYtppm", libraries, context.clone());
+            let task = ScriptTask::start(
+                "go\n$channel=chYtppm\n$seconds=d2acqret",
+                libraries,
+                context.clone(),
+            );
             let Event::Request(Request::Call(name, args, 0), reply) =
                 task.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
@@ -2006,7 +2015,18 @@ mod tests {
         let progress = install_job(&mut app);
         progress
             .send(AcquisitionEvent::DdsCompiled(
-                [("chYtppm", "dec2")].into_iter().collect(),
+                [
+                    (
+                        "chYtppm",
+                        crate::psg::custom::AcquisitionValue::Channel("dec2"),
+                    ),
+                    (
+                        "d2acqret",
+                        crate::psg::custom::AcquisitionValue::IndirectTime(189e-6),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
             ))
             .unwrap();
         app.poll_inova(&context);
@@ -2024,6 +2044,15 @@ mod tests {
         let value = app.read_parameter(&name, index).unwrap();
         assert_eq!(name, "chYtppm");
         assert_eq!(value, Value::Text("dec2".into()));
+        reply.send(Ok(Some(vec![Some(value)]))).unwrap();
+        let Event::Request(Request::Read(name, index), reply) =
+            task.incoming.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("Expected the macro to read the reported indirect delay");
+        };
+        let value = app.read_parameter(&name, index).unwrap();
+        assert_eq!(name, "d2acqret");
+        assert_eq!(value, Value::Real(189e-6));
         reply.send(Ok(Some(vec![Some(value)]))).unwrap();
         settle(&mut app);
         assert!(app.last_error.is_none(), "{:?}", app.last_error);

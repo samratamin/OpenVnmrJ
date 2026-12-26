@@ -15,6 +15,7 @@ pub(crate) enum RecordEdit<'a> {
     SetGroup(u8),
     SetType(i16),
     SetAcquisitionChannel(&'a str),
+    SetAcquisitionTime(f64),
     SetLimits {
         values: [f64; 3],
         indexed: bool,
@@ -236,6 +237,28 @@ pub(crate) fn edit_record(bytes: &[u8], name: &str, edit: RecordEdit<'_>) -> Res
             record.values[0] = stored;
         }
 
+        RecordEdit::SetAcquisitionTime(seconds) => {
+            let protection = record.header[7]
+                .parse::<i32>()
+                .context("Invalid VNMR protection")?;
+            ensure!(
+                matches!(name, "d2acqret" | "d2dwret")
+                    && record.header[0] == "3"
+                    && record.header[1] == "1"
+                    && record.header[5] == "2"
+                    && record.header[8] == "1"
+                    && record.values.len() == 1
+                    && record.enums.is_empty()
+                    && protection & (4 | 8 | 4096) == 0,
+                "PSG timing assignment requires an editable scalar acquisition delay for {name}"
+            );
+            ensure!(
+                (0.0..=8190.0).contains(&seconds),
+                "Invalid PSG acquisition delay for {name}"
+            );
+            // The original P_save writes twelve significant decimal digits.
+            record.values[0] = format!("{seconds:.11e}");
+        }
         RecordEdit::SetType(subtype) => {
             let is_text = record.header[1] == "2";
             ensure!(
