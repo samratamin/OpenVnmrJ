@@ -586,6 +586,15 @@ mod upload {
         }
 
         pub(super) fn from_parameters(params: &Parameters) -> Result<Self> {
+            Self::read(params, None)
+        }
+
+        pub(super) fn from_mercury_parameters(params: &Parameters) -> Result<Self> {
+            // KPSG sets the firmware precision and ExpInfo DataPtSize to four.
+            Self::read(params, Some(4))
+        }
+
+        fn read(params: &Parameters, fixed_width: Option<u32>) -> Result<Self> {
             ensure!(
                 params.text("il") != Some("y"),
                 "Interleaved INOVA uploads are pending"
@@ -604,9 +613,10 @@ mod upload {
             Ok(Self {
                 samples: parameter(params, "np", MAX_SAMPLES)?,
                 count: parameter(params, "arraydim", u16::MAX.into())?,
-                width: match params.text("dp") {
-                    Some("y") => 4,
-                    Some("n") => 2,
+                width: match (fixed_width, params.text("dp")) {
+                    (Some(width), _) => width,
+                    (None, Some("y")) => 4,
+                    (None, Some("n")) => 2,
                     _ => bail!("Missing INOVA dp sample width"),
                 },
             })

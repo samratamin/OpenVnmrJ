@@ -50,7 +50,7 @@ has the scope of its recorded configuration.
 | DDS effective console profile | The effective console ID guards unsupported iCAT external triggering and ID-less bundle replay. Custom C sees the live ID for compilation without adding it to the archive. Original controller records compare the 30 and 40 ns plain custom delays for VARDDS and both iCAT profiles. Lowercase aliases and compiler auto-discovery are exercised. Compare remaining short-delay branches in stock 2D and solids sequences, including COSY, gCOSY, EXSY and twopul, and short delays inside hardware loops and ADC or offset tails. |
 | Legacy sample handling | Signed sample location and the detection bit are available through legacy readhw loc. The legacy eject read returns zero. Sample commands require one active numeric traymax=0 before submitting any write. Duplicate, absent, string and autosampler settings are rejected. The DDS simulator verifies interim polling during the full ten-second seating, nowait submission and no retry on confirmation timeout. Automated gripper/robot workflows and physical qualification remain open. |
 | DDS lock calibration | Confirmed lockpower, lockgain, lockphase and z0 pass through hardware readback, the App worker and the DDS experiment created by go. DDS rejects 64 dB before XPARSER. The reviewed INOVA firmware accepts 68 dB and the TCP simulator rejects 69 dB before sending a write. The original DDS startup capture compares all four calibration words. |
-| Mercury high/low-band metadata | Compare saved rfband spelling and frequency-derived channel routing. Compare saved dp metadata and completed FID width with an original Mercury archive, and keep compiler-to-legacy checks distinct from same-input regression checks. |
+| Mercury high/low-band metadata | Original Mercury-VX code, RT parameters and tables match with alternate or absent rfband labels on the verified high/low and low/high routes. Frequency and power limits still guard the corresponding analog board. Native compilation and original-bundle replay retain saved dp while using four-byte integer FIDs. Dedicated high/high standby synthesis and a Mercury mode for raw capture replay remain open. |
 | Attribution and scope | Complete the changed-file notices and align the component ledger with verified DD2 sequence and custom C coverage. |
 
 ## Verification history
@@ -706,6 +706,18 @@ has the scope of its recorded configuration.
   all-target/all-feature gate passed 255 tests and 1,204 DDS scenarios.
   Formatting passed and Clippy completed with warnings. Physical
   qualification remains pending.
+
+- Mercury metadata and RF routing review. Six fresh original Mercury-VX
+  compilations match their respective high/low or low/high controller
+  code, RT parameters and tables when rfband is changed or absent.
+  The compiler still checks the calibrated frequencies and power limits.
+  Native and original-bundle acquisition preserve saved dp, including
+  dp=n, while the FID file stores four-byte signed samples. The independent
+  bundle oracle uses original raw record bytes and the simulator returns
+  a sample of -70,000. Fourteen focused Mercury tests passed, including
+  first-generation Mercury cases. The locked macOS all-target/all-feature
+  gate passed 256 tests and 1,204 DDS scenarios. Formatting passed and
+  Clippy completed with warnings. Physical-console qualification is pending.
 
 ## Physical-console qualification
 

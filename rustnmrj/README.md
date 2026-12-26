@@ -782,7 +782,7 @@ the transfer is still in progress. Complete COSY and DQCOSY runs test native
 
 ### Mercury-VX and Mercuryplus
 
-The Mercury-VX / Mercuryplus profile uses the original firmware TCP broker.
+The Mercury-VX / Mercuryplus profile uses the original firmware TCP broker. On the verified 300 MHz analog profile, the saved carrier frequencies select the high and low RF paths. Acquisition stores four-byte integer samples while retaining the original saved `dp` value in `procpar`.
 Set **VNMR installation** to the site directory containing `conpar` and
 **VNMR globals** to the site's `global` file. Use **Test console heartbeat**
 to verify the broker connection. Open a calibrated `s2pul` or absolute-value

@@ -31,6 +31,7 @@ const V1: u16 = 22;
 const V2: u16 = 23;
 const V4: u16 = 25;
 const V10: u16 = 31;
+const SITE_H1_MHZ: f64 = 300.0;
 
 #[derive(Clone, Copy)]
 enum Sequence {
@@ -197,7 +198,7 @@ impl Scan {
             );
         }
         for (name, value) in [
-            ("h1freq", 300.0),
+            ("h1freq", SITE_H1_MHZ),
             ("apinterface", 2.0),
             ("numrfch", 2.0),
             ("fifolpsize", 63.0),
@@ -219,25 +220,38 @@ impl Scan {
                 && globals.text("homdec").or_else(|| system.text("homdec")) == Some("y"),
             "Mercury native PSG requires the validated Mercury analog attenuators and single receiver"
         );
-        for (name, value) in [
-            ("dmm", "c"),
-            ("dp", "y"),
-            ("cp", "y"),
-            ("il", "n"),
-            ("homo", "n"),
-        ] {
+        for (name, value) in [("dmm", "c"), ("cp", "y"), ("il", "n"), ("homo", "n")] {
             ensure!(
                 params.text(name) == Some(value),
                 "Mercury native PSG needs {name}='{value}'"
             );
         }
-        let observe_low = match (params.text("tn"), params.text("dn"), params.text("rfband")) {
-            (Some("H1"), Some("H1" | "C13"), Some("hh")) => false,
-            (Some("C13"), Some("H1"), Some("lh")) => true,
-            _ => {
-                anyhow::bail!("Mercury PSG requires H1 observe or C13 observe with H1 in standby")
-            }
+        ensure!(
+            matches!(params.text("dp"), Some("y" | "n")),
+            "Mercury native PSG requires a saved dp flag"
+        );
+        let observe = bounded(params, "sfrq", 73.0, 303.0)?;
+        let standby = bounded(params, "dfrq", 73.0, 303.0)?;
+        // kpsg/meat.c selects the RF path by the frequency relative to
+        // xltype. The saved rfband letters do not select an analog board.
+        let observe_low = (2.0 * observe).trunc() < SITE_H1_MHZ;
+        let standby_low = (2.0 * standby).trunc() < SITE_H1_MHZ;
+        let high = |frequency| (297.0..=303.0).contains(&frequency);
+        let low = |frequency| (73.0..=78.0).contains(&frequency);
+        let calibrated_route = match (
+            observe_low,
+            standby_low,
+            params.text("tn"),
+            params.text("dn"),
+        ) {
+            (false, true, Some("H1"), Some("H1" | "C13")) => high(observe) && low(standby),
+            (true, false, Some("C13"), Some("H1")) => low(observe) && high(standby),
+            _ => false,
         };
+        ensure!(
+            calibrated_route,
+            "Mercury PSG requires calibrated high/low H1 observe or low/high C13 observe with H1 in standby"
+        );
         for name in ["dm", "hs", "alock", "wshim", "load"] {
             ensure!(
                 params
@@ -365,16 +379,8 @@ impl Scan {
             lock_power: integer(globals, "lockpower", 0, 48)? as u16,
             lock_gain: integer(globals, "lockgain", 0, 39)? as u16,
             z0: bounded(globals, "z0", i16::MIN as f64, i16::MAX as f64)?.round() as i16,
-            observe: if observe_low {
-                bounded(params, "sfrq", 73.0, 78.0)?
-            } else {
-                bounded(params, "sfrq", 297.0, 303.0)?
-            },
-            standby: if observe_low {
-                bounded(params, "dfrq", 297.0, 303.0)?
-            } else {
-                bounded(params, "dfrq", 73.0, 78.0)?
-            },
+            observe,
+            standby,
             observe_low,
             observe_power,
             standby_power,

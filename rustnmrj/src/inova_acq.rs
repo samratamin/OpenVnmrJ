@@ -295,6 +295,14 @@ struct Program {
 }
 
 impl Program {
+    fn acquisition_layout(console: ConsoleFamily, params: &Parameters) -> Result<upload::Layout> {
+        if console == ConsoleFamily::Mercury {
+            upload::Layout::from_mercury_parameters(params)
+        } else {
+            upload::Layout::from_parameters(params)
+        }
+    }
+
     fn from_experiment<'a>(
         console: ConsoleFamily,
         procpar: &Path,
@@ -303,7 +311,7 @@ impl Program {
         mut edits: BTreeMap<String, f64>,
         flags: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self> {
-        let parameters = acquisition_precision(read_asset(procpar, 8 * 1024 * 1024)?, console)?;
+        let parameters = read_asset(procpar, 8 * 1024 * 1024)?;
         let saved = Parameters::load_bytes(&parameters)?;
         if (edits.contains_key("np") || edits.contains_key("sw")) && saved.number("at").is_some() {
             let points = edits
@@ -333,7 +341,7 @@ impl Program {
         crate::psg::update_sized_parameters(&params, &mut dimensions)?;
         let parameters = apply_numeric_overrides(parameters, &dimensions)?;
         let params = Parameters::load_bytes(&parameters)?;
-        let layout = upload::Layout::from_parameters(&params)?;
+        let layout = Self::acquisition_layout(console, &params)?;
         let pulse = if console == ConsoleFamily::Mercury {
             crate::psg::compile_mercury(&params, runtime, globals, &calibration)?
         } else {
@@ -371,12 +379,9 @@ impl Program {
             }
         }
         let code = selected.context("The PSG bundle has no .Code file")?;
-        let parameters = acquisition_precision(
-            read_asset(&folder.join("procpar"), 8 * 1024 * 1024)?,
-            console,
-        )?;
+        let parameters = read_asset(&folder.join("procpar"), 8 * 1024 * 1024)?;
         let params = Parameters::load_bytes(&parameters)?;
-        let layout = upload::Layout::from_parameters(&params)?;
+        let layout = Self::acquisition_layout(console, &params)?;
         // With a single receiver and no interleaving/resume, C PSG generates
         // one code block per acquisition cycle.
         let cycles = params
@@ -1240,18 +1245,6 @@ impl Download {
             .output
             .write_all(&payload)
             .context("Send INOVA terminal A-code block")
-    }
-}
-
-fn acquisition_precision(parameters: Vec<u8>, console: ConsoleFamily) -> Result<Vec<u8>> {
-    // KPSG sets DataPtSize and the firmware precision word to four bytes
-    // even when a parameter set saved on another console has dp='n'.
-    if console == ConsoleFamily::Mercury
-        && Parameters::load_bytes(&parameters)?.text("dp") == Some("n")
-    {
-        apply_scalar_overrides(parameters, &BTreeMap::new(), Some(("dp", "y")))
-    } else {
-        Ok(parameters)
     }
 }
 
@@ -2434,15 +2427,109 @@ mod tests {
 
     #[test]
     fn mercury_vx_acquires_from_original_kpsg_bundle() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury/s2pul.par");
-        assert!(Program::open_for(&fixture, ConsoleFamily::Inova).is_err());
-        let program = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
-        let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
-        let (_destination, dataset) = acquire_reference(program, expected, false);
-        let dataset = dataset.unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury");
+        for (name, code_bytes) in [("s2pul.par", 1690), ("native/carbon-precision.par", 1516)] {
+            let fixture = root.join(name);
+            assert!(Program::open_for(&fixture, ConsoleFamily::Inova).is_err());
+            let program = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+            let procpar = fs::read(fixture.join("procpar")).unwrap();
+            let code = fs::read(fixture.join("run.Code")).unwrap();
+            let tables = fs::read(fixture.join("run.Tables")).unwrap();
+            let rtpars = fs::read(fixture.join("run.RTpars")).unwrap();
+            assert_eq!(rtpars[172..176], 4_u32.to_be_bytes());
+            assert_eq!(tables.len(), 116);
+            // These original fixtures are uncompressed, with the 8-byte
+            // .Code record header and two 52-byte tables at offsets 12 and 64.
+            let expected = Program {
+                console: ConsoleFamily::Mercury,
+                procpar: procpar.clone(),
+                layout: upload::Layout::from_mercury_parameters(
+                    &Parameters::load_bytes(&procpar).unwrap(),
+                )
+                .unwrap(),
+                acodes: vec![code[8..8 + code_bytes].to_vec()],
+                rtpars,
+                tables: vec![tables[12..64].to_vec(), tables[64..116].to_vec()],
+                waveform: None,
+                buffer_size: code_bytes,
+            };
+            let (_destination, dataset) = acquire_reference(program, expected, false);
+            let dataset = dataset.unwrap();
+            assert_eq!(dataset.parameter_bytes.as_deref(), Some(procpar.as_slice()));
+            check_mercury_samples(&dataset);
+        }
+    }
+
+    fn check_mercury_samples(dataset: &Dataset) {
         assert_eq!(dataset.header.trace_count(), 1);
-        assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
+        let samples = &dataset.trace(0).unwrap().points;
+        assert_eq!((samples[0].re, samples[0].im), (42.0, -70_000.0));
+        let bytes = fs::read(&dataset.data_path).unwrap();
+        assert_eq!(bytes[12..16], 4_u32.to_be_bytes());
+        assert_eq!(bytes[26..28], 0x0045_u16.to_be_bytes());
+        assert_eq!(bytes[64..68], (-70_000_i32).to_be_bytes());
+    }
+
+    #[test]
+    fn mercury_band_routing_uses_saved_frequencies() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury/native");
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("procpar");
+        for (fixture, bands) in [
+            ("base.par", [Some("hl"), Some("hc"), None]),
+            ("carbon-direct.par", [Some("hh"), Some("hl"), None]),
+        ] {
+            let original = Program::open_for(&root.join(fixture), ConsoleFamily::Mercury).unwrap();
+            for band in bands {
+                let bytes = if let Some(band) = band {
+                    apply_scalar_overrides(
+                        original.procpar.clone(),
+                        &BTreeMap::new(),
+                        Some(("rfband", band)),
+                    )
+                    .unwrap()
+                } else {
+                    crate::fid::overlay_archive_records(&[], &original.procpar, |name, _| {
+                        name != "rfband"
+                    })
+                    .unwrap()
+                };
+                fs::write(&input, bytes).unwrap();
+                let compiled = Program::from_experiment(
+                    ConsoleFamily::Mercury,
+                    &input,
+                    &root,
+                    &root.join("global"),
+                    BTreeMap::new(),
+                    [],
+                )
+                .unwrap();
+                assert_eq!(compiled.acodes, original.acodes, "{fixture} {band:?}");
+                assert_eq!(compiled.rtpars, original.rtpars, "{fixture} {band:?}");
+                assert_eq!(compiled.tables, original.tables, "{fixture} {band:?}");
+                assert_eq!(
+                    Parameters::load_bytes(&compiled.procpar)
+                        .unwrap()
+                        .text("rfband"),
+                    band
+                );
+            }
+        }
+        let unsupported = root.join("base.par/procpar");
+        let error = Program::from_experiment(
+            ConsoleFamily::Mercury,
+            &unsupported,
+            &root,
+            &root.join("global"),
+            BTreeMap::from([("dfrq".into(), 299.95)]),
+            [],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{error:#}").contains("requires calibrated high/low"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -2470,6 +2557,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{name}: {error:#}"));
             let expected = Program::open_for(&fixture, ConsoleFamily::Mercury).unwrap();
+            let original_params = Parameters::load_bytes(&expected.procpar).unwrap();
             let received = &program.acodes[0];
             let original = &expected.acodes[0];
             assert_eq!(program.rtpars, expected.rtpars, "{name} RTparams");
@@ -2486,9 +2574,12 @@ mod tests {
             assert_eq!(received.len(), original.len(), "{name} A-code length");
             let (_destination, dataset) = acquire_reference(program, expected, false);
             let dataset = dataset.unwrap();
-            assert_eq!(dataset.header.trace_count(), 1);
-            assert_eq!(dataset.trace(0).unwrap().points[0].re, 42.0);
-            assert_eq!(dataset.params.text("dp"), Some("y"));
+            check_mercury_samples(&dataset);
+            assert_eq!(
+                dataset.params.text("dp"),
+                original_params.text("dp"),
+                "{name}"
+            );
         }
         let fixture = root.join("fixed-gain.par");
         let program = Program::from_experiment(
@@ -2665,6 +2756,9 @@ mod tests {
             let samples = expected.layout.samples();
             let bytes = samples * 4;
             let mut data = vec![0; bytes as usize];
+            if expected.console == ConsoleFamily::Mercury {
+                data[4..8].copy_from_slice(&(-70_000_i32).to_be_bytes());
+            }
             let to_send = if abort { usize::from(count > 1) } else { count };
             if expected.console == ConsoleFamily::Mercury && !abort {
                 send_end_status(
