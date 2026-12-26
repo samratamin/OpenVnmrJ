@@ -4,8 +4,8 @@
 
 // Stock solidspack direct excitation, echo and contact with NVPSG decoupling.
 use super::{
-    DURATION, Fifo, NEXTSCANDDR, PHASE_OPH, PHASE_ZERO, Record, TIMER_LIMIT, delay_ticks, dload,
-    opcode,
+    ConsoleId, DURATION, Fifo, NEXTSCANDDR, PHASE_OPH, PHASE_ZERO, Record, TIMER_LIMIT,
+    console_delay_ticks, delay_ticks, dload, opcode,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -767,7 +767,7 @@ impl IndirectAssets {
 }
 
 impl Onepul {
-    pub fn read(params: &Parameters) -> Result<Self> {
+    pub fn read(params: &Parameters, console_id: ConsoleId) -> Result<Self> {
         let sweeps = params
             .text("seqfil")
             .filter(|name| is_quadrupolar(name))
@@ -782,6 +782,7 @@ impl Onepul {
                 sweeps,
                 ..IndirectAssets::default()
             },
+            console_id,
         )
     }
 
@@ -792,6 +793,7 @@ impl Onepul {
         increment: u32,
         quadrature: bool,
         assets: IndirectAssets,
+        console_id: ConsoleId,
     ) -> Result<Self> {
         Self::read_for_scan(
             params,
@@ -799,17 +801,26 @@ impl Onepul {
             None,
             None,
             assets,
+            console_id,
         )
     }
 
-    pub fn read_relaxation(params: &Parameters, delay: f64) -> Result<Self> {
-        Self::read_for_scan(params, None, Some(delay), None, IndirectAssets::default())
+    pub fn read_relaxation(params: &Parameters, delay: f64, console_id: ConsoleId) -> Result<Self> {
+        Self::read_for_scan(
+            params,
+            None,
+            Some(delay),
+            None,
+            IndirectAssets::default(),
+            console_id,
+        )
     }
 
     pub fn read_rad(
         params: &Parameters,
         element: super::indirect_volume::VolumeElement,
         programs: Option<Arc<VolumePrograms>>,
+        console_id: ConsoleId,
     ) -> Result<Self> {
         Self::read_for_scan(
             params,
@@ -817,6 +828,7 @@ impl Onepul {
             None,
             Some((element, programs)),
             IndirectAssets::default(),
+            console_id,
         )
     }
 
@@ -829,6 +841,7 @@ impl Onepul {
             Option<Arc<VolumePrograms>>,
         )>,
         assets: IndirectAssets,
+        console_id: ConsoleId,
     ) -> Result<Self> {
         let IndirectAssets {
             fslg,
@@ -935,13 +948,13 @@ impl Onepul {
         let redor2 = matches!(sequence, Some("redor2onepul" | "redor2tancp"))
             .then(|| redor2::Symmetric::read(params))
             .transpose()?;
-        let diagnostic = diagnostics::Diagnostic::read(params)?;
+        let diagnostic = diagnostics::Diagnostic::read(params, console_id)?;
         let tuning = sequence
             .filter(|name| TUNING_NAMES.contains(name))
             .map(|_| tuning::Tuning::read(params))
             .transpose()?;
         let codex = (sequence == Some("codex1d"))
-            .then(|| codex::Codex::read(params, relaxation))
+            .then(|| codex::Codex::read(params, relaxation, console_id))
             .transpose()?;
         let gradient_name = sequence.filter(|name| is_gradient_experiment(name));
         let transfer_name = sequence.filter(|name| transfers::NAMES.contains(name));
@@ -1819,7 +1832,7 @@ impl Onepul {
         }
         check_duty(tx, off)?;
         Ok(Self {
-            d1: delay_ticks(d1),
+            d1: console_delay_ticks(d1, console_id),
             observe_power,
             observe_width: delay_ticks(observe_width),
             decoupling,
@@ -1834,8 +1847,8 @@ impl Onepul {
             redor,
             redor2,
             spin,
-            receiver_delay: delay_ticks(receiver_delay),
-            acquisition_delay: delay_ticks(acquisition_delay),
+            receiver_delay: console_delay_ticks(receiver_delay, console_id),
+            acquisition_delay: console_delay_ticks(acquisition_delay, console_id),
             acquisition: delay_ticks(acquisition),
             scans: bounded("nt", 1.0, 32_767.0)? as u32,
             echo,

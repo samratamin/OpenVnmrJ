@@ -18,6 +18,11 @@ use super::{
 
 mod wasm;
 
+#[cfg(test)]
+pub(crate) fn compiler_available() -> bool {
+    wasm::Compiler::find().is_ok()
+}
+
 const MAX_SOURCE: u64 = 64 * 1024;
 
 pub(crate) struct Program(Source);

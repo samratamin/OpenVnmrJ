@@ -3,8 +3,8 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use super::{
-    AcquisitionDecoupling, Contact, Fifo, Onepul, Record, TICKS_2US, binary_table, cpm::Cpm,
-    delay_ticks, observe_phase, qmas, table, transfers,
+    AcquisitionDecoupling, ConsoleId, Contact, Fifo, Onepul, Record, TICKS_2US, binary_table,
+    cpm::Cpm, delay_ticks, observe_phase, qmas, table, transfers,
 };
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
@@ -51,8 +51,12 @@ pub(super) struct Codex {
 }
 
 impl Codex {
-    pub(super) fn read(params: &Parameters, exchange: Option<f64>) -> Result<Self> {
-        super::super::ensure_external_gate_profile(params)?;
+    pub(super) fn read(
+        params: &Parameters,
+        exchange: Option<f64>,
+        console_id: ConsoleId,
+    ) -> Result<Self> {
+        super::super::ensure_external_gate_profile(console_id)?;
         let number = |name: &str, min, max| {
             let value = params
                 .number(name)

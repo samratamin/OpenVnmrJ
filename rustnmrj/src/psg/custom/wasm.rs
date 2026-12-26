@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 use super::{Event, validate_time};
 #[path = "pbox.rs"]
 mod pbox;
@@ -44,13 +48,13 @@ const PHASE_VARS: std::ops::RangeInclusive<i32> = 30..=71;
 
 pub(super) struct Program(Module);
 
-struct Compiler {
+pub(super) struct Compiler {
     path: PathBuf,
     zig: bool,
 }
 
 impl Compiler {
-    fn find() -> Result<Self> {
+    pub(super) fn find() -> Result<Self> {
         if let Some(path) = std::env::var_os("RUSTNMRJ_PSG_CC") {
             let path = PathBuf::from(path);
             ensure!(
@@ -2321,7 +2325,7 @@ mod tests {
 
     #[test]
     fn stops_c_psg_that_never_returns() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if Compiler::find().is_err() {
             return;
         }
         let work = tempfile::tempdir().unwrap();

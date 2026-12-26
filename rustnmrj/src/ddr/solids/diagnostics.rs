@@ -5,7 +5,7 @@
 // Stock phase and MAS synchronization diagnostics from D. Rice's Solidspack.
 use super::super::CLOCK;
 use super::{CTSS, Onepul, TASSIGN, TICKS_2US, binary_table, observe_phase, table};
-use super::{Fifo, PHASE_OPH, PHASE_ZERO};
+use super::{ConsoleId, Fifo, PHASE_OPH, PHASE_ZERO};
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
 
@@ -25,7 +25,7 @@ pub(super) enum Diagnostic {
 }
 
 impl Diagnostic {
-    pub(super) fn read(params: &Parameters) -> Result<Option<Self>> {
+    pub(super) fn read(params: &Parameters, console_id: ConsoleId) -> Result<Option<Self>> {
         match params.text("seqfil") {
             Some("spsmall") => {
                 let degrees = params.number("phfX90").context("Missing spsmall phfX90")?;
@@ -34,7 +34,7 @@ impl Diagnostic {
                 Ok(Some(Self::SmallAngle((units + 0.1) as u32)))
             }
             Some("rotorsynctest") => {
-                super::super::ensure_external_gate_profile(params)?;
+                super::super::ensure_external_gate_profile(console_id)?;
                 Ok(Some(Self::RotorSync {
                     periods: bounded(params, "periods", 1.0, 32767.0)?.round() as u32,
                     external: bounded(params, "xperiods", 0.0, 32767.0)?.round() as u32,

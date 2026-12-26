@@ -292,15 +292,15 @@ impl Program {
             "The Rust 400-MR compiler requires a six-controller s2pul calibration with one float FID, no prep pulse, and no decoupling"
         );
         verify_parameters(&calibrated_params, &params, &sequence)?;
-        let calibrated = Scan::from_parameters(&calibrated_params)?;
-        let scan = Scan::from_parameters(&params)?;
+        let calibrated = Scan::from_parameters(&calibrated_params, ConsoleId::Mr)?;
+        let scan = Scan::from_parameters(&params, ConsoleId::Mr)?;
         ensure!(
             (4..TIMER_LIMIT).contains(&calibrated.d1),
             "Use a 400-MR s2pul calibration with a single FIFO delay word for d1"
         );
         let mut patterns = Patterns::default();
         let elements = sequence
-            .elements(&params, scan, runtime, &mut patterns, 2)?
+            .elements(&params, scan, runtime, &mut patterns, 2, ConsoleId::Mr)?
             .elements;
         sequence.verify_legacy_timing(&elements)?;
         let mut code_bytes = 0;
@@ -499,7 +499,7 @@ struct Scan {
 }
 
 impl Scan {
-    fn from_parameters(params: &Parameters) -> Result<Self> {
+    fn from_parameters(params: &Parameters, console_id: ConsoleId) -> Result<Self> {
         let value = |name| {
             params
                 .number(name)
@@ -511,7 +511,7 @@ impl Scan {
                 (0.0..=600.0).contains(&seconds),
                 "400-MR {name} must be between 0 and 600 seconds"
             );
-            Ok(delay_ticks(seconds))
+            Ok(console_delay_ticks(seconds, console_id))
         };
         let pulse = |name, optional| {
             ensure!(params.is_active(name), "400-MR {name} must be active");
@@ -828,19 +828,23 @@ fn emit_rf_pulse(
     fifo.pending.extend([0x1000_0000, 0x1800_ffff, post_gate]);
 }
 
-fn ensure_external_gate_profile(params: &Parameters) -> Result<()> {
+fn ensure_external_gate_profile(console_id: ConsoleId) -> Result<()> {
     ensure!(
-        params
-            .number("consoleIdNumber")
-            .is_none_or(|id| matches!(id, 0.0 | 1.0)),
+        !console_id.uses_icat(),
         "400-MR external triggers require the VARDDS controller profile"
     );
     Ok(())
 }
 
 pub(crate) fn delay_ticks(seconds: f64) -> u64 {
+    console_delay_ticks(seconds, ConsoleId::Mr)
+}
+
+fn console_delay_ticks(seconds: f64, console_id: ConsoleId) -> u64 {
+    // Console.cpp selects MinTimeEventTicks by controller subtype.
+    let minimum = if console_id.uses_icat() { 2 } else { 4 };
     let ticks = controller_ticks(seconds);
-    if ticks < 4 { 0 } else { ticks }
+    if ticks < minimum { 0 } else { ticks }
 }
 
 fn controller_ticks(seconds: f64) -> u64 {
@@ -1220,7 +1224,8 @@ mod tests {
             "400mr-onepul-tppm.par",
             "400mr-onepul-spinal.par",
         ];
-        let with_c = std::env::var_os("RUSTNMRJ_PSG_CC")
+        let with_c = crate::psg::custom::compiler_available()
+            .then_some(())
             .into_iter()
             .flat_map(|_| {
                 [
@@ -1365,7 +1370,7 @@ mod tests {
 
     #[test]
     fn custom_vdelay_checks_register_limits() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1405,7 +1410,7 @@ mod tests {
 
     #[test]
     fn custom_contact_rejects_overpower_and_excessive_duty() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1462,7 +1467,7 @@ mod tests {
 
     #[test]
     fn custom_receiver_loops_reject_runtime_counts_unbalanced_gates_and_extra_samples() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1507,7 +1512,7 @@ mod tests {
 
     #[test]
     fn custom_real_time_rf_power_requires_bounded_values_on_every_iteration() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1557,7 +1562,7 @@ mod tests {
 
     #[test]
     fn custom_nested_receiver_loops_reject_variable_counts_and_unbalanced_windows() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1602,7 +1607,7 @@ mod tests {
 
     #[test]
     fn custom_solid_decoupling_rejects_unmatched_gates_and_overpower() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1643,7 +1648,7 @@ mod tests {
 
     #[test]
     fn custom_400mr_receiver_windows_require_safe_gate_transitions() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -1679,7 +1684,7 @@ mod tests {
 
     #[test]
     fn custom_400mr_solids_duty_rejects_before_download() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let error = Program::from_mr_site(
@@ -1933,7 +1938,7 @@ mod tests {
 
     #[test]
     fn rejects_custom_400mr_invalid_loop_and_decoupler_states() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let work = tempfile::tempdir().unwrap();
@@ -1996,7 +2001,7 @@ mod tests {
 
     #[test]
     fn rejects_unbounded_rf_loop_and_invalid_explicit_sampling_before_download() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let work = tempfile::tempdir().unwrap();
@@ -2057,7 +2062,7 @@ mod tests {
 
     #[test]
     fn custom_carrier_changes_require_idle_rf_and_restore_the_saved_offset() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -2106,7 +2111,7 @@ mod tests {
 
     #[test]
     fn custom_offset_delay_rejects_unsafe_hops_before_download() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -2151,7 +2156,7 @@ mod tests {
 
     #[test]
     fn custom_conditionals_reject_incomplete_phase_and_rf_paths() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -2205,7 +2210,7 @@ mod tests {
 
     #[test]
     fn custom_receiver_and_spare_lines_require_safe_rf_transitions() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -2252,7 +2257,7 @@ mod tests {
 
     #[test]
     fn custom_xgate_checks_the_count_and_rf_state() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let site = tempfile::tempdir().unwrap();
@@ -2303,7 +2308,7 @@ mod tests {
 
     #[test]
     fn custom_rotor_wait_checks_the_site_and_rf_state() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         const CASE: &str = "400mr-hostrotor.par";

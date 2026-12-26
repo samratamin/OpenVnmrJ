@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 use super::solids::Onepul;
 // Generate the resident A-code records from the VNMR parameter trees.
 // No compiler executable or previously compiled acquisition runs here.
@@ -298,31 +302,34 @@ impl Program {
             !console_id.uses_icat()
                 || matches!(sequence, Sequence::Custom(_))
                 || matches!(
-                    params.text("seqfil"),
+                    params
+                        .text("seqfil")
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
                     Some(
                         "s2pul"
-                            | "COSY"
+                            | "cosy"
                             | "onepul"
                             | "tancpx"
                             | "exsy2d"
-                            | "gHSQCAD"
+                            | "ghsqcad"
                             | "mqmas3qdfsspltse2d"
                             | "stmas2d"
-                            | "gDQCOSY"
-                            | "NOESY"
-                            | "ROESY"
-                            | "TOCSY"
-                            | "zTOCSY"
-                            | "gHSQC"
-                            | "gHMBC"
-                            | "HMQC"
-                            | "HOMO2DJ"
-                            | "HETERO2DJ"
-                            | "DQCOSY"
-                            | "HSQC"
-                            | "gCOSY"
-                            | "gHMBCAD"
-                            | "gHMQC"
+                            | "gdqcosy"
+                            | "noesy"
+                            | "roesy"
+                            | "tocsy"
+                            | "ztocsy"
+                            | "ghsqc"
+                            | "ghmbc"
+                            | "hmqc"
+                            | "homo2dj"
+                            | "hetero2dj"
+                            | "dqcosy"
+                            | "hsqc"
+                            | "gcosy"
+                            | "ghmbcad"
+                            | "ghmqc"
                             | "hahnecho1d"
                             | "onepuldpth"
                             | "onepultoss"
@@ -446,17 +453,29 @@ impl Program {
                 "This native 400-MR sequence accepts a single unarrayed experiment"
             );
         }
-        let scan = Scan::from_parameters(&params)?;
+        let scan = Scan::from_parameters(&params, console_id)?;
         if startup.is_paired() {
             Self::validate_paired_layout(&params, archive_blocks, scan.nt, 4)?;
         }
         let mut patterns = Patterns::default();
         let transmitters = startup.channels.len();
+        if matches!(sequence, Sequence::Custom(_)) && params.values("consoleIdNumber").is_none() {
+            // go.c creates this CURRENT parameter for PSG and removes it after
+            // the handoff. A saved experiment need not contain it.
+            params.set("consoleIdNumber", (console_id as i16).to_string());
+        }
         let super::sequence::CompiledElements {
             elements,
             mut archive_edits,
             current_edits: mut custom_current,
-        } = sequence.elements(&params, scan, runtime, &mut patterns, transmitters)?;
+        } = sequence.elements(
+            &params,
+            scan,
+            runtime,
+            &mut patterns,
+            transmitters,
+            console_id,
+        )?;
         if transmitters == 3 && matches!(sequence, Sequence::Custom(_)) {
             super::power::check_custom_rf3(
                 &params,

@@ -619,6 +619,21 @@ impl Program {
         Ok(())
     }
 
+    fn verify_console(&self, console_id: ConsoleId) -> Result<()> {
+        ensure!(
+            self.console_id.is_some() || !console_id.uses_icat(),
+            "An iCAT DDS A-code bundle must identify its original console ID in procpar"
+        );
+        ensure!(
+            self.console_id
+                .is_none_or(|expected| expected == console_id),
+            "DDS A-codes target console ID {}, but the firmware reports {}",
+            self.console_id.map_or(-1, |expected| expected as i16),
+            console_id as i16
+        );
+        Ok(())
+    }
+
     fn open(folder: &Path) -> Result<Self> {
         let procpar = read(&folder.join("procpar"), 8 * 1024 * 1024)?;
         let params = Parameters::load_bytes(&procpar)?;
@@ -1736,16 +1751,7 @@ impl Acquisition<'_> {
             monitor.initial_status()?
         };
         let console_id = ready_console(&status, family)?;
-        ensure!(
-            self.program
-                .console_id
-                .is_none_or(|expected| expected == console_id),
-            "DDS A-codes target console ID {}, but the firmware reports {}",
-            self.program
-                .console_id
-                .map_or(-1, |expected| expected as i16),
-            status.console_id
-        );
+        self.program.verify_console(console_id)?;
         monitor.verify_master(master)?;
         (self.observe)(Snapshot::from_ddr(&status));
         let mut transfer = Transfer::open(monitor, self.program)?;
@@ -2540,9 +2546,269 @@ mod tests {
         assert!(matched);
     }
 
+    fn short_delay_reference_site(fixtures: &Path, site: &Path, profile: &str) {
+        fs::create_dir_all(site.join("nuctables")).unwrap();
+        fs::write(
+            site.join("conpar"),
+            fs::read_to_string(fixtures.join("conpar"))
+                .unwrap()
+                .replace("\"400-MR DD2\"", &format!("\"{profile}\"")),
+        )
+        .unwrap();
+        fs::copy(
+            fixtures.join("nuctables/lockfreqtab"),
+            site.join("nuctables/lockfreqtab"),
+        )
+        .unwrap();
+        fs::create_dir_all(site.join("shapelib")).unwrap();
+        for entry in fs::read_dir(fixtures.join("shapelib")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), site.join("shapelib").join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn dds_effective_model_guards_custom_xgate_without_a_saved_console_id() {
+        if !crate::psg::custom::compiler_available() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let root = tempfile::tempdir().unwrap();
+        let source = fixtures.join("400mr-hostxgate.par/procpar");
+        let saved = fs::read(&source).unwrap();
+        assert!(
+            Parameters::load_bytes(&saved)
+                .unwrap()
+                .values("consoleIdNumber")
+                .is_none()
+        );
+        let mut stale = saved.clone();
+        stale.extend_from_slice(b"\nconsoleIdNumber 1 1 32767 0 0 2 1 0 1 64\n1 1\n0\n");
+        let stale_file = root.path().join("stale-procpar");
+        fs::write(&stale_file, stale).unwrap();
+        let globals = fixtures.join("global");
+        let vardds = Program::from_mr_site(&source, &fixtures, &globals, &BTreeMap::new(), None)
+            .expect("the original hostxgate compiles on VARDDS without a saved console ID");
+        assert!(vardds.controllers["master1"].iter().any(|record| {
+            record
+                .bytes
+                .chunks_exact(4)
+                .any(|word| word == 0xacd0_0033_u32.to_be_bytes())
+        }));
+        let bundle = Program::open(source.parent().unwrap()).unwrap();
+        assert!(bundle.console_id.is_none());
+        bundle.verify_console(ConsoleId::Mr).unwrap();
+
+        for (id, profile) in [
+            (ConsoleId::Dd2, "VNMRS DD2"),
+            (ConsoleId::MrDd2, "400-MR DD2"),
+        ] {
+            let site = root.path().join(profile);
+            short_delay_reference_site(&fixtures, &site, profile);
+            fs::create_dir(site.join("psglib")).unwrap();
+            let custom = site.join("psglib/hostxgate.c");
+            fs::copy(fixtures.join("psglib/hostxgate.c"), &custom).unwrap();
+            for procpar in [&source, &stale_file] {
+                let error = Program::from_dds_site(
+                    procpar,
+                    &site,
+                    &globals,
+                    &BTreeMap::new(),
+                    None,
+                    id,
+                    &BTreeMap::new(),
+                )
+                .err()
+                .expect("unverified iCAT xgate must fail before controller records are produced");
+                assert!(
+                    format!("{error:#}").contains("external triggers require the VARDDS"),
+                    "{error:#}"
+                );
+            }
+            let error = bundle.verify_console(id).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must identify its original console ID")
+            );
+
+            fs::write(
+                custom,
+                format!(
+                    "#include <standard.h>\nvoid pulsesequence(void) {{\n\
+                     status(A); delay(d1);\n\
+                     if (getval(\"consoleIdNumber\") == {}) delay(30e-9);\n\
+                     rgpulse(pw,oph,rof1,rof2); status(C); }}\n",
+                    id as i16
+                ),
+            )
+            .unwrap();
+            let effective = Program::from_dds_site(
+                &source,
+                &site,
+                &globals,
+                &BTreeMap::new(),
+                None,
+                id,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(effective.controllers["master1"].iter().any(|record| {
+                record
+                    .bytes
+                    .chunks_exact(4)
+                    .any(|word| word == 0x8400_0002_u32.to_be_bytes())
+            }));
+            assert!(
+                Parameters::load_bytes(&effective.procpar)
+                    .unwrap()
+                    .values("consoleIdNumber")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn dds_icat_accepts_the_saved_lowercase_sequence_aliases() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        short_delay_reference_site(&fixtures, &site, "VNMRS DD2");
+        let globals = fixtures.join("global");
+        for (fixture, alias) in [("dd2-dqcosy.par", "dqcosy"), ("dd2-hsqc.par", "hsqc")] {
+            let source = fixtures.join(fixture).join("procpar");
+            let experiment = root.path().join("procpar");
+            let renamed = crate::fid::apply_scalar_overrides(
+                fs::read(&source).unwrap(),
+                &BTreeMap::new(),
+                Some(("seqfil", alias)),
+            )
+            .unwrap();
+            fs::write(&experiment, renamed).unwrap();
+            let canonical = Program::from_dds_site(
+                &source,
+                &site,
+                &globals,
+                &BTreeMap::new(),
+                None,
+                ConsoleId::Dd2,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let renamed = Program::from_dds_site(
+                &experiment,
+                &site,
+                &globals,
+                &BTreeMap::new(),
+                None,
+                ConsoleId::Dd2,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            for (node, records) in &canonical.controllers {
+                assert_eq!(
+                    records.len(),
+                    renamed.controllers[node].len(),
+                    "{fixture} {node}"
+                );
+                for (original, alias) in records.iter().zip(&renamed.controllers[node]) {
+                    assert_eq!(original.bytes, alias.bytes, "{fixture} {node}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dds_short_delays_match_original_controller_records() {
+        if !crate::psg::custom::compiler_available() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let root = tempfile::tempdir().unwrap();
+        for (id, profile, fixture, durations) in [
+            (
+                ConsoleId::Mr,
+                "400-MR",
+                "400mr-hostshortdelay.par",
+                &[4][..],
+            ),
+            (
+                ConsoleId::Dd2,
+                "VNMRS DD2",
+                "dd2-hostshortdelay.par",
+                &[2, 3, 4],
+            ),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hostshortdelay.par",
+                &[2, 3, 4],
+            ),
+        ] {
+            let site = root.path().join(profile);
+            short_delay_reference_site(&fixtures, &site, profile);
+            fs::create_dir(site.join("psglib")).unwrap();
+            fs::copy(
+                fixtures.join("psglib/hostshortdelay.c"),
+                site.join("psglib/hostshortdelay.c"),
+            )
+            .unwrap();
+            let directory = fixtures.join(fixture);
+            let original = Program::open(&directory).unwrap();
+            let compiled = Program::from_dds_site(
+                &directory.join("procpar"),
+                &site,
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+                id,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+            for (node, records) in &original.controllers {
+                assert_eq!(
+                    records.len(),
+                    compiled.controllers[node].len(),
+                    "{fixture} {node}"
+                );
+                for (original, compiled) in records.iter().zip(&compiled.controllers[node]) {
+                    let first_difference = original
+                        .bytes
+                        .iter()
+                        .zip(&compiled.bytes)
+                        .position(|(expected, actual)| expected != actual);
+                    assert!(
+                        original.bytes == compiled.bytes,
+                        "{fixture} {node} record {}:{} byte {first_difference:?}, original size {}, compiled size {}",
+                        original.kind,
+                        original.number,
+                        original.bytes.len(),
+                        compiled.bytes.len()
+                    );
+                }
+            }
+            let master = fs::read(directory.join("run.ps.master1")).unwrap();
+            let pulse_delay_header = 0x8662_5a00_u32;
+            let sequence = std::iter::once(pulse_delay_header)
+                .chain(durations.iter().map(|ticks| 0x8400_0000 | ticks))
+                .chain([0x8400_0870])
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>();
+            assert!(
+                master
+                    .windows(sequence.len())
+                    .any(|window| window == sequence),
+                "{fixture}"
+            );
+        }
+    }
+
     #[test]
     fn pbox_isarry_matches_original_array_token_boundaries() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2554,7 +2820,7 @@ mod tests {
 
     #[test]
     fn forced_real_time_registers_and_legacy_pulse_names_match_nvpsg() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2679,7 +2945,7 @@ mod tests {
 
     #[test]
     fn receiver_phase_and_step_match_original_implicit_and_explicit_acquisition() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2721,7 +2987,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_hard_gate_and_phase_match_original_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2738,7 +3004,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_shapes_fine_phase_and_carrier_match_original_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2755,7 +3021,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_fixed_hardware_loops_match_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2768,7 +3034,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_runtime_loop_counts_match_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2848,7 +3114,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_runtime_loops_reject_zero_and_later_mutations() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2887,7 +3153,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_loops_require_positive_fixed_counts_and_check_array_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -2971,7 +3237,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_explicit_receiver_window_matches_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3037,7 +3303,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_explicit_acquisition_rejects_unsafe_windows_and_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3092,7 +3358,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_states_explicit_2d_matches_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         for case in ["phase", "unequal", "half-tick"] {
@@ -3103,7 +3369,7 @@ mod tests {
 
     #[test]
     fn custom_psg_keeps_c_static_state_for_one_experiment() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         for fixture in ["phase", "unequal", "phase"] {
@@ -3115,7 +3381,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_solid_dseq_matches_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         for case in ["idle", "tppm", "spinal", "tppm-shaped", "spinal-preset"] {
@@ -3126,7 +3392,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_solid_dseq_rejects_overpower_and_unclosed_program() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3170,7 +3436,7 @@ mod tests {
 
     #[test]
     fn original_onepuldec2_c_compiles_and_preserves_channel_metadata() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3208,7 +3474,7 @@ mod tests {
 
     #[test]
     fn native_psg_labels_distinguish_current_and_the_groupcopy_archive() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3251,7 +3517,7 @@ mod tests {
 
     #[test]
     fn custom_psg_archive_command_cannot_edit_rf_values_or_protected_labels() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3288,7 +3554,7 @@ mod tests {
 
     #[test]
     fn unchanged_decorcptan2d_c_matches_original_states_and_archive_timing() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3437,7 +3703,7 @@ mod tests {
 
     #[test]
     fn custom_yx_contact_rejects_unowned_rf_and_arbitrary_numeric_edits() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3479,7 +3745,7 @@ mod tests {
 
     #[test]
     fn unchanged_tancpxdec2_c_matches_original_rf3_cp_and_readout() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         for case in ["constant", "spinal", "programmed"] {
@@ -3490,7 +3756,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_status_c_matches_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3506,7 +3772,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_status_c_checks_saved_mode_and_full_receiver_window_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3547,7 +3813,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_programmable_decoupling_matches_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3563,7 +3829,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_programmable_decoupling_checks_stop_state_and_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3623,7 +3889,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_simultaneous_shapes_match_original_controller_records() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3639,7 +3905,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_hard_triplet_timing_and_phase_match_original() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3663,7 +3929,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_hard_triplet_validates_gates_width_and_channel_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3710,7 +3976,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_triplet_inactive_and_hard_fallback_match_original() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3727,7 +3993,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_simultaneous_shapes_check_idle_gates_and_per_channel_heat() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3777,7 +4043,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_shaped_pulse_rejects_missing_waveforms_and_unrestored_carriers() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -3818,7 +4084,7 @@ mod tests {
 
     #[test]
     fn custom_rf3_rejects_unclosed_gates_and_uses_emitted_relaxation() {
-        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+        if !crate::psg::custom::compiler_available() {
             return;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
@@ -5059,7 +5325,8 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             (0, ConsoleFamily::Mr, false, "400mr-onepul-tppm.par"),
             (0, ConsoleFamily::Mr, false, "400mr-onepul-spinal.par"),
         ];
-        let with_c = std::env::var_os("RUSTNMRJ_PSG_CC")
+        let with_c = crate::psg::custom::compiler_available()
+            .then_some(())
             .into_iter()
             .flat_map(|_| {
                 [
@@ -5442,6 +5709,14 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                 1,
             ),
             (ConsoleId::MrDd2, "400-MR DD2", "400mr-dd2-twopul.par", 3),
+            (ConsoleId::Mr, "400-MR", "400mr-hostshortdelay.par", 1),
+            (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostshortdelay.par", 1),
+            (
+                ConsoleId::MrDd2,
+                "400-MR DD2",
+                "400mr-dd2-hostshortdelay.par",
+                1,
+            ),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hosthwloop.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostnestedacq.par", 1),
             (ConsoleId::Dd2, "VNMRS DD2", "dd2-hostvartxpower.par", 1),
@@ -5473,7 +5748,7 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                 1,
             ),
         ];
-        let has_compiler = std::env::var_os("RUSTNMRJ_PSG_CC").is_some();
+        let has_compiler = crate::psg::custom::compiler_available();
         let native_profiles = profiles
             .iter()
             .filter(|(_, _, fixture, _)| has_compiler || !fixture.contains("-host"))
@@ -5497,6 +5772,7 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             (index, count)
         });
         let mut tested = 0;
+        let mut icat_host_cases = 0;
         for (ordinal, (domain, family, abort, fixture_name)) in fixtures
             .into_iter()
             .chain(native_profiles)
@@ -5510,6 +5786,13 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                 continue;
             }
             tested += 1;
+            if fixture_name.contains("-host")
+                && profiles
+                    .iter()
+                    .any(|(id, _, fixture, _)| id.uses_icat() && *fixture == fixture_name)
+            {
+                icat_host_cases += 1;
+            }
             let dual = fixture_name.starts_with("400mr-dual-");
             let bad_key = fixture_name == "400mr-dual-onepulxyr-bad-key.par";
             let solid_elements = SOLIDS_FIXTURES
@@ -6977,6 +7260,19 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             }
         }
         assert!(tested > 0, "No DDS simulator case matched {selection:?}");
+        if has_compiler && selection.is_none() && shard.is_none() {
+            let expected = profiles
+                .iter()
+                .filter(|(id, _, fixture, _)| id.uses_icat() && fixture.contains("-host"))
+                .count()
+                * 2;
+            assert!(
+                icat_host_cases > 0,
+                "No iCAT custom C PSG simulator case executed"
+            );
+            assert_eq!(icat_host_cases, expected);
+        }
+        eprintln!("iCAT custom C PSG simulator cases executed: {icat_host_cases}");
     }
 
     #[test]

@@ -47,7 +47,7 @@ has the scope of its recorded configuration.
 | Review item | Evidence required |
 | --- | --- |
 | TCP warning uploads | Upload warnings can continue beyond the diagnostic budget. Verified with 1,030 successful warning-bearing FIDs, replay rejection on hard stop and truncated input with warnings included, and a split fault after a final-FID warning burst. Actual abort and stop acknowledgement retain their firmware deadlines. Legacy WERR/WEXP/WSU routing and broader replay end-status cases remain in the TCP and MAGICAL rows. |
-| DDS effective console profile | Guard iCAT external triggering using the connected console ID when procpar has no ID or a stale one. Compare 30 and 40 ns delays with original DD2 and VARDDS records. Exercise saved lowercase sequence aliases and custom C simulator cases with compiler auto-discovery. |
+| DDS effective console profile | The effective console ID guards unsupported iCAT external triggering and ID-less bundle replay. Custom C sees the live ID for compilation without adding it to the archive. Original controller records compare the 30 and 40 ns plain custom delays for VARDDS and both iCAT profiles. Lowercase aliases and compiler auto-discovery are exercised. Compare remaining short-delay branches in stock 2D and solids sequences, including COSY, gCOSY, EXSY and twopul, and short delays inside hardware loops and ADC or offset tails. |
 | Legacy sample handling | Compare signed sample location, detection bit and eject read return against legacy readhw. Require a configured manual sample site before motion, reject autosamplers before XPARSER and test the ten-second DDS insertion, nowait and timeout. |
 | DDS lock calibration | Exercise confirmed lockpower, lockgain, lockphase and z0 through the hardware worker and acquisition compiler, including the DDS 63 dB limit. Compare the separate INOVA console range with its firmware. |
 | Mercury high/low-band metadata | Compare saved rfband spelling and frequency-derived channel routing. Compare saved dp metadata and completed FID width with an original Mercury archive, and keep compiler-to-legacy checks distinct from same-input regression checks. |
@@ -668,6 +668,20 @@ has the scope of its recorded configuration.
   passed. The locked macOS all-target/all-feature gate passed 247 tests and
   1,198 DDS simulator scenarios. Formatting passed and Clippy completed
   with warnings. Physical qualification remains pending.
+
+- DDS effective console review. A saved custom xgate experiment with an
+  absent or stale ID fails before iCAT controller records are generated.
+  ID-less replay is rejected on iCAT before transfer. Custom PSG can read
+  the effective ID without adding the transient field to the archive.
+  Three original NVPSG captures compare complete controller records for
+  VARDDS, DD2 and 400-MR DD2. The original DD2 records keep 30 and 40 ns
+  as two and three ticks, and VARDDS omits both delays. Lowercase DQCOSY
+  and HSQC produce the same records as the canonical names. Eight
+  focused completion and abort cases ran with compiler auto-discovery
+  and RUSTNMRJ_PSG_CC unset. The locked macOS all-target/all-feature
+  gate passed 250 tests and 1,204 DDS scenarios, including 24 iCAT custom
+  C scenarios. Formatting passed and Clippy completed with warnings.
+  Other stock short-delay branches and physical qualification remain open.
 
 ## Physical-console qualification
 

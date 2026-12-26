@@ -4,7 +4,9 @@
 
 use super::pattern::{Decoupling, Patterns, Playback};
 use super::solids::{self, Onepul};
-use super::{CLOCK, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, delay_ticks};
+use super::{
+    CLOCK, ConsoleId, PHASE_OPH, PHASE_ZERO, RTINIT, Scan, console_delay_ticks, delay_ticks,
+};
 use crate::{fid::Parameters, psg::custom};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -1388,6 +1390,7 @@ impl Sequence {
         runtime: &Path,
         patterns: &mut Patterns,
         transmitters: usize,
+        console_id: ConsoleId,
     ) -> Result<CompiledElements> {
         let mut elements = Vec::with_capacity(self.count() as usize);
         let mut archive_edits = custom::AcquisitionEdits::new();
@@ -1500,7 +1503,12 @@ impl Sequence {
             Self::Volume(plan) => {
                 let programs = solids::volume_spc5(params)?;
                 for position in 0..plan.count() {
-                    let solid = Onepul::read_rad(params, plan.element(position), programs.clone())?;
+                    let solid = Onepul::read_rad(
+                        params,
+                        plan.element(position),
+                        programs.clone(),
+                        console_id,
+                    )?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
@@ -1510,7 +1518,7 @@ impl Sequence {
                 }
             }
             Self::Onepul => {
-                let mut solid = Onepul::read(params)?;
+                let mut solid = Onepul::read(params, console_id)?;
                 solid.prepare_tuning(runtime, patterns)?;
                 elements.push(Element {
                     events: Vec::new(),
@@ -1530,7 +1538,7 @@ impl Sequence {
                 let mut selected = params.clone();
                 for power in powers {
                     selected.set(power_parameter, power.to_string());
-                    let solid = Onepul::read(&selected)?;
+                    let solid = Onepul::read(&selected, console_id)?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
@@ -1543,7 +1551,7 @@ impl Sequence {
                 let mut selected = params.clone();
                 for gate in gates {
                     selected.set("onYxyxy8", gate.to_string());
-                    let solid = Onepul::read(&selected)?;
+                    let solid = Onepul::read(&selected, console_id)?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
@@ -1558,7 +1566,7 @@ impl Sequence {
                     if let Some(plan) = plan {
                         plan.select(params, &mut selected, index as usize);
                     }
-                    let solid = Onepul::read(&selected)?;
+                    let solid = Onepul::read(&selected, console_id)?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
@@ -1569,7 +1577,7 @@ impl Sequence {
             }
             Self::SolidRecovery { delays, .. } => {
                 for &delay in delays {
-                    let solid = Onepul::read_relaxation(params, delay)?;
+                    let solid = Onepul::read_relaxation(params, delay, console_id)?;
                     elements.push(Element {
                         events: Vec::new(),
                         phase_code: Vec::new(),
@@ -1591,6 +1599,7 @@ impl Sequence {
                             index,
                             phase == 2,
                             assets.clone(),
+                            console_id,
                         )?;
                         elements.push(Element {
                             events: Vec::new(),
@@ -1627,6 +1636,7 @@ impl Sequence {
                                 runtime,
                                 patterns,
                                 transmitters,
+                                console_id,
                                 [index * plan.phases + phase, index],
                                 &mut registers,
                             )?);
@@ -1645,6 +1655,7 @@ impl Sequence {
                                 runtime,
                                 patterns,
                                 transmitters,
+                                console_id,
                                 [
                                     index + 1,
                                     plan.d2_axis()
@@ -1662,6 +1673,7 @@ impl Sequence {
                         runtime,
                         patterns,
                         transmitters,
+                        console_id,
                         [1, 0],
                         &mut registers,
                     )?);
@@ -1891,6 +1903,7 @@ impl Custom {
         runtime: &Path,
         patterns: &mut Patterns,
         transmitters: usize,
+        console_id: ConsoleId,
         element: [u32; 2],
         registers: &mut CustomElementState,
     ) -> Result<Element> {
@@ -2383,7 +2396,7 @@ impl Custom {
                     });
                 }
                 custom::Event::ExternalGate(count) => {
-                    super::ensure_external_gate_profile(params)?;
+                    super::ensure_external_gate_profile(console_id)?;
                     ensure!(
                         loops.is_empty()
                             && !acquisition.closed
@@ -2482,7 +2495,7 @@ impl Custom {
                         "400-MR ADC windows require startacq, idle RF1 and a validated receiver loop"
                     );
                     events.push(acquisition.adc_segment(params, clocks)?);
-                    events.push(Event::Delay(delay_ticks(tail)));
+                    events.push(Event::Delay(console_delay_ticks(tail, console_id)));
                 }
                 custom::Event::EndAcquisition => {
                     ensure!(
@@ -2799,7 +2812,10 @@ impl Custom {
                         // interlock keeps the running decoupler frequency unchanged.
                         4e-6
                     };
-                    events.push(Event::Delay(delay_ticks((seconds - settling).max(0.0))));
+                    events.push(Event::Delay(console_delay_ticks(
+                        (seconds - settling).max(0.0),
+                        console_id,
+                    )));
                 }
                 custom::Event::AmplifierBlank { channel, blank } => {
                     let receiver_gap = channel == 0
@@ -2832,7 +2848,7 @@ impl Custom {
                     }
                 }
                 custom::Event::Delay(seconds) => {
-                    let ticks = delay_ticks(seconds);
+                    let ticks = console_delay_ticks(seconds, console_id);
                     if acquisition.active && ticks > 0 {
                         acquisition.between_windows = true;
                     }
