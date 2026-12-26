@@ -21,6 +21,7 @@ pub(crate) struct Snapshot {
     pub state: i16,
     pub transients: i32,
     pub fid: i32,
+    pub sample_location: i32,
     pub lock_level: i16,
     pub spin_hz: i32,
     pub spin_target: i32,
@@ -43,6 +44,7 @@ impl Snapshot {
             state: i16_at(frame, 78),
             transients: i32_at(frame, 4),
             fid: i32_at(frame, 8),
+            sample_location: i32_at(frame, 12),
             lock_level: i16_at(frame, 84),
             spin_hz: i32_at(frame, 36),
             spin_target: i32_at(frame, 32),
@@ -69,6 +71,7 @@ impl Snapshot {
         Self {
             state: status.state,
             fid: status.fid,
+            sample_location: status.sample,
             transients: status.transients,
             lock_level: status.lock_level,
             spin_hz: status.spin_actual,
@@ -140,6 +143,14 @@ impl Snapshot {
             Field::Shim(index) => f64::from(self.shims[index]),
         }
     }
+
+    fn read_value(self, field: Field) -> f64 {
+        match field {
+            // acqhwcmd's generic read table returns 0 for eject.
+            Field::Eject => 0.0,
+            _ => self.value(field),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +192,7 @@ impl Field {
 
 pub(crate) enum Request {
     Status,
+    SampleLocation,
     Read(Vec<String>),
     Set {
         updates: Vec<(String, Value)>,
@@ -192,6 +204,7 @@ impl Request {
     pub fn description(&self) -> String {
         match self {
             Self::Status => "Status snapshot".into(),
+            Self::SampleLocation => "readhw loc".into(),
             Self::Read(names) => format!("readhw {}", names.join(", ")),
             Self::Set { updates, .. } => {
                 let fields = updates
@@ -206,6 +219,12 @@ impl Request {
     pub fn parse(command: &str, args: &[Value], returns: usize) -> Result<Self> {
         match command {
             "readhw" => {
+                if args
+                    .first()
+                    .is_some_and(|value| value.text().ok() == Some("loc"))
+                {
+                    return Ok(Self::SampleLocation);
+                }
                 ensure!(
                     !args.is_empty() && returns <= args.len(),
                     "Usage is readhw('name', …)"
@@ -269,6 +288,17 @@ pub(crate) struct Response {
     pub lock_calibration: Vec<(&'static str, f64)>,
 }
 
+impl Response {
+    fn report_sample_location(&mut self) {
+        let location = self.snapshot.sample_location;
+        self.message = format!("Sample location is {location}");
+        self.values.extend([
+            Value::Real(f64::from(location)),
+            Value::Real(f64::from(self.snapshot.sample_detected())),
+        ]);
+    }
+}
+
 type ConfirmDds<'a> = Option<&'a dyn Fn(&ConsoleStatus) -> bool>;
 
 pub(crate) fn run_ddr(
@@ -292,11 +322,12 @@ pub(crate) fn run_ddr(
     };
     match request {
         Request::Status => {}
+        Request::SampleLocation => response.report_sample_location(),
         Request::Read(names) => {
             let mut readings = Vec::with_capacity(names.len());
-            let set = configured_shim_set(&read_system(site.runtime, false)?, before)?;
+            let set = configured_shim_set(&read_system(site.runtime, false, false)?, before)?;
             for name in names {
-                let stored = before.value(Field::resolve(&name, set)?);
+                let stored = before.read_value(Field::resolve(&name, set)?);
                 let value = Value::Real(stored);
                 readings.push(format!("{name} = {}", value.display()));
                 response.values.push(value);
@@ -316,11 +347,23 @@ pub(crate) fn run_ddr(
             } else {
                 TIMEOUT
             };
+            let shim_requested = updates
+                .iter()
+                .any(|(name, _)| SHIM_NAMES.contains(&name.as_str()));
+            let temperature_requested = updates
+                .iter()
+                .any(|(name, _)| matches!(name.as_str(), "temp" | "vt"));
+            let system = read_system(
+                site.runtime,
+                sample_change || shim_requested || temperature_requested,
+                sample_change,
+            )?;
             if sample_change {
                 ensure!(
                     !updates.iter().any(|(name, _)| name == "spin"),
                     "Change the spinner and sample in separate commands"
                 );
+                check_manual_sample_site(&system, before)?;
                 let globals = site
                     .globals
                     .context("Configure the site VNMR globals for sample handling")?;
@@ -331,18 +374,7 @@ pub(crate) fn run_ddr(
                     settings.text("spintype") == Some("liquids"),
                     "Native MR/DDR sample handling requires the site liquids spinner"
                 );
-                ensure!(
-                    before.spin_hz == 0 && before.spin_target == 0,
-                    "Stop sample spinning before changing the sample"
-                );
             }
-            let shim_requested = updates
-                .iter()
-                .any(|(name, _)| SHIM_NAMES.contains(&name.as_str()));
-            let temperature_requested = updates
-                .iter()
-                .any(|(name, _)| matches!(name.as_str(), "temp" | "vt"));
-            let system = read_system(site.runtime, shim_requested || temperature_requested)?;
             let set = configured_shim_set(&system, before)?;
             let mut writes = Vec::new();
             let mut proposed_shims = before.shims;
@@ -561,6 +593,7 @@ fn run_on_channel(
                 response.message.push_str(&format!(" · {}", rotor.report()));
             }
         }
+        Request::SampleLocation => response.report_sample_location(),
         Request::Read(names) => {
             if names
                 .iter()
@@ -570,12 +603,12 @@ fn run_on_channel(
                 let rotor = crate::mas::run(port, crate::mas::Request::Read)?;
                 response.snapshot.update_spin(&rotor);
             }
-            let system = read_system(runtime, false)?;
+            let system = read_system(runtime, false, false)?;
             let set = configured_shim_set(&system, before)?;
             let mut readings = Vec::with_capacity(names.len());
             for name in names {
                 let field = Field::resolve(&name, set)?;
-                let value = Value::Real(response.snapshot.value(field));
+                let value = Value::Real(response.snapshot.read_value(field));
                 readings.push(format!("{name} = {}", value.display()));
                 response.values.push(value);
             }
@@ -588,6 +621,7 @@ fn run_on_channel(
                 before.state
             );
             let configured_mas = mas_port.is_some() || runtime.join("masport").exists();
+            let sample_change = updates.iter().any(|(name, _)| name == "eject");
             if updates.iter().any(|(name, _)| {
                 matches!(name.as_str(), "masOn" | "masOff") || (configured_mas && name == "spin")
             }) {
@@ -616,16 +650,23 @@ fn run_on_channel(
                 response.values.push(Value::Real(1.0));
                 return Ok(response);
             }
-            if configured_mas && updates.iter().any(|(name, _)| name == "eject") {
+            let system = read_system(runtime, true, sample_change)?;
+            if sample_change {
+                check_manual_sample_site(&system, before)?;
+                ensure!(
+                    !updates.iter().any(|(name, _)| name == "spin"),
+                    "Change the spinner and sample in separate commands"
+                );
+            }
+            if configured_mas && sample_change {
                 let port =
                     mas_port.context("Read the MAS rotor speed before changing the sample")?;
                 let rotor = crate::mas::run(port, crate::mas::Request::Read)?;
                 ensure!(
-                    rotor.speed == 0,
+                    rotor.speed == 0 && rotor.target == 0,
                     "Stop sample spinning before changing the sample"
                 );
             }
-            let system = read_system(runtime, true)?;
             let set = configured_shim_set(&system, before)?;
             let mut writes = Vec::new();
             for (name, value) in updates {
@@ -644,11 +685,6 @@ fn run_on_channel(
                 )?);
             }
 
-            ensure!(
-                !writes.iter().any(|write| write.field == Field::Eject)
-                    || !writes.iter().any(|write| write.field == Field::Spin),
-                "Change the spinner and sample in separate commands so the console can confirm the stopped spinner"
-            );
             let mut shim_values = before.shims;
             for write in &writes {
                 if let Field::Shim(index) = write.field {
@@ -924,9 +960,11 @@ fn tenths(value: f64) -> Result<i16> {
     Ok(scaled as i16)
 }
 
-fn read_system(runtime: &Path, required: bool) -> Result<Parameters> {
+fn read_system(runtime: &Path, required: bool, sample_change: bool) -> Result<Parameters> {
     let path = runtime.join("conpar");
-    if required || path.exists() {
+    if sample_change {
+        Parameters::open_with_unique_numeric_record(&path, "traymax")
+    } else if required || path.exists() {
         Parameters::open(&path).with_context(|| {
             format!(
                 "Read the INOVA hardware configuration at {}",
@@ -936,6 +974,24 @@ fn read_system(runtime: &Path, required: bool) -> Result<Parameters> {
     } else {
         Ok(Parameters::default())
     }
+}
+
+fn check_manual_sample_site(system: &Parameters, before: Snapshot) -> Result<()> {
+    // The legacy eject/insert macros use the upper-barrel gripper for
+    // traymax 12/97. Other positive tray sizes can also identify robots.
+    ensure!(
+        system.is_active("traymax")
+            && system
+                .values("traymax")
+                .is_some_and(|values| values.len() == 1)
+            && system.number("traymax") == Some(0.0),
+        "Manual sample changes require an active traymax=0 in site conpar. Autosampler or unknown sites need their qualified sample changer workflow."
+    );
+    ensure!(
+        before.spin_hz == 0 && before.spin_target == 0,
+        "Stop sample spinning before changing the sample"
+    );
+    Ok(())
 }
 
 fn indexed_number(parameters: &Parameters, name: &str, index: usize) -> Option<f64> {
@@ -1165,6 +1221,154 @@ mod tests {
 
     fn text(value: &str) -> Value {
         Value::Text(value.to_owned())
+    }
+
+    #[test]
+    fn inova_sample_location_and_eject_reads_use_legacy_return_values() {
+        let runtime = tempfile::tempdir().unwrap();
+        let initial = status(0, IDLE, &[]);
+        let mut before = status(1, IDLE, &[(82, 0x4000)]);
+        before[12..16].copy_from_slice(&(-99_i32).to_be_bytes());
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request = Request::parse("readhw", &[text("loc"), text("eject")], 3).unwrap();
+        let response = run_at(address, request, runtime.path(), None, None, 0).unwrap();
+        assert!(response.message.starts_with("Sample location is -99"));
+        assert_eq!(response.values, [Value::Real(-99.0), Value::Real(1.0)]);
+        assert!(response.snapshot.eject_air());
+        simulator.join().unwrap();
+
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request =
+            Request::parse("readhw", &[text("eject"), text("sampledetected")], 2).unwrap();
+        let response = run_at(address, request, runtime.path(), None, None, 0).unwrap();
+        assert_eq!(response.values, [Value::Real(0.0), Value::Real(1.0)]);
+        assert!(response.snapshot.eject_air());
+        simulator.join().unwrap();
+    }
+
+    #[test]
+    fn autosampler_sample_changes_do_not_send_hardware_commands() {
+        let runtime = tempfile::tempdir().unwrap();
+        let conpar = runtime.path().join("conpar");
+        let globals = runtime.path().join("global");
+        std::fs::write(
+            &globals,
+            "spintype 2 2 0 0 0 1 1 0 1 64\n1 \"liquids\"\n0\n",
+        )
+        .unwrap();
+        let initial = status(0, IDLE, &[]);
+        let before = status(1, IDLE, &[(82, 0x4040)]);
+        std::fs::write(&conpar, "traymax 7 1 768 0 1 2 1 1 1 64\n1 12\n0\n").unwrap();
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let request = Request::parse("eject", &[], 0).unwrap();
+        let error = run_at(address, request, runtime.path(), None, None, 0)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("traymax=0"), "{error:#}");
+        simulator.join().unwrap();
+
+        for record in [
+            "",
+            "traymax 7 1 768 0 1 2 1 1 0 64\n1 0\n0\n",
+            "traymax 7 1 768 0 1 2 1 1 1 64\n1 12\n0\n",
+            "traymax 7 1 768 0 1 2 1 1 1 64\n1 97\n0\n",
+            "traymax 7 1 768 0 1 2 1 1 1 64\n1 768\n0\n",
+            "traymax 2 2 16 0 0 2 1 1 1 64\n1 \"0\"\n0\n",
+            "traymax 7 1 768 0 1 2 1 1 1 64\n1 12\n0\ntraymax 7 1 768 0 1 2 1 1 0 64\n1 0\n0\n",
+        ] {
+            std::fs::write(&conpar, record).unwrap();
+            let baseline = || ConsoleStatus {
+                state: IDLE,
+                flags: 0x4040,
+                ..ConsoleStatus::default()
+            };
+            for command in ["eject", "insert"] {
+                let error = run_ddr(
+                    "400-MR",
+                    baseline(),
+                    crate::ddr::HardwareSite {
+                        runtime: runtime.path(),
+                        globals: Some(&globals),
+                        spinner_limit: 30,
+                    },
+                    Request::parse(command, &[], 0).unwrap(),
+                    None,
+                    |_, _, _, _| panic!("A non-manual site must never publish XPARSER"),
+                )
+                .err()
+                .unwrap();
+                assert!(
+                    format!("{error:#}").contains("traymax=0")
+                        || format!("{error:#}").contains("duplicated VNMR parameter")
+                        || format!("{error:#}").contains("must be numeric"),
+                    "{record:?}: {error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dds_manual_insert_nowait_and_confirmation_timeout_do_not_retry() {
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::write(
+            runtime.path().join("conpar"),
+            "traymax 7 1 768 0 1 2 1 1 1 64\n1 0\n0\n",
+        )
+        .unwrap();
+        let globals = runtime.path().join("global");
+        std::fs::write(
+            &globals,
+            "spintype 2 2 0 0 0 1 1 0 1 64\n1 \"liquids\"\n0\n",
+        )
+        .unwrap();
+        let baseline = || ConsoleStatus {
+            state: IDLE,
+            flags: 0,
+            operations: 27,
+            ..ConsoleStatus::default()
+        };
+        let site = || crate::ddr::HardwareSite {
+            runtime: runtime.path(),
+            globals: Some(&globals),
+            spinner_limit: 30,
+        };
+        let request =
+            Request::parse("sethw", &[text("eject"), text("off"), text("nowait")], 1).unwrap();
+        let response = run_ddr(
+            "400-MR",
+            baseline(),
+            site(),
+            request,
+            None,
+            |payload, confirm, previous, _| {
+                assert_eq!(payload, "1,5,");
+                assert_eq!(previous, 27);
+                assert!(confirm.is_none());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert!(!response.fresh);
+        assert_eq!(response.values, [Value::Real(1.0)]);
+
+        let request = Request::parse("insert", &[], 0).unwrap();
+        let error = run_ddr(
+            "400-MR",
+            baseline(),
+            site(),
+            request,
+            None,
+            |payload, confirm, previous, timeout| {
+                assert_eq!(payload, "1,5,");
+                assert_eq!(previous, 27);
+                assert_eq!(timeout, Duration::from_secs(15));
+                assert!(!confirm.unwrap()(&baseline()));
+                bail!("Firmware confirmation timed out");
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("confirmation timed out"));
     }
 
     #[test]

@@ -282,6 +282,24 @@ impl Parameters {
         Self::load_bytes(&text).with_context(|| format!("Reading {}", path.display()))
     }
 
+    pub(crate) fn open_with_unique_numeric_record(path: &Path, name: &str) -> Result<Self> {
+        let bytes = Self::read_bytes(path)?;
+        let (text, _) = decode_archive_records(&bytes);
+        let mut records = parameter_records_for_edit(&text, Some(name))
+            .with_context(|| format!("Validate the {name} record in {}", path.display()))?;
+        if let Some((_, range)) = records.remove(name) {
+            let mut header = Tokens::new(&text[range]);
+            header.next()?;
+            header.next()?;
+            ensure!(
+                header.next()?.as_deref() == Some("1"),
+                "The {name} value in {} must be numeric",
+                path.display()
+            );
+        }
+        Self::parse(&text).with_context(|| format!("Reading {}", path.display()))
+    }
+
     pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         use std::io::Read;
         const LIMIT: u64 = 8 * 1024 * 1024;

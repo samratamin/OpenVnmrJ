@@ -916,12 +916,16 @@ saved `temp` limits and `vtc` when applying `sethw('temp',25)` or
 `sethw('vt','off')`. Commands can confirm the firmware's setpoint or return
 immediately with the existing `'nowait'` option. Simulator verification
 checks the original XPARSER words and the reply from the same console.
-With `spintype='liquids'` in the site globals, `eject`, `insert`, and
-`sethw('eject','xoff')` send the original firmware operations. Sample changes
-require an idle console and zero measured and target spin. An insertion can
-take ten seconds as the firmware lowers eject air and seats the sample. The
-workstation waits for the reported eject-air state. `readhw('eject','sampledetected')`
-reports the eject air and physical sample sensor separately.
+Manual `eject`, `insert`, and `sethw('eject','xoff')` require the site
+`conpar` to declare `traymax=0`. The DDS profiles also require
+`spintype='liquids'` in the site globals. Sample changes require idle
+firmware and zero measured and target spin. An insertion can take ten seconds
+as the firmware lowers eject air and seats the sample. The workstation waits
+for the reported eject-air state, which appears in the instrument panel.
+Use `readhw('loc'):$loc,$detected` for the signed sample location and probe
+sensor. The legacy `readhw('eject')` returns zero. `sampledetected` is a
+RustNMRJ readback name for the probe sensor. Autosampler sites need their
+qualified sample-changer workflow.
 
 ### INOVA live console controls
 

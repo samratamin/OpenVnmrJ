@@ -48,7 +48,7 @@ has the scope of its recorded configuration.
 | --- | --- |
 | TCP warning uploads | Upload warnings can continue beyond the diagnostic budget. Verified with 1,030 successful warning-bearing FIDs, replay rejection on hard stop and truncated input with warnings included, and a split fault after a final-FID warning burst. Actual abort and stop acknowledgement retain their firmware deadlines. Legacy WERR/WEXP/WSU routing and broader replay end-status cases remain in the TCP and MAGICAL rows. |
 | DDS effective console profile | The effective console ID guards unsupported iCAT external triggering and ID-less bundle replay. Custom C sees the live ID for compilation without adding it to the archive. Original controller records compare the 30 and 40 ns plain custom delays for VARDDS and both iCAT profiles. Lowercase aliases and compiler auto-discovery are exercised. Compare remaining short-delay branches in stock 2D and solids sequences, including COSY, gCOSY, EXSY and twopul, and short delays inside hardware loops and ADC or offset tails. |
-| Legacy sample handling | Compare signed sample location, detection bit and eject read return against legacy readhw. Require a configured manual sample site before motion, reject autosamplers before XPARSER and test the ten-second DDS insertion, nowait and timeout. |
+| Legacy sample handling | Signed sample location and the detection bit are available through legacy readhw loc. The legacy eject read returns zero. Sample commands require one active numeric traymax=0 before submitting any write. Duplicate, absent, string and autosampler settings are rejected. The DDS simulator verifies interim polling during the full ten-second seating, nowait submission and no retry on confirmation timeout. Automated gripper/robot workflows and physical qualification remain open. |
 | DDS lock calibration | Exercise confirmed lockpower, lockgain, lockphase and z0 through the hardware worker and acquisition compiler, including the DDS 63 dB limit. Compare the separate INOVA console range with its firmware. |
 | Mercury high/low-band metadata | Compare saved rfband spelling and frequency-derived channel routing. Compare saved dp metadata and completed FID width with an original Mercury archive, and keep compiler-to-legacy checks distinct from same-input regression checks. |
 | Attribution and scope | Complete the changed-file notices and align the component ledger with verified DD2 sequence and custom C coverage. |
@@ -682,6 +682,19 @@ has the scope of its recorded configuration.
   gate passed 250 tests and 1,204 DDS scenarios, including 24 iCAT custom
   C scenarios. Formatting passed and Clippy completed with warnings.
   Other stock short-delay branches and physical qualification remain open.
+
+- Native sample handling review. TCP and DDS return the signed sample
+  location and the probe-detection bit through readhw loc, and readhw
+  eject returns the legacy zero while hardware confirmation uses live
+  eject-air status. Autosampler, duplicate, inactive, string and unknown
+  tray settings fail before any write. The RTPS simulator verifies interim
+  status polls throughout ten seconds of seating. Nowait returns without
+  a confirmation, and confirmation timeout submits no retry. The locked
+  macOS all-target/all-feature gate passed 253 tests and 1,204 DDS
+  scenarios. The same pinned binary reran the eight numerics checks after
+  restoring the original reference-grid links. Formatting passed and Clippy
+  completed with warnings. Robot workflows and physical-console
+  qualification remain pending.
 
 ## Physical-console qualification
 

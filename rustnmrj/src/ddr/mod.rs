@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from OpenVnmrJ, Copyright (C) 2015 University of Oregon.
+// Modified for RustNMRJ. See rustnmrj/NOTICE.md.
+
 // Native workstation endpoint for the DDR firmware family, including 400-MR.
 mod acquisition;
 pub(crate) use acquisition::{
@@ -425,10 +429,15 @@ mod tests {
             let mut spin_actual = 18;
             let mut flags = 0x40;
             let mut insert_at = None;
+            let mut insert_polls = 0;
             let mut vt_target = 250;
             while Instant::now() < deadline {
                 if stop.try_recv().is_ok() {
                     assert!(saw_status && saw_version);
+                    assert!(
+                        insert_polls > 1,
+                        "The workstation must keep polling during seating"
+                    );
                     assert_eq!(
                         (lock_gain, spin_target, vt_target, flags),
                         (22, 0, 30_000, 0x40)
@@ -440,9 +449,13 @@ mod tests {
                     assert_eq!((message.arg1, message.arg2, message.arg3), (0, 0, 0));
                     match message.cmd {
                         15 => {
-                            if insert_at.is_some_and(|time| Instant::now() >= time) {
-                                flags = 0x40;
-                                insert_at = None;
+                            if let Some(time) = insert_at {
+                                if Instant::now() >= time {
+                                    flags = 0x40;
+                                    insert_at = None;
+                                } else {
+                                    insert_polls += 1;
+                                }
                             }
                             operations += 1;
                             let mut next = ConsoleStatus {
@@ -452,6 +465,7 @@ mod tests {
                                 lock_gain,
                                 console_id: 3,
                                 fid: 7,
+                                sample: -99,
                                 transients: 81,
                                 spin_actual,
                                 spin_target,
@@ -477,9 +491,7 @@ mod tests {
                                 spin_target = 0;
                             }
                             "1,6," => flags = 0,
-                            "1,5," => {
-                                insert_at = Some(Instant::now() + Duration::from_millis(3200))
-                            }
+                            "1,5," => insert_at = Some(Instant::now() + Duration::from_secs(10)),
                             "1,82," => flags = 0x40,
                             payload => panic!("Unexpected XPARSER payload {payload}"),
                         },
@@ -510,7 +522,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         std::fs::write(
             runtime.path().join("conpar"),
-            "vttype 1 1 2 0 1 2 1 0 1 64\n1 2\n0\n",
+            "vttype 1 1 2 0 1 2 1 0 1 64\n1 2\n0\ntraymax 7 1 768 0 1 2 1 1 1 64\n1 0\n0\n",
         )
         .unwrap();
         let globals = runtime.path().join("global");
@@ -523,6 +535,20 @@ mod tests {
             b"temp 1 1 50 0 0.1 2 1 0 1 64\n1 25\n0\nvtc 1 1 50 0 0.1 2 1 0 1 64\n1 20\n0\nspin 1 1 35 0 1 2 1 0 1 64\n1 18\n0\n"
         ).unwrap();
         use crate::{inova::control::Request, magic::Value};
+        let location = hardware_in_domain(
+            domain,
+            host,
+            ConsoleFamily::Mr,
+            HardwareSite {
+                runtime: runtime.path(),
+                globals: Some(&globals),
+                spinner_limit: 30,
+            },
+            Request::parse("readhw", &[Value::Text("loc".into())], 2).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(location.values, [Value::Real(-99.0), Value::Real(0.0)]);
         let change = |updates| {
             hardware_in_domain(
                 domain,
@@ -570,7 +596,9 @@ mod tests {
         change(vec![("spin".into(), Value::Real(0.0))]).unwrap();
         let ejected = change(vec![air("on")]).unwrap();
         assert!(ejected.snapshot.eject_air());
+        let insert_started = Instant::now();
         let inserted = change(vec![air("off")]).unwrap();
+        assert!(insert_started.elapsed() >= Duration::from_secs(10));
         assert!(!inserted.snapshot.eject_air());
         change(vec![air("on")]).unwrap();
         let airflow_off = change(vec![air("xoff")]).unwrap();
