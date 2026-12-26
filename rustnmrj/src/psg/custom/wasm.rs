@@ -981,6 +981,8 @@ fn archive_command(mut caller: Caller<'_, State<'_>>, ptr: i32) -> Result<(), Er
     let command = read_string(&caller, ptr)?;
     let state = caller.data_mut();
     let (name, channel) = match command.trim() {
+        "frHX='dec'" => ("frHX", "dec"),
+        "toHX='obs'" => ("toHX", "obs"),
         "chHtppm='dec'" => ("chHtppm", "dec"),
         "chHspinal='dec'" => ("chHspinal", "dec"),
         "chYtppm='dec2'" => ("chYtppm", "dec2"),

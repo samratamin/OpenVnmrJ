@@ -1910,7 +1910,8 @@ impl Custom {
                             | custom::Event::LoopEnd
                             | custom::Event::InitialPhase { force: false, .. }
                             | custom::Event::ProgramStart { channel: 2, .. }
-                            | custom::Event::ProgramStop(2)
+                            | custom::Event::ProgramStop(_)
+                            | custom::Event::Contact { channel: 0 | 1, .. }
                             | custom::Event::SolidDseqStart { channel: 1 | 2, .. }
                             | custom::Event::SolidDseqStop { channel: 1 | 2, .. }
                             | custom::Event::SpareLine {

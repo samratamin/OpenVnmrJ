@@ -229,6 +229,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrforgone-idle.par", 1),
     ("400mr-rf3-rnrforgone-rf3.par", 1),
     ("400mr-rf3-rnrforgone-dual.par", 1),
+    ("400mr-rf3-rnrforgcp-constant.par", 1),
+    ("400mr-rf3-rnrforgcp-spinal.par", 1),
+    ("400mr-rf3-rnrforgcp-programmed.par", 1),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -3205,6 +3208,17 @@ mod tests {
             .err()
             .expect("A value-protected PSG archive parameter cannot be reassigned");
         assert!(format!("{error:#}").contains("editable scalar acquisition string"));
+    }
+
+    #[test]
+    fn unchanged_tancpxdec2_c_matches_original_rf3_cp_and_readout() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        for case in ["constant", "spinal", "programmed"] {
+            eprintln!("Unchanged Solidspack tancpxdec2 C {case}");
+            compare_rf3_records(&format!("400mr-rf3-rnrforgcp-{case}.par"));
+        }
     }
 
     #[test]
@@ -6505,6 +6519,22 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
             }
             if !dual && !abort && elements >= 3 {
                 assert_eq!(dataset.trace(2).unwrap().points[0].re, 44.0);
+            }
+            if fixture_name.starts_with("400mr-rf3-rnrforgcp-") {
+                for (name, channel) in [
+                    ("frHX", "dec"),
+                    ("toHX", "obs"),
+                    ("chHtppm", "dec"),
+                    ("chHspinal", "dec"),
+                    ("chYtppm", "dec2"),
+                    ("chYspinal", "dec2"),
+                ] {
+                    assert_eq!(dataset.params.text(name), Some(channel), "{name}");
+                    assert_eq!(dataset.params.group(name), Some(2), "{name}");
+                }
+                for name in ["shHX", "aXhx", "aHhx", "dHX", "bHX", "tHX"] {
+                    assert_eq!(dataset.params.values(name), saved.values(name), "{name}");
+                }
             }
             if volume {
                 for name in ["ni", "ni2", "d2", "d3", "sw1", "sw2"] {
