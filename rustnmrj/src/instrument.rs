@@ -624,7 +624,7 @@ fn read_setup_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_setup_parameters(path: &Path) -> Result<crate::fid::Parameters> {
+pub(crate) fn read_setup_parameters(path: &Path) -> Result<crate::fid::Parameters> {
     crate::fid::Parameters::load_bytes(&read_setup_bytes(path, 4 * 1024 * 1024)?)
         .with_context(|| format!("Reading VNMR parameters from {}", path.display()))
 }
@@ -1144,8 +1144,7 @@ fn read_log_tail(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
-#[cfg(test)]
-mod acqproc;
+pub(crate) mod acqproc;
 
 #[cfg(test)]
 mod tests {

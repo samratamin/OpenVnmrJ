@@ -6,7 +6,9 @@
 
 use super::{CompiledPulse, bounded, integer, require_channel_power};
 use crate::fid::Parameters;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+
+pub(crate) mod acqproc;
 
 const APBCOUT: u16 = 30;
 const AP_EVENT: u16 = 450;
@@ -147,6 +149,42 @@ pub(super) fn compile(
 impl Scan {
     fn read(params: &Parameters, system: &Parameters, globals: &Parameters) -> Result<Self> {
         let sequence = Sequence::read(params)?;
+        for name in [
+            "Console",
+            "rftype",
+            "amptype",
+            "rfwg",
+            "gradtype",
+            "h1freq",
+            "apinterface",
+            "numrfch",
+            "fifolpsize",
+            "vttype",
+            "numrcvrs",
+            "iffreq",
+            "fattn",
+            "cattn",
+        ] {
+            if let Some(values) = globals.values(name) {
+                let compatible = system.values(name).is_some_and(|configured| {
+                    if globals.is_string(name) || system.is_string(name) {
+                        globals.is_string(name) == system.is_string(name) && values == configured
+                    } else {
+                        values.len() == configured.len()
+                            && values.iter().zip(configured).all(|(left, right)| {
+                                left.parse::<f64>()
+                                    .ok()
+                                    .zip(right.parse::<f64>().ok())
+                                    .is_some_and(|(left, right)| left == right)
+                            })
+                    }
+                });
+                ensure!(
+                    compatible,
+                    "Mercury global {name} conflicts with the calibrated site conpar"
+                );
+            }
+        }
         for (name, value) in [
             ("rftype", "cc"),
             ("amptype", "aa"),
@@ -255,13 +293,13 @@ impl Scan {
             .values("parmax")
             .or_else(|| system.values("parmax"))
             .and_then(|values| values.get(8))
-            .and_then(|value| value.parse::<f64>().ok());
-        if let Some(maximum) = site_power {
-            ensure!(
-                f64::from(standby_power) <= maximum,
-                "Mercury dpwr exceeds the site maximum"
-            );
-        }
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|maximum| maximum.is_finite() && *maximum >= 0.0)
+            .context("Missing or invalid Mercury parmax[9] standby power limit")?;
+        ensure!(
+            f64::from(standby_power) <= site_power,
+            "Mercury dpwr exceeds the site maximum"
+        );
         let d1 = bounded(params, "d1", 0.0, 16.0)?;
         let d2 = bounded(params, "d2", 0.0, 16.0)?;
         let pw = bounded(params, "pw", 0.3, 100.0)? * 1e-6;
@@ -530,31 +568,7 @@ impl Scan {
             code.words[usize::from(skip_init) + 5] = code.address();
         }
 
-        let filter = if self.fb > 3570.0 {
-            137.5 - 262_500.0 / self.fb
-        } else {
-            87.5 - 87_500.0 / self.fb
-        };
-        let filter = ((filter as i32 + 1).clamp(0, 127)) as u8;
-        let mut ap = Vec::new();
-        register(&mut ap, 0x28, 0, filter);
-        register(&mut ap, 0x28, 1, filter);
-        let high_tuning = if self.observe_low {
-            set_carrier(&mut ap, false, self.observe);
-            analog_power(&mut ap, LOW_RF, self.observe_power, self.observe_fine);
-            let tuning = set_carrier(&mut ap, true, self.standby);
-            analog_power(&mut ap, HIGH_RF, self.standby_power, self.standby_fine);
-            ap.extend(rf_mode(1));
-            tuning
-        } else {
-            let tuning = set_carrier(&mut ap, true, self.observe);
-            set_carrier(&mut ap, false, self.observe / 3.1);
-            analog_power(&mut ap, HIGH_RF, self.observe_power, self.observe_fine);
-            set_carrier(&mut ap, false, self.standby);
-            analog_power(&mut ap, LOW_RF, self.standby_power, self.standby_fine);
-            ap.extend(rf_mode(4));
-            tuning
-        };
+        let (ap, high_tuning) = self.analog_setup();
         code.ap(&ap);
         code.ap(&clear_dds());
         code.ap(&self.modulator());
@@ -598,6 +612,35 @@ impl Scan {
             code.receiver_on();
         }
         high_tuning
+    }
+
+    fn analog_setup(&self) -> (Vec<u16>, u32) {
+        let filter = if self.fb > 3570.0 {
+            137.5 - 262_500.0 / self.fb
+        } else {
+            87.5 - 87_500.0 / self.fb
+        };
+        let filter = ((filter as i32 + 1).clamp(0, 127)) as u8;
+        let mut ap = Vec::new();
+        register(&mut ap, 0x28, 0, filter);
+        register(&mut ap, 0x28, 1, filter);
+        let high_tuning = if self.observe_low {
+            set_carrier(&mut ap, false, self.observe);
+            analog_power(&mut ap, LOW_RF, self.observe_power, self.observe_fine);
+            let tuning = set_carrier(&mut ap, true, self.standby);
+            analog_power(&mut ap, HIGH_RF, self.standby_power, self.standby_fine);
+            ap.extend(rf_mode(1));
+            tuning
+        } else {
+            let tuning = set_carrier(&mut ap, true, self.observe);
+            set_carrier(&mut ap, false, self.observe / 3.1);
+            analog_power(&mut ap, HIGH_RF, self.observe_power, self.observe_fine);
+            set_carrier(&mut ap, false, self.standby);
+            analog_power(&mut ap, LOW_RF, self.standby_power, self.standby_fine);
+            ap.extend(rf_mode(4));
+            tuning
+        };
+        (ap, high_tuning)
     }
 
     fn transmitter_mode(&self) -> u8 {
@@ -865,4 +908,101 @@ fn analog_power(words: &mut Vec<u16>, address: u8, power: u16, fine: u16) {
     let level = base - (255 - fine) * base / 255;
     register(words, address, 0x50, level as u8);
     words.push(AP_DATA | pads);
+}
+
+#[cfg(test)]
+mod legacy_code_tests {
+    use super::*;
+    use crate::instrument::acqproc::CodeBlock;
+
+    #[test]
+    fn original_mercury_generations_share_the_calibrated_analog_setup_words() -> Result<()> {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mercury");
+        let site = fixtures.join("native");
+        let system = Parameters::open(&site.join("conpar"))?;
+        let global = Parameters::open(&site.join("global"))?;
+        type AnalogFixture = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            &'static [u8],
+        );
+        let cases: [AnalogFixture; 3] = [
+            (
+                "base",
+                &[],
+                include_bytes!("../../tests/fixtures/mercury/acqproc/baseline.Code"),
+            ),
+            (
+                "base",
+                &[
+                    ("tpwr", "31"),
+                    ("tpwrm", "197"),
+                    ("dpwr", "26"),
+                    ("dpwrm", "202"),
+                    ("sfrq", "299.8023"),
+                    ("dfrq", "75.638"),
+                    ("fb", "6500"),
+                ],
+                include_bytes!("../../tests/fixtures/mercury/acqproc/shifted-h1.Code"),
+            ),
+            (
+                "carbon-direct",
+                &[
+                    ("tpwr", "28"),
+                    ("tpwrm", "180"),
+                    ("dpwr", "29"),
+                    ("dpwrm", "200"),
+                    ("sfrq", "75.7812"),
+                    ("dfrq", "299.7721"),
+                    ("fb", "20000"),
+                ],
+                include_bytes!("../../tests/fixtures/mercury/acqproc/carbon.Code"),
+            ),
+        ];
+        for (archive, overrides, code) in cases {
+            let mut current = Parameters::open(&site.join(format!("{archive}.par/procpar")))?;
+            current.set_active("spin", false);
+            for (name, value) in [("p1", "3"), ("pw", "7"), ("d2", "0.003")]
+                .into_iter()
+                .chain(overrides.iter().copied())
+            {
+                current.set(name, value.to_owned());
+            }
+            let scan = Scan::read(&current, &system, &global)?;
+            let (setup, _frequency) = scan.analog_setup();
+            let original = CodeBlock::read_legacy_linux(code)?;
+            let words: Vec<_> = original
+                .instructions()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
+                .collect();
+            let start = 3;
+            assert_eq!(words[start], 6); // APBOUT
+            let count = usize::from(words[start + 1]) + 1;
+            let expected = &words[start + 2..start + 2 + count];
+            let first_diff = setup
+                .iter()
+                .zip(expected)
+                .position(|(left, right)| left != right);
+            assert_eq!(setup.len(), expected.len(), "{archive}");
+            if let Some(index) = first_diff {
+                panic!(
+                    "{archive}: analog AP word {index}: native {:#06x}, original {:#06x}",
+                    setup[index], expected[index]
+                );
+            }
+        }
+        let current = Parameters::open(&site.join("base.par/procpar"))?;
+        for (key, value) in [("rftype", "fc"), ("fattn", "256")] {
+            let mut conflicting = global.clone();
+            conflicting.set(key, value.to_owned());
+            let error = Scan::read(&current, &system, &conflicting).err().unwrap();
+            assert!(format!("{error:#}").contains(&format!("Mercury global {key} conflicts")));
+        }
+        Ok(())
+    }
 }

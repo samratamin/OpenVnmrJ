@@ -7,6 +7,7 @@
 // or connects to an installed daemon.
 use crate::fid::Parameters;
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
@@ -14,12 +15,14 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 struct Callback<'a> {
     host: &'a str,
     port: u16,
     pid: u32,
 }
 
+#[cfg(test)]
 impl Callback<'_> {
     fn serialize(&self) -> Result<String> {
         check_word(self.host)?;
@@ -58,6 +61,7 @@ impl Callback<'_> {
     }
 }
 
+#[cfg(test)]
 fn check_word(value: &str) -> Result<()> {
     ensure!(
         !value.is_empty()
@@ -73,9 +77,9 @@ const LOW_CORE_WORDS: usize = 96;
 const AUTOMATION_WORDS: usize = 128;
 const CODE_ENTRY: usize = 234;
 
-// A fresh, simple foreground record from kpsg/meat.c::initparms. This
-// serializer is exercised offline until the old compiler and daemon are ported.
-fn encode_fresh_code(
+// A fresh foreground record from kpsg/meat.c::initparms. The CLI only
+// inspects the compiled bytes in memory.
+pub(crate) fn encode_fresh_code(
     current: &Parameters,
     system: &Parameters,
     global: &Parameters,
@@ -213,6 +217,28 @@ fn encode_fresh_code(
         "Invalid Mercury z0"
     );
     automation[13] = z0 as i16 as u16;
+    let set = if global.values("shimset").is_some() {
+        global.number("shimset")
+    } else {
+        system.number("shimset")
+    };
+    let set = set
+        .filter(|set| (1.0..=27.0).contains(set) && set.fract() == 0.0)
+        .context("Invalid or missing Mercury shimset")? as u16;
+    // The old automation structure has 32 coil slots. The first active
+    // value is z0 from GLOBAL; remaining active coils read from CURRENT.
+    for coil in 2..32 {
+        if let Some(name) = crate::inova::control::shim_name(coil, set)
+            && current.values(name).is_some()
+        {
+            let value = current
+                .number(name)
+                .filter(|value| (i16::MIN as f64..=i16::MAX as f64).contains(value))
+                .with_context(|| format!("Invalid Mercury shim {name}"))?;
+            automation[12 + coil] = value as i16 as u16;
+        }
+    }
+
     let size = u32::try_from(preface.len() * 2 + instructions.len())?;
     ensure!(
         size <= 0x00ff_ffff,
@@ -230,7 +256,7 @@ fn encode_fresh_code(
 
 const MILLISECOND_TIMER: u16 = 0x4000;
 
-fn event_delay(gates: u16, seconds: f64) -> Result<Vec<u16>> {
+pub(crate) fn event_delay(gates: u16, seconds: f64) -> Result<Vec<u16>> {
     ensure!(
         (0.0..=6.0 * 16.384).contains(&seconds),
         "Legacy Mercury delay requires the timer-loop path"
@@ -260,7 +286,7 @@ fn event_delay(gates: u16, seconds: f64) -> Result<Vec<u16>> {
     Ok(event)
 }
 
-fn acquire_pairs(gates: u16, points: u32, sweep: f64, noise: bool) -> Result<[u16; 6]> {
+pub(crate) fn acquire_pairs(gates: u16, points: u32, sweep: f64, noise: bool) -> Result<[u16; 6]> {
     ensure!(
         (2..=128_000).contains(&points) && points.is_multiple_of(2),
         "Invalid Mercury points"
@@ -287,13 +313,13 @@ fn acquire_pairs(gates: u16, points: u32, sweep: f64, noise: bool) -> Result<[u1
     ])
 }
 
-struct CodeBlock<'a> {
+pub(crate) struct CodeBlock<'a> {
     body: &'a [u8],
     instructions_offset: usize,
 }
 
 impl<'a> CodeBlock<'a> {
-    fn read_legacy_linux(bytes: &'a [u8]) -> Result<Self> {
+    pub(crate) fn read_legacy_linux(bytes: &'a [u8]) -> Result<Self> {
         // put_code_offset writes two 32-bit host-endian fields. The
         // original Linux oracle was captured on x86-64.
         let length = u32::from_le_bytes(bytes.get(..4).context("Missing code size")?.try_into()?);
@@ -324,7 +350,7 @@ impl<'a> CodeBlock<'a> {
         })
     }
 
-    fn point_and_scan_counts(&self) -> Result<(u32, u32)> {
+    pub(crate) fn point_and_scan_counts(&self) -> Result<(u32, u32)> {
         // The Linux writer stores the halfwords of these network-order
         // counters high word first after converting every 16-bit word.
         Ok((
@@ -333,11 +359,12 @@ impl<'a> CodeBlock<'a> {
         ))
     }
 
-    fn instructions(&self) -> &[u8] {
+    pub(crate) fn instructions(&self) -> &[u8] {
         &self.body[self.instructions_offset..]
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 struct Status {
     transients: i32,
@@ -345,6 +372,7 @@ struct Status {
     element: u32,
 }
 
+#[cfg(test)]
 impl Status {
     fn read_native(bytes: &[u8]) -> Result<Self> {
         // ACQPROC_strucs.h uses the daemon host's signed int, short and unsigned

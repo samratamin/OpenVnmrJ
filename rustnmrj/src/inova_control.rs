@@ -1041,6 +1041,17 @@ fn active_shim(index: usize, set: i16) -> bool {
     SHIM_MASK[set as usize][index / 16] & (1 << (index % 16)) != 0
 }
 
+pub(crate) fn shim_name(index: usize, set: u16) -> Option<&'static str> {
+    let name = match (set, index) {
+        (12, 14) => "x4",
+        (12, 15) => "y4",
+        (12, 44 | 45) => "",
+        _ => *SHIM_NAMES.get(index)?,
+    };
+    SHIM_MASK.get(usize::from(set))?;
+    (!name.is_empty() && active_shim(index, set as i16)).then_some(name)
+}
+
 fn shim_index(name: &str, set: i16) -> Result<usize> {
     let index = match (set, name) {
         (12, "x4") => Some(14),

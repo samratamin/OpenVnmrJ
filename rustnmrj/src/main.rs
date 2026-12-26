@@ -266,8 +266,11 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if let Some(command @ ("--inspect-inova-experiment" | "--inspect-mercury-experiment")) =
-        first.as_deref().and_then(std::ffi::OsStr::to_str)
+    if let Some(
+        command @ ("--inspect-inova-experiment"
+        | "--inspect-mercury-experiment"
+        | "--inspect-mercury-acqproc-experiment"),
+    ) = first.as_deref().and_then(std::ffi::OsStr::to_str)
     {
         let console = if command == "--inspect-inova-experiment" {
             ConsoleFamily::Inova
@@ -276,6 +279,9 @@ fn main() -> eframe::Result {
         };
         let paths: Vec<_> = args.map(PathBuf::from).collect();
         let result = match paths.as_slice() {
+            [experiment, runtime, globals] if command == "--inspect-mercury-acqproc-experiment" => {
+                psg::inspect_mercury_acqproc(experiment, runtime, globals)
+            }
             [experiment, runtime, globals] => {
                 native_acquisition::inspect_experiment(experiment, runtime, globals, console)
             }

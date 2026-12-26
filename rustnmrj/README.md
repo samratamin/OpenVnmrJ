@@ -787,7 +787,17 @@ Use `go('bundle directory')` or **Select Compiled PSG Bundle** for other
 Mercury-VX / Mercuryplus experiments with compatible `.Code`, `.RTpars`,
 `procpar`, and optional `.Tables` and `.RF` files.
 `rustnmrj --inspect-mercury-bundle DIRECTORY` validates a bundle offline.
-Earlier Mercury systems that use Acqproc need a separate transport.
+For first-generation Mercury systems, compile a saved single-FID `s2pul`
+experiment offline and inspect its instruction count, receiver settings,
+and queue estimate.
+
+```sh
+rustnmrj --inspect-mercury-acqproc-experiment EXPERIMENT VNMR_SYSTEM GLOBALS
+```
+
+The inspection command reads the saved parameters and site calibration
+locally. First-generation Mercury acquisition, FID return, and abort still
+require a native transport.
 
 ### Workstation setup log
 

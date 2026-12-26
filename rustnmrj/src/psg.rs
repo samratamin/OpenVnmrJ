@@ -5,6 +5,7 @@
 //! A-code operands follow `vwacq/A_interp.c` and the original C PSG.
 pub(crate) mod custom;
 mod emit;
+pub(crate) use mercury::acqproc::inspect_experiment as inspect_mercury_acqproc;
 mod mercury;
 mod waveform;
 pub(crate) use waveform::shape_source;
