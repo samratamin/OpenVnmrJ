@@ -184,6 +184,121 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Profile,
+        ddr::{ConsoleStatus, HardwareSite},
+    };
+    use std::{collections::BTreeMap, path::Path};
+
+    #[test]
+    fn confirmed_dds_calibration_reaches_the_native_go_experiment() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let runtime = fixtures.join("inova");
+        let globals = fixtures.join("ddr/global");
+        let profile = Profile {
+            console: ConsoleFamily::Mr,
+            runtime: runtime.clone(),
+            inova_globals: globals.clone(),
+            ..Profile::default()
+        };
+        let mut app = App::with_profile(profile, Default::default());
+        let baseline = || ConsoleStatus {
+            state: 10,
+            operations: 4,
+            shim_set: 9,
+            ..ConsoleStatus::default()
+        };
+        let site = || HardwareSite {
+            runtime: &runtime,
+            globals: Some(&globals),
+            spinner_limit: 0,
+        };
+        let expected = [
+            ("lockpower", 63.0),
+            ("lockgain", 22.0),
+            ("lockphase", 6.0),
+            ("z0", -825.0),
+        ];
+        let request = Request::Set {
+            updates: expected
+                .iter()
+                .map(|(name, value)| (name.to_string(), Value::Real(*value)))
+                .collect(),
+            confirm: true,
+        };
+        let response = control::run_ddr(
+            "400-MR",
+            baseline(),
+            site(),
+            request,
+            None,
+            |payload, confirm, previous, _| {
+                assert_eq!(previous, 4);
+                assert_eq!(payload, "9,2,63,3,22,4,6,13,1,-825,");
+                let confirm = confirm.unwrap();
+                let mut next = ConsoleStatus {
+                    operations: 5,
+                    lock_power: 63,
+                    lock_gain: 22,
+                    lock_phase: 6,
+                    ..baseline()
+                };
+                assert!(!confirm(&next), "The outgoing z0 must be confirmed as well");
+                next.shims_low[1] = -825;
+                assert!(confirm(&next));
+                Ok(Some(next))
+            },
+        )
+        .unwrap();
+        assert_eq!(response.lock_calibration, expected);
+        let (send, response_channel) = mpsc::channel();
+        let logfile = tempfile::NamedTempFile::new().unwrap();
+        send.send((Ok(response), Ok(logfile.path().to_owned())))
+            .unwrap();
+        app.hardware_task = Some(Task {
+            response: response_channel,
+            sent: Instant::now(),
+            script: None,
+        });
+        app.poll_hardware();
+        assert!(app.hardware_task.is_none());
+        let procpar = fixtures.join("ddr/400mr-s2pul.par/procpar");
+        let next = app
+            .dds_experiment(procpar.clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(next.procpar, procpar);
+        assert_eq!(next.globals, globals);
+        assert_eq!(
+            next.lock_calibration,
+            expected
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect::<BTreeMap<_, _>>()
+        );
+
+        let over_limit = Request::Set {
+            updates: vec![("lockpower".to_owned(), Value::Real(64.0))],
+            confirm: true,
+        };
+        let error = control::run_ddr(
+            "400-MR",
+            baseline(),
+            site(),
+            over_limit,
+            None,
+            |_, _, _, _| {
+                panic!("DDS lock power above 63 dB must be rejected before XPARSER");
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("DDS lock power exceeds 63 dB"));
+    }
+}
+
 fn new_log(family: ConsoleFamily) -> Result<(fs::File, PathBuf)> {
     let directory = crate::instrument::native_acquisition_directory()?.join("logs");
     fs::create_dir_all(&directory)?;

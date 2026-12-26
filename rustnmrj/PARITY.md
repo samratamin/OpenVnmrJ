@@ -49,7 +49,7 @@ has the scope of its recorded configuration.
 | TCP warning uploads | Upload warnings can continue beyond the diagnostic budget. Verified with 1,030 successful warning-bearing FIDs, replay rejection on hard stop and truncated input with warnings included, and a split fault after a final-FID warning burst. Actual abort and stop acknowledgement retain their firmware deadlines. Legacy WERR/WEXP/WSU routing and broader replay end-status cases remain in the TCP and MAGICAL rows. |
 | DDS effective console profile | The effective console ID guards unsupported iCAT external triggering and ID-less bundle replay. Custom C sees the live ID for compilation without adding it to the archive. Original controller records compare the 30 and 40 ns plain custom delays for VARDDS and both iCAT profiles. Lowercase aliases and compiler auto-discovery are exercised. Compare remaining short-delay branches in stock 2D and solids sequences, including COSY, gCOSY, EXSY and twopul, and short delays inside hardware loops and ADC or offset tails. |
 | Legacy sample handling | Signed sample location and the detection bit are available through legacy readhw loc. The legacy eject read returns zero. Sample commands require one active numeric traymax=0 before submitting any write. Duplicate, absent, string and autosampler settings are rejected. The DDS simulator verifies interim polling during the full ten-second seating, nowait submission and no retry on confirmation timeout. Automated gripper/robot workflows and physical qualification remain open. |
-| DDS lock calibration | Exercise confirmed lockpower, lockgain, lockphase and z0 through the hardware worker and acquisition compiler, including the DDS 63 dB limit. Compare the separate INOVA console range with its firmware. |
+| DDS lock calibration | Confirmed lockpower, lockgain, lockphase and z0 pass through hardware readback, the App worker and the DDS experiment created by go. DDS rejects 64 dB before XPARSER. The reviewed INOVA firmware accepts 68 dB and the TCP simulator rejects 69 dB before sending a write. The original DDS startup capture compares all four calibration words. |
 | Mercury high/low-band metadata | Compare saved rfband spelling and frequency-derived channel routing. Compare saved dp metadata and completed FID width with an original Mercury archive, and keep compiler-to-legacy checks distinct from same-input regression checks. |
 | Attribution and scope | Complete the changed-file notices and align the component ledger with verified DD2 sequence and custom C coverage. |
 
@@ -695,6 +695,17 @@ has the scope of its recorded configuration.
   restoring the original reference-grid links. Formatting passed and Clippy
   completed with warnings. Robot workflows and physical-console
   qualification remain pending.
+
+- Lock calibration review. The DDS test checks the original XPARSER batch
+  and requires matching readback for lockpower, lockgain, lockphase and z0.
+  The hardware worker's response reaches the DDS experiment constructed
+  by plain go. DDS accepts 63 dB and rejects 64 dB before XPARSER. INOVA
+  accepts and confirms 68 dB and rejects 69 dB before issuing a write, in
+  line with the original X interpreter. The original DDS startup fixture
+  independently compares all four calibration words. The locked macOS
+  all-target/all-feature gate passed 255 tests and 1,204 DDS scenarios.
+  Formatting passed and Clippy completed with warnings. Physical
+  qualification remains pending.
 
 ## Physical-console qualification
 

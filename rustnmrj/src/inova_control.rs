@@ -1429,6 +1429,31 @@ mod tests {
     }
 
     #[test]
+    fn inova_lock_power_accepts_the_68_db_firmware_limit() {
+        let initial = status(0, IDLE, &[]);
+        let before = status(1, IDLE, &[(110, 31)]);
+        let after = status(2, IDLE, &[(110, 68)]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inova");
+        let request =
+            |power| Request::parse("sethw", &[text("lockpower"), Value::Real(power)], 1).unwrap();
+        let (address, simulator) =
+            console(initial, vec![("15\n", before), ("2\n3,2,68,15\n", after)]);
+        let result = run_at(address, request(68.0), &runtime, None, None, 0).unwrap();
+        assert_eq!(result.lock_calibration, [("lockpower", 68.0)]);
+        simulator.join().unwrap();
+
+        let (address, simulator) = console(initial, vec![("15\n", before)]);
+        let error = run_at(address, request(69.0), &runtime, None, None, 0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("integer from 0 to 68"),
+            "{error:#}"
+        );
+        simulator.join().unwrap();
+    }
+
+    #[test]
     fn confirmed_write_holds_the_console_when_a_fault_precedes_matching_readback() {
         let initial = status(0, IDLE, &[]);
         let before = status(1, IDLE, &[(82, 0x4040), (110, 31)]);

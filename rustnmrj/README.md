@@ -915,7 +915,9 @@ the configured limits before applying `sethw('spin',20)` and uses the
 saved `temp` limits and `vtc` when applying `sethw('temp',25)` or
 `sethw('vt','off')`. Commands can confirm the firmware's setpoint or return
 immediately with the existing `'nowait'` option. Simulator verification
-checks the original XPARSER words and the reply from the same console.
+checks the original XPARSER words and the reply from the same console. Confirmed
+`lockpower`, `lockgain`, `lockphase`, and `z0` carry into the next native `go`.
+DDS lock power is limited to 63 dB. INOVA uses its firmware limit of 68 dB.
 Manual `eject`, `insert`, and `sethw('eject','xoff')` require the site
 `conpar` to declare `traymax=0`. The DDS profiles also require
 `spintype='liquids'` in the site globals. Sample changes require idle

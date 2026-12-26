@@ -986,6 +986,25 @@ impl App {
         });
     }
 
+    fn dds_experiment(
+        &self,
+        procpar: PathBuf,
+        edits: BTreeMap<String, f64>,
+    ) -> anyhow::Result<ddr::DdsExperiment> {
+        Ok(ddr::DdsExperiment {
+            procpar,
+            runtime: self.profile.runtime.clone(),
+            globals: self.profile.vnmr_globals_file()?,
+            edits,
+            lock_calibration: self.hardware_lock_calibration.clone(),
+            decoupling: self
+                .recipe
+                .get("Hseq")
+                .map(|value| value.text().map(str::to_owned))
+                .transpose()?,
+        })
+    }
+
     fn start_acquisition(&mut self, program: Option<PathBuf>) -> anyhow::Result<String> {
         use anyhow::{Context, ensure};
         ensure!(
@@ -1048,18 +1067,7 @@ impl App {
                     })
                     .collect();
                 let source = if console.is_dds() {
-                    native_acquisition::Source::DdsExperiment(ddr::DdsExperiment {
-                        procpar,
-                        runtime: self.profile.runtime.clone(),
-                        globals: self.profile.vnmr_globals_file()?,
-                        edits,
-                        lock_calibration: self.hardware_lock_calibration.clone(),
-                        decoupling: self
-                            .recipe
-                            .get("Hseq")
-                            .map(|value| value.text().map(str::to_owned))
-                            .transpose()?,
-                    })
+                    native_acquisition::Source::DdsExperiment(self.dds_experiment(procpar, edits)?)
                 } else {
                     edits.extend(
                         self.hardware_lock_calibration
