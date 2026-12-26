@@ -42,6 +42,17 @@ Record any scoped runs, tool or fixture prerequisites, and lints reported by
 the toolchain. A scoped simulator matrix or locally supplied reference grid
 has the scope of its recorded configuration.
 
+## Independent review follow-ups
+
+| Review item | Evidence required |
+| --- | --- |
+| TCP warning uploads | Upload warnings can continue beyond the diagnostic budget. Verified with 1,030 successful warning-bearing FIDs, replay rejection on hard stop and truncated input with warnings included, and a split fault after a final-FID warning burst. Actual abort and stop acknowledgement retain their firmware deadlines. Legacy WERR/WEXP/WSU routing and broader replay end-status cases remain in the TCP and MAGICAL rows. |
+| DDS effective console profile | Guard iCAT external triggering using the connected console ID when procpar has no ID or a stale one. Compare 30 and 40 ns delays with original DD2 and VARDDS records. Exercise saved lowercase sequence aliases and custom C simulator cases with compiler auto-discovery. |
+| Legacy sample handling | Compare signed sample location, detection bit and eject read return against legacy readhw. Require a configured manual sample site before motion, reject autosamplers before XPARSER and test the ten-second DDS insertion, nowait and timeout. |
+| DDS lock calibration | Exercise confirmed lockpower, lockgain, lockphase and z0 through the hardware worker and acquisition compiler, including the DDS 63 dB limit. Compare the separate INOVA console range with its firmware. |
+| Mercury high/low-band metadata | Compare saved rfband spelling and frequency-derived channel routing. Compare saved dp metadata and completed FID width with an original Mercury archive, and keep compiler-to-legacy checks distinct from same-input regression checks. |
+| Attribution and scope | Complete the changed-file notices and align the component ledger with verified DD2 sequence and custom C coverage. |
+
 ## Verification history
 
 - TCP uplink warnings and archive recovery. The locked macOS suite passed all
@@ -646,6 +657,17 @@ has the scope of its recorded configuration.
   match the original. The locked macOS all-target/all-feature gate
   passed 245 tests and 1,198 DDS simulator scenarios. Formatting passed
   and Clippy completed with warnings. Physical qualification is pending.
+
+- TCP upload warning review. A 1,030-FID replay with one original-format
+  warning per FID completes and reports 32 individual codes plus the
+  remaining count. Replays interrupted by a hard stop or truncated payload
+  report the earlier warning and leave no partial archive. A loopback
+  warning burst after the final FID still reads the genuine split terminal
+  fault and preserves both FIDs. A real abort or CASE stop uses its own
+  acknowledgement deadline. Thirty-one focused INOVA and Mercury TCP tests
+  passed. The locked macOS all-target/all-feature gate passed 247 tests and
+  1,198 DDS simulator scenarios. Formatting passed and Clippy completed
+  with warnings. Physical qualification remains pending.
 
 ## Physical-console qualification
 

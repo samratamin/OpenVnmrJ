@@ -273,8 +273,10 @@ Resume acquisition, block-size clearing, automated sample changers and
 physical-console qualification remain pending.
 
 `rustnmrj --replay-inova-fid UPLOAD PROCPAR OUTPUT.fid` replays a captured FID
-stream into a new archive without opening a connection. It reports truncation
-and publishes the archive after decoding the expected FIDs.
+stream into a new archive without opening a connection. It publishes after
+decoding the expected FIDs. Warning codes stay visible if a hard stop or
+truncation interrupts replay. The first 32 upload warnings are reported
+individually, with an additional count for a longer run.
 
 ### 400-MR and DDR
 

@@ -459,6 +459,39 @@ mod upload {
     const BLOCK_COMPLETE: u32 = 12;
     const WARNING: u32 = 14;
     const MAX_SAMPLES: u32 = 8 * 1024 * 1024;
+    const REPORTED_WARNINGS: usize = 32;
+
+    #[derive(Default)]
+    pub(super) struct Warnings {
+        codes: Vec<i32>,
+        omitted: usize,
+    }
+
+    impl Warnings {
+        pub(super) fn record(&mut self, code: i32) -> bool {
+            if self.codes.len() < REPORTED_WARNINGS {
+                self.codes.push(code);
+                true
+            } else {
+                self.omitted = self.omitted.saturating_add(1);
+                false
+            }
+        }
+
+        pub(super) fn omitted_message(&self) -> Option<String> {
+            (self.omitted != 0).then(|| format!("{} additional warnings omitted", self.omitted))
+        }
+
+        fn append_to(&self, report: &mut String) {
+            use std::fmt::Write as _;
+            for code in &self.codes {
+                let _ = write!(report, "\nConsole warning {code}");
+            }
+            if let Some(summary) = self.omitted_message() {
+                let _ = write!(report, "\n{summary}");
+            }
+        }
+    }
 
     pub(crate) fn replay(input: &Path, procpar: &Path, output: &Path) -> Result<String> {
         ensure!(
@@ -473,15 +506,30 @@ mod upload {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let stream = File::open(input)
             .with_context(|| format!("Open captured upload stream {}", input.display()))?;
-        let mut warnings = Vec::new();
+        let mut warnings = Warnings::default();
         let upload = receive(
             BufReader::new(stream),
             staged.as_file_mut(),
             &layout,
             false,
-            |code| warnings.push(code),
-        )?;
-        ensure!(upload.early_end.is_none(), "{}", upload.failure_message());
+            |code| {
+                warnings.record(code);
+            },
+        );
+        match upload {
+            Ok(upload) if upload.early_end.is_none() => {}
+            Ok(upload) => {
+                let mut report = upload.failure_message();
+                warnings.append_to(&mut report);
+                bail!("{report}");
+            }
+            Err(error) if warnings.codes.is_empty() => return Err(error),
+            Err(error) => {
+                let mut report = String::new();
+                warnings.append_to(&mut report);
+                return Err(error.context(report.trim_start().to_owned()));
+            }
+        }
         staged.as_file().sync_all()?;
         fs::create_dir(output)
             .with_context(|| format!("Create new archive {}", output.display()))?;
@@ -503,10 +551,7 @@ mod upload {
             layout.count,
             output.display()
         );
-        for code in warnings {
-            use std::fmt::Write as _;
-            let _ = write!(&mut report, "\nConsole warning {code}");
-        }
+        warnings.append_to(&mut report);
         Ok(report)
     }
 
@@ -616,7 +661,6 @@ mod upload {
         output.write_all(&1_u32.to_be_bytes())?;
         let mut noise = [0.0_f32; 2];
         let mut next = 1;
-        let mut warning_count = 0;
         while next <= layout.count {
             let mut prefix = [0_u8; 6];
             input
@@ -641,8 +685,6 @@ mod upload {
                     &prefix == b"ENDDAT" || size == 0,
                     "Unexpected payload in INOVA warning"
                 );
-                ensure!(warning_count < 1024, "Too many INOVA warnings");
-                warning_count += 1;
                 warn(error as i32);
                 continue;
             }
@@ -903,8 +945,76 @@ mod upload {
             packets.truncate(packets.len() - 1);
             fs::write(&source, &packets).unwrap();
             let output = directory.path().join("truncated.fid");
-            assert!(replay(&source, &procpar, &output).is_err());
+            let error = replay(&source, &procpar, &output).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("Console warning 103"), "{message}");
+            assert!(message.contains("Truncated INOVA FID 2"), "{message}");
             assert!(!output.exists());
+
+            packets.truncate(6 + HEADER_BYTES + 8 + 6 + HEADER_BYTES);
+            packets.extend(b"ENDDAT");
+            for word in [0_u32, 0, 0, 0, 0, 0, 0, 0, 0, 15, 426, 0] {
+                packets.extend(word.to_be_bytes());
+            }
+            fs::write(&source, &packets).unwrap();
+            let output = directory.path().join("hard-error.fid");
+            let error = replay(&source, &procpar, &output).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("Console warning 103"), "{message}");
+            assert!(
+                message.contains("done code 15, error code 426"),
+                "{message}"
+            );
+            assert!(!output.exists());
+        }
+
+        #[test]
+        fn replay_keeps_acquiring_after_more_than_1024_warnings() {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("upload");
+            let procpar = directory.path().join("procpar");
+            let output = directory.path().join("complete.fid");
+            const FIDS: u32 = 1030;
+            fs::write(
+                &procpar,
+                format!(
+                    "np 1 1 65536 0 1 1 1 0 1 64\n1 4\n0\n\
+                     arraydim 1 1 65536 0 1 1 1 0 1 64\n1 {FIDS}\n0\n\
+                     dp 2 2 16 0 0 1 1 0 1 64\n1 \"n\"\n0\n"
+                ),
+            )
+            .unwrap();
+            let mut packets = Vec::new();
+            for index in 1..=FIDS {
+                packets.extend(b"ENDDAT");
+                for word in [index, 1, 8, 8, 4, 8, 0, 0, 0, WARNING, 103, 0] {
+                    packets.extend(word.to_be_bytes());
+                }
+                packet(
+                    &mut packets,
+                    index,
+                    8,
+                    FID_COMPLETE,
+                    &[index as i16, -5, -3, 42],
+                );
+            }
+            fs::write(&source, packets).unwrap();
+
+            let report = replay(&source, &procpar, &output).unwrap();
+            assert!(report.contains("Replayed 1030 complete FIDs"));
+            assert_eq!(
+                report.matches("Console warning 103").count(),
+                REPORTED_WARNINGS
+            );
+            assert!(
+                report.contains("998 additional warnings omitted"),
+                "{report}"
+            );
+            let dataset = Dataset::open(&output).unwrap();
+            assert_eq!(dataset.header.trace_count(), u64::from(FIDS));
+            let trace = dataset.trace(u64::from(FIDS) - 1).unwrap();
+            assert_eq!(trace.transients, 8);
+            assert_eq!(trace.points[0].re, FIDS as f32);
         }
     }
 }

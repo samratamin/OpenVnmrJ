@@ -712,19 +712,30 @@ impl Program {
             terminal_deadline: None,
         };
         let mut buffered = BufReader::new(&mut reader);
-        let mut upload = upload::receive(&mut buffered, &mut fid, &self.layout, true, |warning| {
-            log(format!("{family} warning {warning}"));
-        });
+        let mut warnings = upload::Warnings::default();
+        let mut report_warning = |warning| {
+            if warnings.record(warning) {
+                log(format!("{family} warning {warning}"));
+            }
+        };
+        let mut upload = upload::receive(
+            &mut buffered,
+            &mut fid,
+            &self.layout,
+            true,
+            &mut report_warning,
+        );
         buffered.get_mut().drain_status();
         if let Ok(outcome) = &mut upload
             && outcome.early_end.is_none()
         {
-            match after_final_fid(&mut buffered, |error| {
-                log(format!("{family} warning {error}"))
-            }) {
+            match after_final_fid(&mut buffered, report_warning) {
                 Ok(status) => outcome.early_end = status,
                 Err(error) => upload = Err(error),
             }
+        }
+        if let Some(summary) = warnings.omitted_message() {
+            log(format!("{family} {summary}"));
         }
         let reader = buffered.into_inner();
         let requires_cleanup = upload.is_err()
@@ -896,6 +907,13 @@ struct ControlMonitor {
     cleanup: CleanupNotice,
 }
 
+fn stop_deadline(abort: Option<Instant>, stop: Option<(Alert, Instant)>) -> Option<Instant> {
+    abort
+        .into_iter()
+        .chain(stop.map(|(_, deadline)| deadline))
+        .min()
+}
+
 impl ControlMonitor {
     fn start(
         stream: &mut TcpStream,
@@ -1022,7 +1040,8 @@ fn after_final_fid<F: Fn(String), S: Fn(control::Snapshot)>(
     mut warn: impl FnMut(i32),
 ) -> Result<Option<(u32, u32)>> {
     let probe = Instant::now() + RECEIVE_POLL;
-    for _ in 0..1024 {
+    let deadline = probe + ABORT_ACK_TIMEOUT;
+    loop {
         buffered.get_mut().drain_status();
         let stopping =
             buffered.get_ref().abort_sent || buffered.get_ref().monitor.cleanup.stop.is_some();
@@ -1044,14 +1063,20 @@ fn after_final_fid<F: Fn(String), S: Fn(control::Snapshot)>(
                 return Ok(None);
             }
         }
-        buffered.get_mut().terminal_deadline = Some(Instant::now() + ABORT_ACK_TIMEOUT);
+        let reader = buffered.get_mut();
+        let frame_deadline =
+            stop_deadline(reader.abort_deadline, reader.monitor.cleanup.stop).unwrap_or(deadline);
+        ensure!(
+            Instant::now() < frame_deadline,
+            "Timed out waiting for INOVA terminal status after the last FID"
+        );
+        reader.terminal_deadline = Some(deadline);
         let (done, error) = upload::end_status(&mut *buffered)?;
         if done != 14 {
             return Ok(Some((done, error)));
         }
         warn(error as i32);
     }
-    bail!("Too many INOVA warning packets after the last FID")
 }
 
 impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S> {
@@ -1086,9 +1111,11 @@ impl<F: Fn(String), S: Fn(control::Snapshot)> Read for AcquisitionInput<'_, F, S
                     "The console stopped without a terminal FID status",
                 ));
             }
-            if self
-                .terminal_deadline
-                .is_some_and(|limit| Instant::now() >= limit)
+            if self.abort_deadline.is_none()
+                && self.monitor.cleanup.stop.is_none()
+                && self
+                    .terminal_deadline
+                    .is_some_and(|limit| Instant::now() >= limit)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1735,6 +1762,11 @@ mod tests {
         ) {
             let mut mixed = Vec::new();
             send_fid(&mut mixed, 2, 11, [9, 8, 7, -6]);
+            if scenario == Scenario::SplitFinalTerminal {
+                for _ in 0..1025 {
+                    send_end_status(&mut mixed, [2, 0, 8, 8, 4, 8, 0, 0, 0, 14, 106, 0]);
+                }
+            }
             let mut terminal = Vec::new();
             let (done, error) = if scenario == Scenario::SplitFinalWarning {
                 (14, 105)
@@ -1805,6 +1837,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let cancellation = &cancel;
         let warnings = std::sync::Mutex::new(Vec::new());
+        let warning_summary = std::sync::Mutex::new(Vec::new());
         let notices = std::sync::Mutex::new(Vec::new());
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let log = |line: String| {
@@ -1827,6 +1860,9 @@ mod tests {
             }
             if let Some(code) = line.strip_prefix("INOVA warning ") {
                 warnings.lock().unwrap().push(code.parse::<u32>().unwrap());
+            }
+            if line.ends_with("additional warnings omitted") {
+                warning_summary.lock().unwrap().push(line.clone());
             }
             if line.contains("channel 1 ") {
                 notices.lock().unwrap().push(line);
@@ -1909,6 +1945,13 @@ mod tests {
         simulator.join().unwrap();
         let notices = notices.into_inner().unwrap().join("\n");
         assert!(notices.contains("warning (done 14, event 107)"));
+        let expected_with_burst = [103].into_iter().chain([106; 31]).collect::<Vec<_>>();
+        let summary = warning_summary.into_inner().unwrap();
+        if scenario == Scenario::SplitFinalTerminal {
+            assert_eq!(summary, ["INOVA 994 additional warnings omitted"]);
+        } else {
+            assert!(summary.is_empty());
+        }
         assert_eq!(
             warnings.into_inner().unwrap(),
             match scenario {
@@ -1918,8 +1961,8 @@ mod tests {
                 | Scenario::Interrupted
                 | Scenario::FirmwareError
                 | Scenario::FirmwareErrorWithoutTerminal
-                | Scenario::SplitFinalTerminal
                 | Scenario::DelayedFinalTerminal => &[103],
+                Scenario::SplitFinalTerminal => &expected_with_burst,
                 Scenario::SplitFinalWarning => &[103, 105],
                 Scenario::Busy | Scenario::Reject | Scenario::DownloadError => &[],
             }
@@ -2148,6 +2191,21 @@ mod tests {
     #[test]
     fn split_warning_after_the_final_fid_keeps_success() {
         run_scenario(Scenario::SplitFinalWarning);
+    }
+
+    #[test]
+    fn terminal_warning_budget_does_not_shorten_acknowledgement() {
+        let warning_limit = Instant::now();
+        let stop_limit = warning_limit + ABORT_ACK_TIMEOUT - RECEIVE_POLL;
+        let abort_limit = warning_limit + ABORT_ACK_TIMEOUT;
+        let pick = |abort, stop| stop_deadline(abort, stop).unwrap_or(warning_limit);
+        assert_eq!(pick(None, None), warning_limit);
+        assert_eq!(pick(Some(abort_limit), None), abort_limit);
+        assert_eq!(pick(None, Some((ABORT_NOTICE, stop_limit))), stop_limit);
+        assert_eq!(
+            pick(Some(abort_limit), Some((ABORT_NOTICE, stop_limit))),
+            stop_limit
+        );
     }
 
     #[test]
