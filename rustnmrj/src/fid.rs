@@ -614,6 +614,40 @@ pub(crate) fn import_archive_records(
     Ok((updated, changed.into_iter().collect()))
 }
 
+pub(crate) fn copy_archive_record(
+    base: &[u8],
+    incoming: &[u8],
+    from: &str,
+    to: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut name = to.bytes();
+    ensure!(
+        name.next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            && name.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        "Invalid VNMR destination parameter name {to:?}"
+    );
+    let (source, source_legacy) = decode_archive_records(incoming);
+    let Some((_, range)) = parameter_records_for_edit(&source, Some(from))?.remove(from) else {
+        return Ok(None);
+    };
+    let recorded = &source[range];
+    let remainder = recorded
+        .strip_prefix(from)
+        .context("Invalid VNMR source parameter name")?;
+    let renamed = format!("{to}{remainder}\n");
+    let (destination, _) = decode_archive_records(base);
+    parameter_records_for_edit(&destination, Some(to))?;
+    let copied = overlay_archive_records(base, renamed.as_bytes(), |name, _| name == to)?;
+    let copied = if source_legacy && base.is_ascii() {
+        let text = std::str::from_utf8(&copied)?;
+        text.chars().map(|character| character as u8).collect()
+    } else {
+        copied
+    };
+    Ok(Some(copied))
+}
+
 fn replace_archive_values(
     base: &[u8],
     incoming: &[u8],

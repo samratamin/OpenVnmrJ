@@ -1,0 +1,12 @@
+rnClone 2 2 12 0 0 2 3 16384 0 64
+2 "one"
+"two"
+3 "one" "two" "three"
+rnSecond 2 2 12 0 0 2 3 16384 0 64
+2 "one"
+"two"
+3 "one" "two" "three"
+rnRestore 2 2 12 0 0 2 3 16384 0 64
+2 "one"
+"two"
+3 "one" "two" "three"

@@ -282,6 +282,9 @@ impl App {
                     Request::Call(name, args, wanted) if name == "groupcopy" => {
                         self.groupcopy(&args).map(|()| Some(vec![None; wanted]))
                     }
+                    Request::Call(name, args, wanted) if name == "paramcopy" => {
+                        self.paramcopy(&args, wanted).map(Some)
+                    }
                     Request::Call(name, args, wanted) if name == "getvalue" => {
                         self.getvalue(&args, wanted).map(Some)
                     }
@@ -583,6 +586,60 @@ impl App {
             }
             (incoming, names.into_iter().collect())
         };
+        self.install_copied_tree(destination, bytes, names)
+    }
+
+    fn paramcopy(&mut self, arguments: &[Value], wanted: usize) -> Result<ReturnSlots> {
+        let [from, to, trees @ ..] = arguments else {
+            bail!("Use paramcopy(fromVar, toVar[, fromTree[, toTree]])");
+        };
+        ensure!(
+            trees.len() <= 2,
+            "Use paramcopy(fromVar, toVar[, fromTree[, toTree]])"
+        );
+        let tree = |index: usize| -> Result<ParameterTree> {
+            trees
+                .get(index)
+                .map_or(Ok(ParameterTree::Current), |value| {
+                    ParameterTree::parse(value.text()?)
+                })
+        };
+        let from = from.text()?;
+        let to = to.text()?;
+        let source = tree(0)?;
+        let destination = tree(1)?;
+        ensure!(
+            !matches!(
+                destination,
+                ParameterTree::Global | ParameterTree::SystemGlobal
+            ),
+            "paramcopy to GLOBAL and SYSTEMGLOBAL is pending"
+        );
+        let incoming = self.tree_records(source)?;
+        let base = self.tree_records(destination)?;
+        let copied = crate::fid::copy_archive_record(&base, &incoming, from, to)?;
+        let mut returns = vec![None; wanted];
+        if let Some(bytes) = copied {
+            if source != destination || from != to {
+                self.install_copied_tree(destination, bytes, vec![to.to_owned()])?;
+            }
+            if let Some(first) = returns.first_mut() {
+                *first = Some(Value::Real(1.0));
+            }
+        } else if let Some(first) = returns.first_mut() {
+            *first = Some(Value::Real(0.0));
+        } else {
+            bail!("paramcopy: parameter {from:?} does not exist");
+        }
+        Ok(returns)
+    }
+
+    fn install_copied_tree(
+        &mut self,
+        destination: ParameterTree,
+        bytes: Vec<u8>,
+        names: Vec<String>,
+    ) -> Result<()> {
         match destination {
             ParameterTree::Current => {
                 let path = self
@@ -613,7 +670,7 @@ impl App {
                 )?);
             }
             ParameterTree::Global | ParameterTree::SystemGlobal => {
-                unreachable!("Validated groupcopy destination")
+                unreachable!("Validated parameter-copy destination")
             }
         }
         Ok(())

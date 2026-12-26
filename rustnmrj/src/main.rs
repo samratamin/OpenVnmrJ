@@ -3842,6 +3842,102 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
     }
 
     #[test]
+    fn paramcopy_matches_original_renamed_arrays_and_return_status() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/groupcopy");
+        let source = fixtures.join("source.procpar");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("procpar");
+        std::fs::copy(&source, &path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.recall_parameters(path, false).unwrap();
+        app.run_command(
+            &format!(
+                "fread('{}','usertree','reset') paramcopy('rnBoth','rnClone','usertree'):$ok \
+                 create('rnSecond','real') setprotect('rnSecond','set',15) paramcopy('rnClone','rnSecond') \
+                 paramcopy('rnClone','rnBack','current','processed') paramcopy('rnBack','rnRestore','processed') \
+                 paramcopy('rnAbsent','rnClone','usertree'):$missing echo('copy results',$ok,$missing)",
+                source.display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(
+            app.transcript
+                .lines()
+                .any(|line| line == "copy results 1 0")
+        );
+        let (current, _) = app.current_parameter_records().unwrap();
+        let selected = fid::overlay_archive_records(&[], &current, |name, _| {
+            matches!(name, "rnClone" | "rnSecond" | "rnRestore")
+        })
+        .unwrap();
+        let original = std::fs::read(fixtures.join("original-paramcopy.procpar")).unwrap();
+        let expected = fid::overlay_archive_records(&[], &original, |_, _| true).unwrap();
+        let selected = std::str::from_utf8(&selected)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let expected = std::str::from_utf8(&expected)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
+        assert_eq!(
+            app.processed_parameters()
+                .unwrap()
+                .values("rnBack")
+                .unwrap(),
+            ["one", "two"]
+        );
+
+        app.run_command(
+            "$sentinel=37 paramcopy('rnClone','rnClone'):$again,$sentinel \
+             paramcopy('rnClone','rnClone','current','usertree') echo('self copy',$again,$sentinel)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.lines().any(|line| line == "self copy 1 37"));
+        assert_eq!(
+            app.user_parameters
+                .as_ref()
+                .unwrap()
+                .parameters
+                .values("rnClone")
+                .unwrap(),
+            ["one", "two"],
+        );
+
+        app.run_command("paramcopy('rnAbsent','rnClone')", false);
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("does not exist")
+        );
+        assert_eq!(
+            app.current_parameters().unwrap().values("rnClone").unwrap(),
+            ["one", "two"]
+        );
+
+        let latin = b"rnFrom 2 2 8 0 0 1 1 0 1 64\n1 \"caf\xe9\"\n0\n";
+        let ascii = b"rnTo 2 2 8 0 0 1 1 0 1 64\n1 \"abc\"\n0\n";
+        let copied = fid::copy_archive_record(ascii, latin, "rnFrom", "rnTo")
+            .unwrap()
+            .unwrap();
+        assert!(copied.windows(4).any(|bytes| bytes == b"caf\xe9"));
+        assert_eq!(
+            fid::Parameters::load_bytes(&copied).unwrap().text("rnTo"),
+            Some("café")
+        );
+        let duplicate = [ascii.as_slice(), ascii.as_slice()].concat();
+        assert!(fid::copy_archive_record(&duplicate, latin, "rnFrom", "rnTo").is_err());
+    }
+
+    #[test]
     fn rtv_copies_full_saved_records_and_runs_the_current_fixpar_once() {
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("system");
