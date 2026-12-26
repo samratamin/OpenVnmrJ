@@ -3447,6 +3447,126 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
     }
 
     #[test]
+    fn parameter_edit_commands_match_original_create_groups_and_array_destruction() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        let command = format!(
+            "rt('{}')\n\
+             create('rnReal','real'):$a create('rnFlag','flag'):$b create('rnDelay','delay')\n\
+             create('rnFreq','frequency') create('rnInt','integer') create('rnPulse','pulse')\n\
+             create('rnText','string','current','first'):$c\n\
+             create('rnText','string','current','second'):$d echo('created',$a,$b,$c,$d,rnText)\n\
+             setgroup('rnText','display') setgroup('rnDelay','processing')\n\
+             setvalue('rnReal',3) setvalue('rnReal',8,2) setvalue('rnReal',5,3)\n\
+             getvalue('rnReal','size','current'):$n echo('array',$n,rnReal[2],rnReal[3])\n\
+             destroy('rnReal','current',2):$a\n\
+             getvalue('rnReal','size','current'):$n echo('destroy-index',$a,$n,rnReal[2])\n\
+             destroy('rnMissing'):$a echo('missing',$a)\n\
+             setprotect('rnDelay','on',32) destroy('rnDelay'):$a echo('protected-destroy',$a)\n\
+             setvalue('rnFlag','y')\n\
+             create('rnReal','integer','usertree',63)\n\
+             getvalue('rnReal','usertree'):$i echo('scratch',$i,'current',rnReal)",
+            archive.display(),
+        );
+        app.run_command(&command, false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for expected in [
+            "created 1 1 1 0 first",
+            "array 3 8 5",
+            "destroy-index 1 2 5",
+            "missing 0",
+            "protected-destroy 1",
+            "scratch 63 current 3",
+        ] {
+            assert!(
+                app.transcript.lines().any(|line| line == expected),
+                "Missing {expected}"
+            );
+        }
+        let expected = include_bytes!("../tests/fixtures/parameter-editing/original.procpar");
+        let parameters = fid::Parameters::load_bytes(expected).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("native.par");
+        app.run_command(&format!("SVP('{}')", path.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let bytes = std::fs::read(path.join("procpar")).unwrap();
+        let saved = fid::Parameters::load_bytes(&bytes).unwrap();
+        let original_masks = fid::archive_protection_masks(expected).unwrap();
+        let native_masks = fid::archive_protection_masks(&bytes).unwrap();
+        for (name, values) in parameters.iter() {
+            assert_eq!(saved.values(name), Some(values), "{name}");
+            assert_eq!(saved.group(name), parameters.group(name), "{name}");
+            assert_eq!(saved.is_string(name), parameters.is_string(name), "{name}");
+            assert_eq!(
+                saved.bounds(name, &parameters),
+                parameters.bounds(name, &parameters),
+                "{name}"
+            );
+            assert_eq!(original_masks[name], native_masks[name], "{name}");
+        }
+        assert!(saved.values("rnDelay").is_none());
+        assert!(
+            app.processed_parameters()
+                .unwrap()
+                .values("rnReal")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn destroying_grouped_array_members_recalculates_saved_dimensions() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("native.par");
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(
+            &format!(
+                "rt('{}') create('rnA') create('rnB') create('rnC') \
+                 setvalue('rnA',1) setvalue('rnA',2,2) \
+                 setvalue('rnB',3) setvalue('rnB',4,2) \
+                 setvalue('rnC',5) setvalue('rnC',6,2) setvalue('rnC',7,3) \
+                 setvalue('ni',4) setvalue('ni2',2) create('rcvrs','string','current','yy') \
+                 setvalue('array','(rnA,rnB),rnC') \
+                 destroy('rnA'):$a write('line3','first %d %s %g %g %g',$a,array,arraydim,arrayelemts,acqcycles) \
+                 destroy('rnC'):$a write('line3','second %d %s %g %g %g',$a,array,arraydim,arrayelemts,acqcycles) \
+                 write('line3','gain %g %d %% %s',1.25,4.9,'ok'):$msg \
+                 write('line3','returned <%s>',$msg) SVP('{}')",
+                archive.display(), path.display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for line in [
+            "first 1 rnB,rnC 48 4 48",
+            "second 1 rnB 16 3 16",
+            "returned <gain 1.25 4 % ok>",
+        ] {
+            assert!(
+                app.transcript.lines().any(|actual| actual == line),
+                "{line}"
+            );
+        }
+        assert!(
+            !app.transcript
+                .lines()
+                .any(|line| line == "gain 1.25 4 % ok")
+        );
+        let loaded = fid::Parameters::open(&path.join("procpar")).unwrap();
+        let expected = include_bytes!("../tests/fixtures/parameter-editing/original-array.procpar");
+        for (name, values) in fid::Parameters::load_bytes(expected).unwrap().iter() {
+            assert_eq!(loaded.values(name), Some(values), "{name}");
+        }
+        assert!(loaded.values("rnA").is_none() && loaded.values("rnC").is_none());
+    }
+
+    #[test]
     fn setprotect_uses_current_and_user_metadata_without_changing_values() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("procpar");

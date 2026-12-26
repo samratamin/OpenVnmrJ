@@ -1,7 +1,7 @@
 use crate::{
     App,
     appdirs::AppDirs,
-    fid::{ImportMode, Parameters},
+    fid::{EditedRecord, ImportMode, Parameters, RecordEdit},
     magic::{self, ReturnSlots, SavedArray, Value},
     native::{self, Command},
 };
@@ -161,7 +161,41 @@ fn format_message(pattern: &str, arguments: &[Value]) -> Result<String> {
             Some('s') => {
                 message.push_str(&values.next().context("Missing value for %s")?.display())
             }
-            _ => bail!("Only %s and %% are implemented for write('error')"),
+            Some('d') => {
+                let value = values.next().context("Missing value for %d")?.display();
+                let number = value
+                    .parse::<f64>()
+                    .context("Expected a real value for %d")?
+                    .trunc();
+                ensure!(
+                    (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number),
+                    "The %d value exceeds the VNMR integer range"
+                );
+                message.push_str(&(number as i32).to_string());
+            }
+            Some('g') => {
+                let value = values.next().context("Missing value for %g")?.display();
+                let number = value
+                    .parse::<f64>()
+                    .context("Expected a real value for %g")?;
+                ensure!(number.is_finite(), "Expected a finite value for %g");
+                let mut buffer = [0; 48];
+                // MAGICAL uses printf's default six significant digits for %g.
+                let size = unsafe {
+                    libc::snprintf(
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        c"%g".as_ptr(),
+                        number,
+                    )
+                };
+                ensure!(
+                    size >= 0 && (size as usize) < buffer.len(),
+                    "Cannot format the %g value"
+                );
+                message.push_str(std::str::from_utf8(&buffer[..size as usize])?);
+            }
+            _ => bail!("Supported write formats are %s, %d, %g and %%"),
         }
     }
     ensure!(values.next().is_none(), "Too many values for write format");
@@ -282,6 +316,9 @@ impl App {
             for key in ["rp", "lp", "lb", "fn"] {
                 if !names.iter().any(|name| name == key)
                     && !self.recipe.contains_key(key)
+                    && self
+                        .current_parameters()
+                        .is_some_and(|params| params.values(key).is_some())
                     && let Ok(value) = self.read_parameter(key, 1)
                 {
                     let active = self
@@ -451,6 +488,218 @@ impl App {
             self.apply_current_parameter_records(path, bytes, notes, changed)?;
         }
         Ok(())
+    }
+
+    fn editable_parameter_records(
+        &self,
+        tree: ParameterTree,
+    ) -> Result<(PathBuf, Vec<u8>, String)> {
+        match tree {
+            ParameterTree::Current => {
+                let path = self
+                    .current_procpar()
+                    .context("Open a VNMR experiment first")?;
+                let (records, notes) = self.current_parameter_records()?;
+                Ok((path, records, notes))
+            }
+            ParameterTree::User => Ok(self.user_parameters.as_ref().map_or_else(
+                || (PathBuf::from("usertree"), Vec::new(), String::new()),
+                |tree| (tree.path.clone(), tree.bytes.to_vec(), tree.notes.clone()),
+            )),
+            _ => bail!("Parameter editing currently supports CURRENT and USERTREE"),
+        }
+    }
+
+    fn install_edited_records(
+        &mut self,
+        tree: ParameterTree,
+        path: PathBuf,
+        records: Vec<u8>,
+        notes: String,
+        changed: Vec<String>,
+    ) -> Result<()> {
+        if tree == ParameterTree::Current {
+            self.apply_current_parameter_records(path, records, notes, changed)
+        } else {
+            self.user_parameters =
+                Some(super::RecalledParameters::from_bytes(path, records, notes)?);
+            Ok(())
+        }
+    }
+
+    fn edit_parameter_command(
+        &mut self,
+        command: &str,
+        args: &[Value],
+        wanted: usize,
+    ) -> Result<Vec<Value>> {
+        let [name, arguments @ ..] = args else {
+            bail!("{command} requires a parameter name");
+        };
+        let name = name.text()?;
+        let target = |argument: Option<&Value>| {
+            ParameterTree::parse(argument.map(Value::text).transpose()?.unwrap_or("current"))
+        };
+        let index = |value: &Value| -> Result<usize> {
+            let value = value
+                .display()
+                .trim_ascii()
+                .parse::<f64>()
+                .context("Expected a parameter index")?;
+            ensure!(
+                (0.0..=1_000_000.0).contains(&value),
+                "Invalid VNMR parameter index"
+            );
+            Ok(value as usize)
+        };
+        let (tree, edit) = match (command, arguments) {
+            ("create", []) => (
+                ParameterTree::Current,
+                RecordEdit::Create {
+                    kind: "real",
+                    initial: None,
+                },
+            ),
+            ("create", [kind]) => (
+                ParameterTree::Current,
+                RecordEdit::Create {
+                    kind: kind.text()?,
+                    initial: None,
+                },
+            ),
+            ("create", [kind, tree]) => (
+                target(Some(tree))?,
+                RecordEdit::Create {
+                    kind: kind.text()?,
+                    initial: None,
+                },
+            ),
+            ("create", [kind, tree, value]) => (
+                target(Some(tree))?,
+                RecordEdit::Create {
+                    kind: kind.text()?,
+                    initial: Some(value),
+                },
+            ),
+            ("destroy", []) => (ParameterTree::Current, RecordEdit::Destroy { index: 0 }),
+            ("destroy", [tree]) => (target(Some(tree))?, RecordEdit::Destroy { index: 0 }),
+            ("destroy", [tree, item]) => (
+                target(Some(tree))?,
+                RecordEdit::Destroy {
+                    index: index(item)?.max(1),
+                },
+            ),
+            ("setgroup", [group, optional @ ..]) if optional.len() <= 1 => {
+                let group = match group.text()? {
+                    "all" => 0,
+                    "sample" => 1,
+                    "acquisition" => 2,
+                    "processing" => 3,
+                    "display" => 4,
+                    "spin" => 5,
+                    group => bail!("Unknown VNMR parameter group {group:?}"),
+                };
+                (target(optional.first())?, RecordEdit::SetGroup(group))
+            }
+            ("setvalue", [value]) => (
+                ParameterTree::Current,
+                RecordEdit::SetValue { index: 1, value },
+            ),
+            ("setvalue", [value, option]) => {
+                if let Ok(position) = index(option) {
+                    (
+                        ParameterTree::Current,
+                        RecordEdit::SetValue {
+                            index: position,
+                            value,
+                        },
+                    )
+                } else {
+                    (
+                        target(Some(option))?,
+                        RecordEdit::SetValue { index: 1, value },
+                    )
+                }
+            }
+            ("setvalue", [value, position, tree]) => (
+                target(Some(tree))?,
+                RecordEdit::SetValue {
+                    index: index(position)?,
+                    value,
+                },
+            ),
+            _ => bail!("Wrong arguments for {command}"),
+        };
+        let (path, records, notes) = self.editable_parameter_records(tree)?;
+        if let RecordEdit::Destroy { index } = edit {
+            let mut updated = records;
+            let mut changed = Vec::new();
+            for name in name.split_ascii_whitespace() {
+                match crate::fid::edit_record(&updated, name, RecordEdit::Destroy { index })? {
+                    EditedRecord::Changed(records) => {
+                        updated = records;
+                        if tree == ParameterTree::Current && index == 0 {
+                            let limit = Parameters::open(&self.profile.runtime.join("conpar"))
+                                .ok()
+                                .and_then(|system| system.number("numrcvrs"))
+                                .filter(|count| count.is_finite() && *count >= 1.0)
+                                .map_or(1, |count| count.round() as usize);
+                            if let Some(records) =
+                                crate::fid::remove_array_member(&updated, name, limit)?
+                            {
+                                updated = records;
+                                changed.extend(
+                                    ["array", "arraydim", "arrayelemts", "acqcycles"]
+                                        .map(str::to_owned),
+                                );
+                            }
+                        }
+                        changed.push(name.to_owned());
+                    }
+                    EditedRecord::InvalidIndex if wanted == 0 => {
+                        self.append_transcript(&format!(
+                            "destroy: {name} index {index} does not exist"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let removed = !changed.is_empty();
+            if removed {
+                self.install_edited_records(tree, path, updated, notes, changed)?;
+            } else if wanted == 0 && index == 0 {
+                bail!("destroy: parameter {name:?} does not exist");
+            }
+            return Ok(if wanted == 0 {
+                Vec::new()
+            } else {
+                vec![Value::Real(f64::from(removed))]
+            });
+        }
+
+        let mut output = Vec::new();
+        match crate::fid::edit_record(&records, name, edit)? {
+            EditedRecord::Changed(records) => {
+                let changed = if command == "setgroup" {
+                    Vec::new()
+                } else {
+                    vec![name.to_owned()]
+                };
+                self.install_edited_records(tree, path, records, notes, changed)?;
+                if command == "create" && wanted > 0 {
+                    output.push(Value::Real(1.0));
+                }
+            }
+            EditedRecord::Exists if wanted > 0 => output.push(Value::Real(0.0)),
+            EditedRecord::Exists if arguments.len() >= 3 => {}
+            EditedRecord::Exists => bail!("create: parameter {name:?} already exists"),
+            EditedRecord::Missing if wanted > 0 && command == "setvalue" => {}
+            EditedRecord::Missing => bail!("{command}: parameter {name:?} does not exist"),
+            EditedRecord::InvalidIndex => {
+                self.append_transcript(&format!("setvalue: {name} index does not exist"));
+            }
+        }
+        Ok(output)
     }
 
     fn setprotect(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
@@ -1227,6 +1476,9 @@ impl App {
                     Vec::new()
                 }));
             }
+            "create" | "destroy" | "setgroup" | "setvalue" => {
+                return self.edit_parameter_command(name, args, wanted).map(Some);
+            }
             "setprotect" => return self.setprotect(args, wanted).map(Some),
             "fread" => {
                 self.read_parameter_file(args)?;
@@ -1303,11 +1555,19 @@ impl App {
                 let [target, pattern, arguments @ ..] = args else {
                     bail!("write requires a display target and format");
                 };
+                let target = target.text()?;
                 ensure!(
-                    wanted == 0 && target.text()? == "error",
-                    "Only write('error', ...) is implemented"
+                    matches!(target, "error" | "line1" | "line2" | "line3"),
+                    "Supported write destinations are error and line1 through line3"
+                );
+                ensure!(
+                    wanted == 0 || wanted == 1 && target == "line3",
+                    "Only write('line3', ...) returns formatted text"
                 );
                 let message = format_message(pattern.text()?, arguments)?;
+                if wanted == 1 {
+                    return Ok(Some(vec![Value::Text(message)]));
+                }
                 self.append_transcript(&message);
                 self.notice = Some(message);
                 return Ok(Some(Vec::new()));

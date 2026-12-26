@@ -3,6 +3,8 @@
 // Modified for RustNMRJ. See rustnmrj/NOTICE.md.
 
 use anyhow::{Context, Result, bail, ensure};
+mod record_edit;
+pub(crate) use record_edit::{EditedRecord, RecordEdit, edit_record, remove_array_member};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -719,6 +721,13 @@ pub(crate) fn merge_locked_archive_records(
 }
 
 fn parameter_records(text: &str) -> Result<BTreeMap<String, (u8, std::ops::Range<usize>)>> {
+    parameter_records_for_edit(text, None)
+}
+
+fn parameter_records_for_edit(
+    text: &str,
+    edited: Option<&str>,
+) -> Result<BTreeMap<String, (u8, std::ops::Range<usize>)>> {
     let mut tokens = Tokens::new(text);
     let mut records = BTreeMap::new();
     while let Some(name) = tokens.next()? {
@@ -737,6 +746,10 @@ fn parameter_records(text: &str) -> Result<BTreeMap<String, (u8, std::ops::Range
                 ensure!(tokens.next()?.is_some(), "Missing {section} for {name}");
             }
         }
+        ensure!(
+            edited != Some(name.as_str()) || !records.contains_key(&name),
+            "Cannot edit duplicated VNMR parameter {name:?}"
+        );
         records.insert(name, (group, start..tokens.range.end));
     }
     Ok(records)
