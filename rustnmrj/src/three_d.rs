@@ -212,6 +212,7 @@ pub(crate) fn make_coefficient_file(
 // The complete layout is F2, F1, F3, then four hypercomplex lanes.
 pub(crate) struct Volume {
     pub(crate) sizes: [usize; 3],
+    phases: [[f64; 2]; 3],
     points: Vec<[f32; 4]>,
     rows: [Vec<[f32; 2]>; 4],
     raw_blocks: usize,
@@ -223,6 +224,9 @@ pub(crate) struct Volume {
 struct TransformPlan {
     acquired: [usize; 3],
     sizes: [usize; 3],
+    phases: [[f64; 2]; 3],
+    time_dc: [bool; 3],
+    spectral_dc: [bool; 3],
     ntype: [bool; 2],
 }
 
@@ -258,7 +262,7 @@ impl TransformPlan {
             current.text("pmode") == Some("full"),
             "3D Fourier processing requires full hypercomplex mode"
         );
-        for flag in ["fiddc3d", "specdc3d", "ptspec3d", "dcrmv"] {
+        for flag in ["ptspec3d", "dcrmv"] {
             ensure!(
                 !current
                     .text(flag)
@@ -267,6 +271,7 @@ impl TransformPlan {
             );
         }
         let mut sizes = [0; 3];
+        let mut phases = [[0.0; 2]; 3];
         for (axis, (suffix, acquired)) in ["1", "2", ""].into_iter().zip([n1, n2, n3]).enumerate() {
             let fn_name = format!("fn{suffix}");
             let method = format!("proc{suffix}");
@@ -279,7 +284,16 @@ impl TransformPlan {
                 current.text(&display).or_else(|| current.text("dmg")) == Some("ph"),
                 "3D processing option {display} requires phased display"
             );
-            for parameter in ["rp", "lp", "lsfid", "phfid", "lsfrq"] {
+            for (value, parameter) in phases[axis].iter_mut().zip(["rp", "lp"]) {
+                let key = format!("{parameter}{suffix}");
+                if current.values(&key).is_some() {
+                    *value = current
+                        .number(&key)
+                        .filter(|value| (*value as f32).is_finite())
+                        .with_context(|| format!("Invalid saved 3D phase {key}"))?;
+                }
+            }
+            for parameter in ["lsfid", "phfid", "lsfrq"] {
                 let key = format!("{parameter}{suffix}");
                 ensure!(
                     current.number(&key).unwrap_or_default() == 0.0,
@@ -326,6 +340,19 @@ impl TransformPlan {
             sizes.iter().product::<usize>() <= 8 * 1024 * 1024,
             "Requested 3D processing exceeds 8 million hypercomplex points"
         );
+        let read_dc = |name| {
+            let flags = current.text(name).unwrap_or_default().as_bytes();
+            [1, 2, 0].map(|dimension| matches!(flags.get(dimension), Some(b'y' | b'Y')))
+        };
+        let time_dc = read_dc("fiddc3d");
+        let spectral_dc = read_dc("specdc3d");
+        ensure!(
+            time_dc
+                .into_iter()
+                .zip([n1, n2, n3])
+                .all(|(active, points)| !active || points >= 16),
+            "3D time-domain DC correction needs at least 16 acquired complex points on each active axis"
+        );
         let mut modes = current.text("ntype3d").unwrap_or_default().chars();
         let mut ntype = [false; 2];
         for value in &mut ntype {
@@ -334,8 +361,49 @@ impl TransformPlan {
         Ok(Self {
             acquired: [n1, n2, n3],
             sizes,
+            phases,
+            time_dc,
+            spectral_dc,
             ntype,
         })
+    }
+}
+
+fn baseline(length: usize, sample: impl Fn(usize) -> f32) -> [f32; 2] {
+    const MAX_SPEC_DCPTS: usize = 351;
+    let edge = (1 + 2 * (length / 40)).min(MAX_SPEC_DCPTS);
+    let spacing = length - edge;
+    let average = |start| (start..start + edge).map(&sample).sum::<f32>() / edge as f32;
+    let left = average(0);
+    let right = average(spacing);
+    let tilt = (left - right) / spacing as f32;
+    [-left - tilt * (edge / 2) as f32, tilt]
+}
+
+pub(crate) fn phase_parameter(name: &str) -> bool {
+    matches!(name.strip_suffix(['1', '2']).unwrap_or(name), "rp" | "lp")
+}
+
+fn phase_vector(points: usize, [zero, first]: [f64; 2]) -> Option<Vec<Complex32>> {
+    if zero.abs() <= 0.005 && first.abs() <= 0.005 {
+        return None;
+    }
+    Some(
+        (0..points)
+            .map(|point| {
+                let fraction = point as f64 / (points - 1) as f64;
+                let (sin, cos) = (zero + first * (1.0 - fraction)).to_radians().sin_cos();
+                Complex32::new(cos as f32, -sin as f32)
+            })
+            .collect(),
+    )
+}
+
+fn apply_phase(data: &mut [Complex32], phase: Option<&[Complex32]>) {
+    if let Some(phase) = phase {
+        for (value, &rotation) in data.iter_mut().zip(phase) {
+            *value *= rotation;
+        }
     }
 }
 
@@ -447,7 +515,10 @@ impl Volume {
         let volume =
             fid::overlay_archive_records(&[], acquired, |_, group| matches!(group, 1 | 2 | 5))?;
         let volume = fid::overlay_archive_records(&volume, current, |name, group| {
-            fid::processing_group(group) || apodization_parameter(name)
+            fid::processing_group(group)
+                || apodization_parameter(name)
+                || phase_parameter(name)
+                || matches!(name, "fiddc3d" | "specdc3d")
         })?;
         let sizes = ["fn1", "fn2", "fn"].into_iter().zip(self.sizes);
         let edits = sizes
@@ -500,8 +571,11 @@ impl Volume {
         for size in [0, n3, self.raw_direct_bytes, self.raw_dp_flag] {
             push_size(&mut header, size);
         }
-        // Initial dense mode has zero-order and first-order phase zero on all axes.
-        header.extend_from_slice(&[0; 24]);
+        for axis in [2, 0, 1] {
+            for phase in self.phases[axis] {
+                header.extend_from_slice(&(phase as f32).to_le_bytes());
+            }
+        }
         let last_column = (0..n1).map(|f1| self.points[((n2 - 1) * n1 + f1) * n3 + n3 - 1]);
         let mut maximum = 0.0_f32;
         let mut minimum = 1.0e6_f32;
@@ -563,6 +637,9 @@ impl Volume {
         let plan = TransformPlan::from_dataset(dataset, processing, phases)?;
         let [n1, n2, n3] = plan.sizes;
         let windows = apodization(dataset, processing, plan.sizes)?;
+        let phase_vectors = std::array::from_fn::<_, 3, _>(|axis| {
+            phase_vector(plan.sizes[axis], plan.phases[axis])
+        });
         let mut planner = FftPlanner::new();
         let f3 = planner.plan_fft_forward(n3);
         let mut scratch = vec![Complex32::default(); f3.get_inplace_scratch_len()];
@@ -585,14 +662,38 @@ impl Volume {
                     );
                     let normalization =
                         2_f32.powi(i32::from(trace.scale.max(0))) / trace.transients as f32;
-                    for (sample, &weight) in trace.points.iter_mut().zip(&windows[2]) {
+                    for sample in &mut trace.points {
                         *sample *= normalization;
+                    }
+                    if plan.time_dc[2] {
+                        let count = trace.points.len() / 16;
+                        let offset = trace
+                            .points
+                            .iter()
+                            .copied()
+                            .rev()
+                            .take(count)
+                            .sum::<Complex32>()
+                            / count as f32;
+                        for sample in &mut trace.points {
+                            *sample -= offset;
+                        }
+                    }
+                    for (sample, &weight) in trace.points.iter_mut().zip(&windows[2]) {
                         *sample *= weight;
                     }
                     trace.points.resize(n3, Complex32::default());
                     fft_centered(&mut trace.points, &f3, &mut scratch);
                     for sample in &mut trace.points {
                         *sample *= 5.0e-7;
+                    }
+                    apply_phase(&mut trace.points, phase_vectors[2].as_deref());
+                    if plan.spectral_dc[2] {
+                        let [mut offset, tilt] = baseline(n3, |index| trace.points[index].re);
+                        for sample in &mut trace.points {
+                            *sample += Complex32::new(offset, offset);
+                            offset += tilt;
+                        }
                     }
                     accumulate_direct(&rows, phase, &trace.points, combined);
                 }
@@ -619,6 +720,24 @@ impl Volume {
                     } else {
                         line * n1 * n3 + f3
                     };
+                    if plan.time_dc[1 - axis] {
+                        let acquired = plan.acquired[1 - axis];
+                        let count = acquired / 16;
+                        let mut offsets = [0.0; 4];
+                        for index in (acquired - count..acquired).rev() {
+                            for (offset, sample) in
+                                offsets.iter_mut().zip(points[start + index * stride])
+                            {
+                                *offset += sample;
+                            }
+                        }
+                        offsets = offsets.map(|offset| offset / count as f32);
+                        for point in points[start..].iter_mut().step_by(stride).take(acquired) {
+                            for (sample, offset) in point.iter_mut().zip(offsets) {
+                                *sample -= offset;
+                            }
+                        }
+                    }
                     for (lane, active) in active_pairs.into_iter().enumerate() {
                         if axis == 0 && !active {
                             continue;
@@ -639,11 +758,22 @@ impl Volume {
                             *sample = Complex32::new(point[lane], imag) * weight;
                         }
                         fft_centered(&mut trace, &fft, &mut scratch);
+                        apply_phase(&mut trace, phase_vectors[1 - axis].as_deref());
                         for (point, sample) in
                             points[start..].iter_mut().step_by(stride).zip(&trace)
                         {
                             point[lane] = sample.re;
                             point[lane + 2] = sample.im;
+                        }
+                    }
+                    if plan.spectral_dc[1 - axis] {
+                        let [mut offset, tilt] =
+                            baseline(length, |index| points[start + index * stride][0]);
+                        for point in points[start..].iter_mut().step_by(stride).take(length) {
+                            for sample in point {
+                                *sample += offset;
+                            }
+                            offset += tilt;
                         }
                     }
                     if axis == 0 {
@@ -663,6 +793,7 @@ impl Volume {
         );
         Ok(Self {
             sizes: plan.sizes,
+            phases: plan.phases,
             points,
             rows,
             raw_blocks: dataset.header.trace_count() as usize,
@@ -808,6 +939,76 @@ mod tests {
             .unwrap();
             assert!(stage.next().is_none());
         }
+    }
+
+    #[test]
+    fn saved_three_axis_phase_matches_original_grids_and_header() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let dataset = Dataset::open(&base.join("dense.fid")).unwrap();
+        for (case, order) in [("phased-states", "t1t2"), ("phased-coefficients", "t2t1")] {
+            let current = Parameters::open(&base.join(format!("{case}.procpar"))).unwrap();
+            let mut stage = ["f3", "f2", "f1"].into_iter();
+            let volume = Volume::transform_stages(&dataset, &current, Some(order), &mut |points| {
+                let dim = stage.next().unwrap();
+                let file = fs::read(base.join(format!("{case}-{dim}.data"))).unwrap();
+                let mut original = original_data(&file);
+                assert!(original.len() <= points.len() * 4);
+                original.resize(points.len() * 4, 0.0);
+                let error = relative_rms(points.as_flattened(), &original);
+                eprintln!(
+                    "{case} {dim} relative RMS {error:.4e} across {} values",
+                    original.len()
+                );
+                assert!(error < 1e-5, "{case} {dim}: relative RMS {error:e}");
+            })
+            .unwrap();
+            assert!(stage.next().is_none());
+            let mut written = Vec::new();
+            volume.write_data(&mut written, false).unwrap();
+            let original = fs::read(base.join(format!("{case}-f1.data"))).unwrap();
+            assert_eq!(written[44..68], original[44..68], "{case} phase metadata");
+        }
+    }
+
+    #[test]
+    fn three_axis_time_and_frequency_dc_match_original_grids() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let dataset = Dataset::open(&base.join("dc.fid")).unwrap();
+        for (case, order, current) in [
+            ("dc-states", "t1t2", dataset.params.clone()),
+            (
+                "dc-coefficients",
+                "t2t1",
+                Parameters::open(&base.join("dc-coefficients.procpar")).unwrap(),
+            ),
+            (
+                "dc-mixed",
+                "t1t2",
+                Parameters::open(&base.join("dc-mixed.procpar")).unwrap(),
+            ),
+        ] {
+            let mut stage = ["f3", "f2", "f1"].into_iter();
+            Volume::transform_stages(&dataset, &current, Some(order), &mut |points| {
+                let dim = stage.next().unwrap();
+                let file = fs::read(base.join(format!("{case}-{dim}.data"))).unwrap();
+                let mut original = original_data(&file);
+                assert!(original.len() <= points.len() * 4);
+                original.resize(points.len() * 4, 0.0);
+                let error = relative_rms(points.as_flattened(), &original);
+                eprintln!(
+                    "{case} {dim} relative RMS {error:.4e} across {} values",
+                    original.len()
+                );
+                assert!(error < 1e-5, "{case} {dim}: relative RMS {error:e}");
+            })
+            .unwrap();
+            assert!(stage.next().is_none());
+        }
+        let short = Dataset::open(&base.join("dense.fid")).unwrap();
+        let mut params = short.params.clone();
+        params.set("fiddc3d", "nyn".into());
+        let error = Volume::transform(&short, &params, None).err().unwrap();
+        assert!(format!("{error:#}").contains("at least 16 acquired complex points"));
     }
 
     fn relative_rms(actual: &[f32], expected: &[f32]) -> f64 {

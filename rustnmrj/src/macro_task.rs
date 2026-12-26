@@ -1202,18 +1202,30 @@ impl App {
                 self.recipe.insert(name.to_owned(), value);
                 self.recipe_active.insert(name.to_owned(), true);
             }
-            "rp1" | "lp1" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult" | "fpmult1"
-            | "daslp" | "rfl" | "rfp" | "rfl1" | "rfp1" | "rfl2" | "rfp2" | "phfid" | "phfid1"
-            | "lsfrq" | "lsfrq1" => {
+            "fiddc3d" | "specdc3d" => {
+                let flags = value.text()?;
+                ensure!(
+                    flags.len() <= 3
+                        && flags
+                            .bytes()
+                            .all(|flag| matches!(flag, b'y' | b'Y' | b'n' | b'N')),
+                    "Use up to three y or n DC switches in F3, F1, F2 order"
+                );
+                self.recipe.insert(name.to_owned(), value);
+            }
+            "rp1" | "lp1" | "rp2" | "lp2" | "lb1" | "gf" | "gf1" | "gfs" | "gfs1" | "fpmult"
+            | "fpmult1" | "daslp" | "rfl" | "rfp" | "rfl1" | "rfp1" | "rfl2" | "rfp2" | "phfid"
+            | "phfid1" | "lsfrq" | "lsfrq1" => {
                 ensure!(
                     value.real()?.is_finite(),
                     "Expected a finite processing value"
                 );
                 self.recipe.insert(name.to_owned(), value);
             }
-            "fn1" => {
+            "fn1" | "fn2" => {
                 native::parse(&format!("fn={}", value.real()?))?;
                 self.recipe.insert(name.to_owned(), value);
+                self.recipe_active.insert(name.to_owned(), true);
             }
             _ => bail!("Assignment for {name} is pending"),
         }

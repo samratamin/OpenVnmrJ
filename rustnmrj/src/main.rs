@@ -1652,18 +1652,33 @@ impl App {
             .parameter_bytes
             .clone()
             .context("3D processing requires the acquired parameter set")?;
-        let (mut current, _) = self.current_parameter_records()?;
+        let (current, _) = self.current_parameter_records()?;
+        let mut display_edits = BTreeMap::new();
         if let Some(lb) = self.line_broadening {
-            current = fid::edit_archive_parameters(
-                current,
-                &BTreeMap::from([("lb".to_owned(), Value::Real(lb))]),
-                &self.recipe_active,
-                false,
-            )?;
+            display_edits.insert("lb".to_owned(), Value::Real(lb));
         }
+        if let Some(points) = self.fourier_points {
+            display_edits.insert("fn".to_owned(), Value::Real((points * 2) as f64));
+        }
+        if self.inova_template.is_none() {
+            let saved_rp = zero_order_phase(dataset.params.number("rp").unwrap_or_default());
+            let saved_lp = dataset.params.number("lp").unwrap_or_default() as f32;
+            for (name, live, saved) in [
+                ("rp", self.phase, saved_rp),
+                ("lp", self.first_order_phase, saved_lp),
+            ] {
+                if live != saved && !self.recipe.contains_key(name) {
+                    display_edits.insert(name.to_owned(), Value::Real(f64::from(live)));
+                }
+            }
+        }
+        let current =
+            fid::edit_archive_parameters(current, &display_edits, &self.recipe_active, false)?;
         let current_parameters = fid::Parameters::load_bytes(&current)?;
         processing.overlay_records(&current_parameters, |name, _| {
             three_d::apodization_parameter(name)
+                || three_d::phase_parameter(name)
+                || matches!(name, "fiddc3d" | "specdc3d" | "fn" | "fn1" | "fn2")
         });
         for name in ["f1coef", "f2coef"] {
             if let Ok(magic::Value::Text(value)) = self.read_parameter(name, 1) {
@@ -2245,15 +2260,18 @@ impl App {
                 if parameter == "lp" {
                     ensure!((value as f32).is_finite(), "lp is too large");
                 }
-                if parameter == "lb" {
+                if matches!(parameter.as_str(), "lb" | "fn") {
                     self.recipe_active.insert(parameter.clone(), true);
                 }
-                let value = if parameter == "rp" {
+                let value = if parameter == "rp" && !(value as f32).is_finite() {
                     f64::from(zero_order_phase(value))
                 } else {
                     value
                 };
-                if self.loaded.is_none() || self.inova_template.is_some() {
+                if self.loaded.is_none()
+                    || self.inova_template.is_some()
+                    || matches!(parameter.as_str(), "rp" | "lp")
+                {
                     self.recipe.insert(parameter.clone(), Value::Real(value));
                     if self.loaded.is_none() {
                         return Ok(format!("{parameter} = {value}"));
@@ -2261,7 +2279,7 @@ impl App {
                 }
                 match parameter.as_str() {
                     "rp" => {
-                        self.phase = value as f32;
+                        self.phase = zero_order_phase(value);
                         self.component = Component::Real;
                     }
                     "lp" => {
@@ -3133,6 +3151,82 @@ mod retrieval_tests {
             std::fs::read(reenabled.join("data/data1")).unwrap(),
             inactive_data
         );
+    }
+
+    #[test]
+    fn desktop_ft3d_uses_saved_phases_and_live_phase_edits() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let workspace = tempfile::tempdir().unwrap();
+        let archive = workspace.path().join("phased.fid");
+        let saved = workspace.path().join("saved");
+        let updated = workspace.path().join("updated");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::copy(fixtures.join("dense.fid/fid"), archive.join("fid")).unwrap();
+        std::fs::copy(
+            fixtures.join("phased-states.procpar"),
+            archive.join("procpar"),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(
+            &format!(
+                "rt('{}') ft3d('fg','{}') rp=270 lp=17 rp2=20 lp2=-15 ft3d('fg','{}') \
+             getplane('xall') dplane('f1f3',1)",
+                archive.display(),
+                saved.display(),
+                updated.display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.contour_visible);
+        let original = std::fs::read(fixtures.join("phased-states-f1.data")).unwrap();
+        let output = std::fs::read(saved.join("data/data1")).unwrap();
+        assert_eq!(output[44..68], original[44..68]);
+        let changed = std::fs::read(updated.join("data/data1")).unwrap();
+        let phases = changed[44..68]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(phases, [270.0, 17.0, -41.0, 17.0, 20.0, -15.0]);
+        assert_ne!(changed[264..], output[264..]);
+        let sidecar = fid::Parameters::open(&updated.join("extr/procpar3d")).unwrap();
+        assert_eq!(sidecar.number("rp"), Some(270.0));
+        assert_eq!(sidecar.number("lp2"), Some(-15.0));
+    }
+
+    #[test]
+    fn desktop_ft3d_uses_live_dc_flags_and_fourier_size() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let workspace = tempfile::tempdir().unwrap();
+        let destination = workspace.path().join("dc-corrected");
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(
+            &format!(
+                "rt('{}') fiddc3d='YnN' specdc3d='Yny' fn=128 fn1=64 fn2=64 ft3d('fg','{}') getplane('xall') dplane('f1f3',1)",
+                fixtures.join("dc.fid").display(), destination.display(),
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let params = fid::Parameters::open(&destination.join("extr/procpar3d")).unwrap();
+        assert_eq!(params.text("fiddc3d"), Some("YnN"));
+        assert_eq!(params.text("specdc3d"), Some("Yny"));
+        for (name, points) in [("fn", 128.0), ("fn1", 64.0), ("fn2", 64.0)] {
+            assert_eq!(params.number(name), Some(points));
+            assert!(params.is_active(name));
+        }
+        assert!(app.contour_visible);
+        let plot = app.two_d_spectrum.as_ref().unwrap();
+        assert_eq!(plot.axis_names(), ["F1", "F3"]);
+        assert_eq!([plot.f2.count, plot.f1.count], [32, 64]);
     }
 
     #[test]
