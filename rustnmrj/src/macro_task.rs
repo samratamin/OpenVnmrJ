@@ -117,7 +117,9 @@ enum ParameterTree {
     Current,
     Processed,
     Global,
+    SystemGlobal,
     User,
+    Temporary,
 }
 
 impl ParameterTree {
@@ -126,9 +128,23 @@ impl ParameterTree {
             "current" => Ok(Self::Current),
             "processed" => Ok(Self::Processed),
             "global" => Ok(Self::Global),
+            "systemglobal" => Ok(Self::SystemGlobal),
             "usertree" => Ok(Self::User),
+            "temporary" => Ok(Self::Temporary),
             _ => bail!("Unknown VNMR parameter tree {name:?}"),
         }
+    }
+}
+
+fn parameter_group(name: &str) -> Option<u8> {
+    match name {
+        "all" => Some(0),
+        "sample" => Some(1),
+        "acquisition" => Some(2),
+        "processing" => Some(3),
+        "display" => Some(4),
+        "spin" => Some(5),
+        _ => None,
     }
 }
 
@@ -263,6 +279,9 @@ impl App {
                             Err(error) => Err(error),
                         }
                     }
+                    Request::Call(name, args, wanted) if name == "groupcopy" => {
+                        self.groupcopy(&args).map(|()| Some(vec![None; wanted]))
+                    }
                     Request::Call(name, args, wanted) if name == "getvalue" => {
                         self.getvalue(&args, wanted).map(Some)
                     }
@@ -313,12 +332,36 @@ impl App {
                 .context("The open experiment has no saved parameters")?;
             (bytes, loaded.notes.clone())
         };
-        let base = crate::fid::edit_archive_parameters(
-            original.to_vec(),
-            &self.recipe,
-            &self.recipe_active,
-            false,
-        )?;
+        let mut values = self.recipe.clone();
+        let mut activation = self.recipe_active.clone();
+        if self.inova_template.is_none()
+            && let Some(view) = &self.loaded
+        {
+            let saved = &view.dataset.params;
+            let changed_phase = |name, value| {
+                saved
+                    .number(name)
+                    .is_some_and(|prior| prior as f32 != value)
+                    .then_some(f64::from(value))
+            };
+            for (name, live) in [
+                ("rp", changed_phase("rp", self.phase)),
+                ("lp", changed_phase("lp", self.first_order_phase)),
+                ("lb", self.line_broadening),
+                ("fn", self.fourier_points.map(|points| (points * 2) as f64)),
+            ] {
+                if let Some(live) = live
+                    && !values.contains_key(name)
+                {
+                    values.insert(name.to_owned(), Value::Real(live));
+                    activation
+                        .entry(name.to_owned())
+                        .or_insert_with(|| saved.is_active(name));
+                }
+            }
+        }
+        let base =
+            crate::fid::edit_archive_parameters(original.to_vec(), &values, &activation, false)?;
         Ok((base, notes))
     }
 
@@ -429,15 +472,10 @@ impl App {
                 );
                 mode = selection;
             } else {
-                group = Some(match flag {
-                    "all" => 0,
-                    "sample" => 1,
-                    "acquisition" => 2,
-                    "processing" => 3,
-                    "display" => 4,
-                    "spin" => 5,
-                    _ => bail!("fread: illegal argument {flag}"),
-                });
+                group = Some(
+                    parameter_group(flag)
+                        .with_context(|| format!("fread: illegal argument {flag}"))?,
+                );
             }
         }
         let path = PathBuf::from(source);
@@ -463,6 +501,119 @@ impl App {
             let (bytes, names) = crate::fid::import_archive_records(&base, &incoming, mode, group)?;
             if !names.is_empty() {
                 self.apply_current_parameter_records(current, bytes, notes, names)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tree_records(&self, tree: ParameterTree) -> Result<Vec<u8>> {
+        match tree {
+            ParameterTree::Current => {
+                if self.current_procpar().is_some() {
+                    self.current_parameter_records().map(|(bytes, _)| bytes)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            ParameterTree::Processed => Ok(self
+                .processed_parameter_bytes()
+                .unwrap_or_default()
+                .to_vec()),
+            ParameterTree::Temporary => Ok(self
+                .temporary_parameters
+                .as_ref()
+                .map(|tree| tree.bytes.to_vec())
+                .unwrap_or_default()),
+            ParameterTree::User => Ok(self
+                .user_parameters
+                .as_ref()
+                .map(|tree| tree.bytes.to_vec())
+                .unwrap_or_default()),
+            ParameterTree::Global => Parameters::read_bytes(&self.profile.vnmr_globals_file()?),
+            ParameterTree::SystemGlobal => {
+                Parameters::read_bytes(&self.profile.runtime.join("conpar"))
+            }
+        }
+    }
+
+    fn groupcopy(&mut self, arguments: &[Value]) -> Result<()> {
+        let [source, destination, group @ ..] = arguments else {
+            bail!("Use groupcopy(fromtree, totree[, group])");
+        };
+        ensure!(group.len() <= 1, "Use groupcopy(fromtree, totree[, group])");
+        let source = ParameterTree::parse(source.text()?)?;
+        let destination = ParameterTree::parse(destination.text()?)?;
+        ensure!(
+            source != destination,
+            "groupcopy cannot copy to the same tree"
+        );
+        ensure!(
+            !matches!(
+                destination,
+                ParameterTree::Global | ParameterTree::SystemGlobal
+            ),
+            "groupcopy to GLOBAL and SYSTEMGLOBAL is pending"
+        );
+        let incoming = self.tree_records(source)?;
+        let base = self.tree_records(destination)?;
+        let (bytes, names) = if let Some(group) = group.first() {
+            let group = group.text()?;
+            let group = parameter_group(group)
+                .with_context(|| format!("groupcopy: {group:?} is an invalid group"))?;
+            let patch = crate::fid::import_archive_records(
+                &base,
+                &incoming,
+                ImportMode::Merge,
+                Some(group),
+            )?;
+            if patch.1.is_empty() {
+                return Ok(());
+            }
+            patch
+        } else {
+            let outgoing = Parameters::load_bytes(&base)?;
+            let received = Parameters::load_bytes(&incoming)?;
+            let mut names: std::collections::BTreeSet<_> = outgoing
+                .iter()
+                .chain(received.iter())
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            if destination == ParameterTree::Current {
+                names.extend(self.recipe.keys().chain(self.recipe_active.keys()).cloned());
+            }
+            (incoming, names.into_iter().collect())
+        };
+        match destination {
+            ParameterTree::Current => {
+                let path = self
+                    .current_procpar()
+                    .context("Open a VNMR experiment first")?;
+                let (_, notes) = self
+                    .current_parameter_snapshot()
+                    .context("Open a VNMR parameter set first")?;
+                self.apply_current_parameter_records(path, bytes, notes.to_owned(), names)?;
+            }
+            ParameterTree::Processed => {
+                self.processed_parameters = Some(super::ParameterRecords::load(bytes)?);
+            }
+            ParameterTree::Temporary => {
+                self.temporary_parameters = Some(super::ParameterRecords::load(bytes)?);
+            }
+            ParameterTree::User => {
+                let path = self
+                    .user_parameters
+                    .as_ref()
+                    .map(|tree| tree.path.clone())
+                    .or_else(|| self.current_procpar())
+                    .unwrap_or_default();
+                self.user_parameters = Some(super::RecalledParameters::from_bytes(
+                    path,
+                    bytes,
+                    String::new(),
+                )?);
+            }
+            ParameterTree::Global | ParameterTree::SystemGlobal => {
+                unreachable!("Validated groupcopy destination")
             }
         }
         Ok(())
@@ -1358,6 +1509,13 @@ impl App {
                 .user_parameters
                 .as_ref()
                 .map(|tree| Cow::Borrowed(&tree.parameters))),
+            ParameterTree::Temporary => Ok(self
+                .temporary_parameters
+                .as_ref()
+                .map(|tree| Cow::Borrowed(&tree.parameters))),
+            ParameterTree::SystemGlobal => self
+                .system_parameter_table()
+                .map(|table| table.map(Cow::Owned)),
             ParameterTree::Global => self
                 .profile
                 .vnmr_globals_file()

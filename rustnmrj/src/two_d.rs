@@ -226,12 +226,13 @@ pub(crate) fn transform(
     params: &Parameters,
     options: &Options,
 ) -> Result<Spectrum> {
-    transform_with_display(dataset, params, params, options)
+    transform_with_display(dataset, params, &dataset.params, params, options)
 }
 
 pub(crate) fn transform_with_display(
     dataset: &Dataset,
     params: &Parameters,
+    acquired: &Parameters,
     display: &Parameters,
     options: &Options,
 ) -> Result<Spectrum> {
@@ -331,8 +332,8 @@ pub(crate) fn transform_with_display(
         n2 <= MAX_POINTS / n1.max(increments),
         "Requested 2D spectrum exceeds {MAX_POINTS} complex points"
     );
-    let f2 = FrequencyAxis::new(&dataset.params, display, false, n2)?;
-    let f1 = FrequencyAxis::new(&dataset.params, display, true, n1)?;
+    let f2 = FrequencyAxis::new(acquired, display, false, n2)?;
+    let f1 = FrequencyAxis::new(acquired, display, true, n1)?;
     let t2 = TimeDomain::new(
         params,
         "",

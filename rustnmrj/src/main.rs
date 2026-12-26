@@ -470,6 +470,21 @@ impl RecalledParameters {
     }
 }
 
+struct ParameterRecords {
+    parameters: fid::Parameters,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+impl ParameterRecords {
+    fn load(bytes: Vec<u8>) -> anyhow::Result<Self> {
+        let parameters = fid::Parameters::load_bytes(&bytes)?;
+        Ok(Self {
+            parameters,
+            bytes: bytes.into(),
+        })
+    }
+}
+
 struct Processed2d {
     spectrum: two_d::Spectrum,
     contours: contour::Contours,
@@ -481,7 +496,7 @@ struct SelectedPlaneDisplay {
     selection: DisplayedPlane,
     current: Option<RecalledParameters>,
     replaced: Vec<String>,
-    processed: fid::Parameters,
+    processed: ParameterRecords,
 }
 
 struct DisplayedPlane {
@@ -495,7 +510,7 @@ struct DisplayedPlane {
 struct CurrentAfter2d {
     source: std::sync::Arc<fid::Dataset>,
     parameters: RecalledParameters,
-    processed: fid::Parameters,
+    processed: ParameterRecords,
     restore_acquisition: bool,
 }
 
@@ -519,7 +534,8 @@ struct App {
     last_error: Option<String>,
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
-    processed_parameters: Option<fid::Parameters>,
+    processed_parameters: Option<ParameterRecords>,
+    temporary_parameters: Option<ParameterRecords>,
     user_parameters: Option<RecalledParameters>,
     data_task: Option<Receiver<Result<LoadedTrace, String>>>,
     save_task: Option<Receiver<Result<SavedOutput, String>>>,
@@ -597,6 +613,7 @@ impl App {
             notice: None,
             loaded: None,
             processed_parameters: None,
+            temporary_parameters: None,
             user_parameters: None,
             data_task: None,
             save_task: None,
@@ -717,7 +734,16 @@ impl App {
     fn processed_parameters(&self) -> Option<&fid::Parameters> {
         self.processed_parameters
             .as_ref()
+            .map(|processed| &processed.parameters)
             .or_else(|| self.loaded.as_ref().map(|view| &view.dataset.params))
+    }
+
+    fn processed_parameter_bytes(&self) -> Option<&[u8]> {
+        if let Some(processed) = &self.processed_parameters {
+            Some(&processed.bytes)
+        } else {
+            self.loaded.as_ref()?.dataset.parameter_bytes.as_deref()
+        }
     }
 
     fn current_parameters(&self) -> Option<&fid::Parameters> {
@@ -1351,7 +1377,7 @@ impl App {
                         let old_value = |name: &String| {
                             matches!(name.as_str(), "fn" | "fn1" | "lvl" | "tlt")
                                 || current.restore_acquisition
-                                    && current.source.params.group(name) == Some(2)
+                                    && current.processed.parameters.group(name) == Some(2)
                         };
                         self.recipe.retain(|name, _| !old_value(name));
                         self.recipe_active.retain(|name, _| !old_value(name));
@@ -1519,6 +1545,9 @@ impl App {
                     .context("Open a VNMR FID before using svf")?
                     .dataset
                     .fid_archive_source()?;
+                if let Some(processed) = &self.processed_parameters {
+                    source.parameter_bytes = Some(processed.bytes.clone());
+                }
                 source.current = current;
                 source
             }
@@ -1696,7 +1725,7 @@ impl App {
                     .map(|(bytes, notes)| (path, bytes, notes))
             })
             .transpose()?;
-        let prior_processed = self.processed_parameters().cloned();
+        let prior_processed = self.processed_parameter_bytes().map(ToOwned::to_owned);
         let trace = self.read_parameter("trace", 1).ok();
         let (send, receive) = mpsc::channel();
         self.two_d_task = Some(receive);
@@ -1772,16 +1801,57 @@ impl App {
                 };
                 spectrum.display_axes(&data.parameters, &display)?;
                 let contours = contour::Contours::from_spectrum(&spectrum);
-                let mut processed = prior_processed.unwrap_or_else(|| data.parameters.clone());
+                let mut processed = prior_processed.unwrap_or_else(|| data.parameter_bytes.clone());
                 if !keep_parameters {
-                    processed.overlay_records(&data.parameters, accepts);
-                    processed.overlay_records(&display, |name, _| macro_value(name));
+                    processed =
+                        fid::overlay_archive_records(&processed, &data.parameter_bytes, accepts)?;
+                    if let Some(display_records) = &current {
+                        processed = fid::overlay_archive_records(
+                            &processed,
+                            &display_records.bytes,
+                            |name, _| macro_value(name),
+                        )?;
+                    }
                 }
-                for name in ["index2", "planeno"] {
-                    processed.set(name, index.to_string());
+                let selectors = [
+                    ("index2", Value::Real(index as f64)),
+                    ("planeno", Value::Real(index as f64)),
+                    ("plane", Value::Text(plane.name().to_owned())),
+                    ("trace", Value::Text(trace.clone())),
+                ];
+                let parsed = fid::Parameters::load_bytes(&processed)?;
+                for (name, value) in &selectors {
+                    if parsed.values(name).is_some() {
+                        continue;
+                    }
+                    use fid::{EditedRecord, RecordEdit, edit_record};
+                    let kind = if matches!(value, Value::Text(_)) {
+                        "string"
+                    } else {
+                        "integer"
+                    };
+                    if let EditedRecord::Changed(bytes) = edit_record(
+                        &processed,
+                        name,
+                        RecordEdit::Create {
+                            kind,
+                            initial: Some(value),
+                        },
+                    )? {
+                        processed = bytes;
+                    }
                 }
-                processed.set("plane", plane.name().to_owned());
-                processed.set("trace", trace.clone());
+                let activation = selectors
+                    .iter()
+                    .map(|(name, _)| ((*name).to_owned(), true))
+                    .collect();
+                let values = selectors
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect();
+                let processed =
+                    fid::edit_archive_parameters(processed, &values, &activation, false)?;
+                let processed = ParameterRecords::load(processed)?;
                 Ok::<_, anyhow::Error>(Processed2d {
                     spectrum,
                     contours,
@@ -1898,11 +1968,20 @@ impl App {
             .context("Open a VNMR experiment first")?;
         let original = recalled.map_or_else(|| acquired.clone(), |current| current.bytes.clone());
         let notes = recalled.map_or_else(|| view.notes.clone(), |current| current.notes.clone());
-        let prior_processed = self
-            .processed_parameters()
-            .unwrap_or(&view.dataset.params)
-            .clone();
+        let prior_processed = self.processed_parameter_bytes().unwrap_or(&acquired);
+        let prior_processed = if options.skip_parameter_copy {
+            prior_processed.to_vec()
+        } else {
+            // Legacy copypar updates PROCESSED's processing group before
+            // restoring CURRENT's acquisition group from it.
+            let (live_current, _) = self.current_parameter_records()?;
+            fid::overlay_archive_parameters(prior_processed, &live_current, |group| group == 3)?
+        };
+        let prior_processed_parameters = fid::Parameters::load_bytes(&prior_processed)?;
         let mut parameters = self.processing_parameters(&view.dataset.params);
+        if !options.skip_parameter_copy {
+            parameters.overlay_groups(&prior_processed_parameters, |group| group == 2);
+        }
         if let Some(current) = self.current_parameters() {
             for name in ["ssfilter", "ssfilter1"] {
                 let active = self
@@ -1968,7 +2047,9 @@ impl App {
             let result = (|| {
                 let restore_acquisition = !options.skip_parameter_copy;
                 let bytes = if restore_acquisition {
-                    fid::overlay_archive_parameters(&original, &acquired, |group| group == 2)?
+                    fid::overlay_archive_parameters(&original, &prior_processed, |group| {
+                        group == 2
+                    })?
                 } else {
                     original.to_vec()
                 };
@@ -1976,10 +2057,15 @@ impl App {
                     fid::Parameters::load_bytes(&bytes)?,
                     &display_edits,
                     &display_activation,
-                    restore_acquisition.then_some(&dataset.params),
+                    restore_acquisition.then_some(&prior_processed_parameters),
                 );
-                let spectrum =
-                    two_d::transform_with_display(&dataset, &parameters, &display, &options)?;
+                let spectrum = two_d::transform_with_display(
+                    &dataset,
+                    &parameters,
+                    &prior_processed_parameters,
+                    &display,
+                    &options,
+                )?;
                 let mut activation = processing_activation;
                 for name in edits.keys() {
                     activation
@@ -1997,11 +2083,8 @@ impl App {
                 }
                 let bytes = fid::edit_archive_parameters(bytes, &edits, &activation, false)?;
                 let current_parameters = RecalledParameters::from_bytes(path, bytes, notes)?;
-                let processed = two_d_processed_parameters(
-                    prior_processed,
-                    &current_parameters.parameters,
-                    &options,
-                );
+                let processed =
+                    two_d_processed_parameters(prior_processed, &current_parameters, &options)?;
                 let current = CurrentAfter2d {
                     source: dataset,
                     parameters: current_parameters,
@@ -2314,16 +2397,10 @@ impl App {
                     return Ok(String::new());
                 }
                 let plane = self.displayed_plane.as_ref().map(|plane| &plane.parameters);
-                let acquired = if let Some(acquired) = plane {
-                    acquired
-                } else {
-                    &self
-                        .loaded
-                        .as_ref()
-                        .context("Open a 2D experiment first")?
-                        .dataset
-                        .params
-                };
+                let acquired = plane
+                    .or_else(|| self.processed_parameters())
+                    .context("Open a 2D experiment first")?
+                    .clone();
                 let display = two_d_display_parameters(
                     self.current_parameters()
                         .or(plane)
@@ -2335,7 +2412,7 @@ impl App {
                 );
                 if let (Some(spectrum), Some(contours)) =
                     (&mut self.two_d_spectrum, &mut self.contours)
-                    && spectrum.display_axes(acquired, &display)?
+                    && spectrum.display_axes(&acquired, &display)?
                 {
                     contours.display_axes(spectrum);
                     self.contour_id = self.contour_id.wrapping_add(1);
@@ -2765,37 +2842,41 @@ fn zero_order_phase(angle: f64) -> f32 {
 }
 
 fn two_d_processed_parameters(
-    mut processed: fid::Parameters,
-    current: &fid::Parameters,
+    original: Vec<u8>,
+    current: &RecalledParameters,
     options: &two_d::Options,
-) -> fid::Parameters {
-    if !options.skip_parameter_copy {
-        processed.overlay_groups(current, |group| group == 3);
-        if processed.is_string("ptspec3d") {
-            let active = processed.is_active("ptspec3d");
-            processed.set("ptspec3d", "nnn".into());
-            processed.set_active("ptspec3d", active);
-        }
+) -> anyhow::Result<ParameterRecords> {
+    let original = if options.skip_parameter_copy {
+        original
+    } else {
+        fid::overlay_archive_parameters(&original, &current.bytes, |group| group == 3)?
+    };
+    let processed = fid::Parameters::load_bytes(&original)?;
+    let mut edits = BTreeMap::new();
+    let mut activation = BTreeMap::new();
+    if !options.skip_parameter_copy && processed.is_string("ptspec3d") {
+        edits.insert("ptspec3d".into(), Value::Text("nnn".into()));
+        activation.insert("ptspec3d".into(), processed.is_active("ptspec3d"));
     }
     if !options.weighted {
         for name in [
             "lb", "sb", "gf", "sa", "awc", "sbs", "gfs", "sas", "lb1", "sb1", "gf1", "awc1",
             "sbs1", "gfs1",
         ] {
-            processed.set_active(name, false);
+            activation.insert(name.to_owned(), false);
         }
     }
     for dimension in ["fn", "fn1"] {
-        if !current.is_active(dimension)
+        if !current.parameters.is_active(dimension)
             && processed.values(dimension).is_some()
-            && let Some(value) = current.number(dimension)
+            && let Some(value) = current.parameters.number(dimension)
         {
-            let active = processed.is_active(dimension);
-            processed.set(dimension, value.to_string());
-            processed.set_active(dimension, active);
+            edits.insert(dimension.to_owned(), Value::Real(value));
+            activation.insert(dimension.to_owned(), processed.is_active(dimension));
         }
     }
-    processed
+    let edited = fid::edit_archive_parameters(original, &edits, &activation, false)?;
+    ParameterRecords::load(edited)
 }
 
 fn two_d_display_parameters(
@@ -3555,7 +3636,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         std::fs::create_dir(&template).unwrap();
         std::fs::write(
             template.join("procpar"),
-            b"rp1 1 1 360 -360 0 4 1 0 1 64\n1 15\n0\nlb 1 1 100 0 0 3 1 0 1 64\n1 3\n0\nfn 7 1 524288 64 -2 3 1 1 1 64\n1 128\n0\n",
+            b"rp1 1 1 360 -360 0 4 1 0 1 64\n1 15\n0\nlb 1 1 100 0 0 3 1 0 1 64\n1 3\n0\nfn 7 1 524288 64 -2 3 1 1 1 64\n1 128\n0\naxis 2 2 8 0 0 4 1 0 1 64\n1 \"hh\"\n0\n",
         )
         .unwrap();
         let ctx = egui::Context::default();
@@ -3608,9 +3689,156 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
             app.processed_parameters().unwrap().number("rp1"),
             Some(saved_rp1)
         );
+        run(
+            "create('rnCross','real') setvalue('rnCross',42) setvalue('sw1',6000) \
+             groupcopy('current','processed','acquisition') \
+             setgroup('rnCross','processing') setvalue('rnCross',84) setvalue('sw1',10000) \
+             wft2d('ptype','not2dc',1,0,0,0,0,0,1,0)",
+            &mut app,
+        );
+        assert_eq!(app.read_parameter("sw1", 1).unwrap(), Value::Real(6000.0));
+        for tree in [
+            app.current_parameters().unwrap(),
+            app.processed_parameters().unwrap(),
+        ] {
+            assert_eq!(tree.group("rnCross"), Some(3));
+            assert_eq!(tree.number("rnCross"), Some(84.0));
+        }
+        assert_eq!(
+            app.processed_parameters().unwrap().number("sw1"),
+            Some(6000.0)
+        );
+        let check_axis = |app: &App| {
+            let axis = &app.two_d_spectrum.as_ref().unwrap().f1;
+            assert_eq!(axis.unit(), "Hz");
+            assert!((axis.at(0.0) - axis.at(axis.count as f64) - 6000.0).abs() < 1e-8);
+        };
+        check_axis(&app);
+        run("dconi", &mut app);
+        check_axis(&app);
+        let saved = root.path().join("copied.fid");
+        run(&format!("svf('{}')", saved.display()), &mut app);
+        assert_eq!(
+            fid::Parameters::open(&saved.join("procpar"))
+                .unwrap()
+                .number("sw1"),
+            Some(6000.0)
+        );
+        assert_eq!(
+            std::fs::read(saved.join("fid")).unwrap(),
+            std::fs::read(archive.join("fid")).unwrap()
+        );
         assert_eq!(std::fs::read(path).unwrap(), original);
         run(&format!("rt('{}')", archive.display()), &mut app);
         assert!(app.processed_parameters.is_none());
+
+        run(
+            "lb=8 fn=128 groupcopy('current','processed','processing')",
+            &mut app,
+        );
+        let processed = app.processed_parameters().unwrap();
+        assert_eq!(processed.number("lb"), Some(8.0));
+        assert_eq!(processed.number("fn"), Some(128.0));
+    }
+
+    #[test]
+    fn groupcopy_matches_original_complete_records_and_live_trees() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/groupcopy");
+        let source = fixtures.join("source.procpar");
+        let saved = std::fs::read(fixtures.join("destination.procpar")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("procpar");
+        std::fs::write(&path, &saved).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.recall_parameters(path.clone(), false).unwrap();
+        let run = |command: &str, app: &mut App| {
+            app.run_command(command, false);
+            settle(app, &ctx);
+            assert!(
+                app.last_error.is_none(),
+                "{:?} from {command}",
+                app.last_error
+            );
+        };
+        let records = |text: &[u8]| {
+            let text = std::str::from_utf8(text).unwrap();
+            let lines = text.lines().collect::<Vec<_>>();
+            let headers = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| {
+                    let fields = line.split_whitespace().collect::<Vec<_>>();
+                    (fields.len() == 11 && fields[1].parse::<i16>().is_ok()).then_some(index)
+                })
+                .collect::<Vec<_>>();
+            let mut result = BTreeMap::new();
+            let ends = headers.iter().skip(1).copied().chain([lines.len()]);
+            for (start, end) in headers.iter().copied().zip(ends) {
+                let name = lines[start].split_whitespace().next().unwrap();
+                if !name.starts_with("rn") {
+                    continue;
+                }
+                let tokens = lines[start..end]
+                    .iter()
+                    .flat_map(|line| line.split_whitespace())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                result.insert(name.to_owned(), tokens);
+            }
+            result
+        };
+
+        run(
+            &format!(
+                "fread('{}','usertree','reset') $r=17 \
+                 groupcopy('usertree','current','all'):$r \
+                 groupcopy('usertree','current','spin') \
+                 groupcopy('usertree','current','acquisition') \
+                 echo('copy returned',$r)",
+                source.display(),
+            ),
+            &mut app,
+        );
+        assert!(
+            app.transcript
+                .lines()
+                .any(|line| line == "copy returned 17")
+        );
+        let grouped = std::fs::read(fixtures.join("original-grouped.procpar")).unwrap();
+        assert_eq!(
+            records(&app.current_parameter_records().unwrap().0),
+            records(&grouped)
+        );
+
+        run(
+            "groupcopy('current','processed') groupcopy('usertree','current')",
+            &mut app,
+        );
+        let full = std::fs::read(fixtures.join("original-full.procpar")).unwrap();
+        assert_eq!(
+            records(&app.current_parameter_records().unwrap().0),
+            records(&full)
+        );
+        assert_eq!(
+            records(app.processed_parameter_bytes().unwrap()),
+            records(&grouped)
+        );
+        run("groupcopy('processed','current')", &mut app);
+        assert_eq!(
+            records(&app.current_parameter_records().unwrap().0),
+            records(&grouped)
+        );
+        run(
+            "groupcopy('temporary','processed') groupcopy('processed','current')",
+            &mut app,
+        );
+        assert!(app.current_parameters().unwrap().iter().next().is_none());
+        assert!(app.processed_parameters().unwrap().iter().next().is_none());
+        app.run_command("groupcopy('current','current')", false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.as_deref().unwrap().contains("same tree"));
+        assert_eq!(std::fs::read(path).unwrap(), saved);
     }
 
     #[test]
@@ -4121,7 +4349,7 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
         std::fs::write(&other, source).unwrap();
         let mut app = App::with_profile(Profile::default(), egui::Context::default());
         app.recall_parameters(original.clone(), false).unwrap();
-        app.processed_parameters = Some(fid::Parameters::load_bytes(source).unwrap());
+        app.processed_parameters = Some(ParameterRecords::load(source.to_vec()).unwrap());
         let labels = || {
             [("chHtppm", "dec"), ("chYtppm", "dec2")]
                 .into_iter()
