@@ -1867,6 +1867,9 @@ impl Custom {
                             | custom::Event::CarrierOffset { .. }
                             | custom::Event::Pulse { .. }
                             | custom::Event::ShapedTriplet { .. }
+                            | custom::Event::LoopBegin { .. }
+                            | custom::Event::LoopEnd
+                            | custom::Event::InitialPhase { force: false, .. }
                             | custom::Event::ProgramStart { channel: 2, .. }
                             | custom::Event::ProgramStop(2)
                             | custom::Event::ObserveFinePower(_)
@@ -2146,6 +2149,10 @@ impl Custom {
                     value,
                     force,
                 } => {
+                    ensure!(
+                        transmitters != 3 || loops.is_empty(),
+                        "Initialize RF3 hardware loop registers before the loop"
+                    );
                     let opcode = if force {
                         super::startup::FRTINIT
                     } else {
@@ -2164,6 +2171,21 @@ impl Custom {
                     counter,
                     repetitions,
                 } => {
+                    if transmitters == 3 {
+                        ensure!(
+                            repetitions[0] > 0
+                                && repetitions[0] == repetitions[1]
+                                && loops.is_empty()
+                                && !programmed.contains(&true)
+                                && !transmit.contains(&true)
+                                && !receiver_on
+                                && !acquisition.active
+                                && params
+                                    .text("dm2")
+                                    .is_none_or(|mode| mode.bytes().all(|flag| flag == b'n')),
+                            "RF3 hardware loops require a fixed positive count, an idle receiver and unoccupied RF gates"
+                        );
+                    }
                     ensure!(
                         repetitions[0] > 0 || !programmed.contains(&true),
                         "A 400-MR loop inside programmed decoupling needs a positive count on every scan"
@@ -2207,6 +2229,22 @@ impl Custom {
                         acquisition.repeat(before, frame.repetitions[0], params)?;
                     }
                     let body = std::mem::replace(&mut events, frame.outer);
+                    if transmitters == 3 {
+                        ensure!(
+                            body.iter().all(|event| matches!(
+                                event,
+                                Event::Delay(_)
+                                    | Event::PhaseCode(_)
+                                    | Event::SetPhase { .. }
+                                    | Event::Pulse {
+                                        channel: 0 | 2,
+                                        shape: None,
+                                        ..
+                                    }
+                            )),
+                            "RF3 hardware loops support hard RF1 and RF3 pulses, phase commands and fixed delays"
+                        );
+                    }
                     let body_ticks = Event::total_ticks(&body);
                     ensure!(
                         body_ticks > 0

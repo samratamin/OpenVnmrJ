@@ -195,6 +195,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfstatus-wave.par", 1),
     ("400mr-rf3-rnrfstatus-array.par", 2),
     ("400mr-rf3-rnrfstatus-carry.par", 2),
+    ("400mr-rf3-rnrfloop-three.par", 1),
+    ("400mr-rf3-rnrfloop-single.par", 1),
+    ("400mr-rf3-rnrfloop-array.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2692,6 +2695,103 @@ mod tests {
                 &format!("400mr-rf3-rnrfthreepulse-{case}.par"),
                 &site,
             );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_fixed_hardware_loops_match_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in ["three", "single", "array"] {
+            eprintln!("Original custom RF3 hardware loop {case}");
+            compare_native_dds_records(&fixtures, &format!("400mr-rf3-rnrfloop-{case}.par"), &site);
+        }
+    }
+
+    #[test]
+    fn custom_rf3_loops_require_positive_fixed_counts_and_check_array_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let global = fixtures.join("global");
+        let root = tempfile::tempdir().unwrap();
+        let edited = root.path().join("procpar");
+        let single = fixtures.join("400mr-rf3-rnrfloop-single.par/procpar");
+        let bytes = fs::read(&single).unwrap();
+        let modified = crate::fid::apply_scalar_overrides(
+            bytes,
+            &BTreeMap::from([("rnloops".to_owned(), 0.0)]),
+            None,
+        )
+        .unwrap();
+        fs::write(&edited, modified).unwrap();
+        let compile = |params: &Path, calibration: &Path| {
+            Program::from_mr_site(params, &site, calibration, &BTreeMap::new(), None)
+        };
+        let error = compile(&edited, &global).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("fixed positive count"),
+            "{error:#}"
+        );
+        let limits = root.path().join("global");
+        let mut calibration = fs::read(&global).unwrap();
+        calibration.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.000025\n0\n");
+        fs::write(&limits, calibration).unwrap();
+        assert!(compile(&single, &limits).is_ok());
+        let array = fixtures.join("400mr-rf3-rnrfloop-array.par/procpar");
+        let error = compile(&array, &limits).err().unwrap();
+        let report = format!("{error:#}");
+        assert!(
+            report.contains("RF3 thermal energy") && report.contains("FID 2"),
+            "{report}"
+        );
+
+        let replay = tempfile::tempdir().unwrap();
+        for directory in ["psglib", "nuctables"] {
+            fs::create_dir(replay.path().join(directory)).unwrap();
+        }
+        for file in ["conpar", "nuctables/lockfreqtab"] {
+            fs::copy(site.join(file), replay.path().join(file)).unwrap();
+        }
+        let modified_procpar = crate::fid::apply_scalar_overrides(
+            fs::read(&single).unwrap(),
+            &BTreeMap::new(),
+            Some(("seqfil", "rnloopunsafe")),
+        )
+        .unwrap();
+        fs::write(&edited, modified_procpar).unwrap();
+        let sequence = fs::read_to_string(site.join("psglib/rnrfloop.c")).unwrap();
+        for (original, replacement, reason) in [
+            (
+                "endhardloop();",
+                "endhardloop(); initval(500, v2); assign(v2, v1);",
+                "fixed across all transients",
+            ),
+            (
+                "starthardloop(v1);",
+                "incr(v1); starthardloop(v1);",
+                "fixed count",
+            ),
+            (
+                "delay(12.0e-6);",
+                "delay(12.0e-6); incr(v2);",
+                "real-time arithmetic",
+            ),
+        ] {
+            let body = sequence
+                .replace(original, replacement)
+                .replace("initval(getval", "initval(1,v2); initval(getval");
+            fs::write(replay.path().join("psglib/rnloopunsafe.c"), body).unwrap();
+            let error =
+                Program::from_mr_site(&edited, replay.path(), &global, &BTreeMap::new(), None)
+                    .err()
+                    .unwrap();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
     }
 

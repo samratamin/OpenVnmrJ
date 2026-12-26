@@ -418,6 +418,24 @@ pub(super) fn check_custom_rf3(
                         transmitting = on;
                         emitted |= on;
                     }
+                    Event::Loop(ref loop_) => {
+                        let pulse_ticks: u64 = loop_
+                            .body
+                            .iter()
+                            .filter_map(|event| match event {
+                                Event::Pulse {
+                                    channel: target,
+                                    width,
+                                    ..
+                                } if *target == channel => Some(*width),
+                                _ => None,
+                            })
+                            .sum();
+                        // The validated body cannot change power or start a program.
+                        // Accumulate every repeated pulse before crediting any later cooling.
+                        on_ticks += pulse_ticks * u64::from(loop_.repetitions[1]);
+                        emitted |= pulse_ticks > 0;
+                    }
                     Event::Delay(ticks) if !emitted => cooling_ticks += ticks,
                     _ => {}
                 }

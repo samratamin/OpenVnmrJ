@@ -227,6 +227,8 @@ impl Program {
                 active_phases: BTreeSet::new(),
                 registers: BTreeMap::new(),
                 initial_values: BTreeMap::new(),
+                rf3_loop_counts: BTreeSet::new(),
+                rf3_dynamic_registers: BTreeSet::new(),
                 receiver_modified: false,
                 hardware_loops: Vec::new(),
                 conditionals: Vec::new(),
@@ -378,6 +380,8 @@ struct State<'a> {
     active_phases: BTreeSet<i32>,
     registers: BTreeMap<i32, Bounds>,
     initial_values: BTreeMap<i32, i32>,
+    rf3_loop_counts: BTreeSet<i32>,
+    rf3_dynamic_registers: BTreeSet<i32>,
     receiver_modified: bool,
     hardware_loops: Vec<ActiveLoop>,
     conditionals: Vec<branch::ActiveBranch>,
@@ -619,8 +623,14 @@ fn table_element(
             "Unsupported C PSG phase table index or real-time register",
         ));
     }
+    if state.transmitters == 3 && !state.hardware_loops.is_empty() {
+        return Err(Error::new(
+            "RF3 hardware loops require table-based pulse phase without explicit table operations",
+        ));
+    }
     if instruction != TPUT {
         state.check_loop_write(register)?;
+        state.record_rf3_dynamic_write(register)?;
     }
     let index_bounds = state.bounds(index);
     let value_bounds = state.bounds(register);
@@ -674,6 +684,18 @@ fn table_element(
 }
 
 impl State<'_> {
+    fn record_rf3_dynamic_write(&mut self, register: i32) -> Result<(), Error> {
+        if self.transmitters == 3 {
+            if self.rf3_loop_counts.contains(&register) {
+                return Err(Error::new(
+                    "RF3 hardware loop count must stay fixed across all transients",
+                ));
+            }
+            self.rf3_dynamic_registers.insert(register);
+        }
+        Ok(())
+    }
+
     fn check_loop_write(&self, register: i32) -> Result<(), Error> {
         if self
             .hardware_loops
@@ -972,6 +994,19 @@ fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Re
         ));
     }
     state.check_loop_write(counter)?;
+    if state.transmitters == 3 {
+        // RTINIT only writes on the first scan. A register modified later in
+        // the body or elsewhere in the FID cannot bound this firmware loop.
+        if counter != 94
+            || !(matches!(count, 27..=29) || state.initial_values.contains_key(&count))
+            || state.rf3_dynamic_registers.contains(&count)
+        {
+            return Err(Error::new(
+                "RF3 hardware loops require a fixed count and the dedicated hard-loop counter",
+            ));
+        }
+        state.rf3_loop_counts.insert(count);
+    }
     let Bounds(lo, hi) = state.bounds(count);
     if hi == i32::MAX {
         return Err(Error::new(
@@ -1856,6 +1891,12 @@ fn real_time(
     };
     let state = caller.data_mut();
     state.check_loop_write(destination)?;
+    if state.transmitters == 3 && !state.hardware_loops.is_empty() {
+        return Err(Error::new(
+            "RF3 hardware loops do not support real-time arithmetic in the repeated body",
+        ));
+    }
+    state.record_rf3_dynamic_write(destination)?;
     let left = state.bounds(left);
     let right = state.bounds(right);
     if (operation == 33 && right.0 <= 0 && right.1 >= 0)
@@ -1916,6 +1957,9 @@ fn initialize_register(
         return Err(Error::new(
             "C PSG initval() must be outside hardware loops and real-time conditionals",
         ));
+    }
+    if force || state.initial_values.contains_key(&variable) {
+        state.record_rf3_dynamic_write(variable)?;
     }
     state.initial_values.insert(variable, value);
     state.registers.insert(variable, Bounds::exact(value));
