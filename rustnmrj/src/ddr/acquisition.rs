@@ -223,6 +223,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrf2drx-phase.par", 4),
     ("400mr-rf3-rnrf2drx-unequal.par", 6),
     ("400mr-rf3-rnrf2drx-half-tick.par", 8),
+    ("400mr-rf3-rnrfdseq3-idle.par", 1),
+    ("400mr-rf3-rnrfdseq3-tppm.par", 1),
+    ("400mr-rf3-rnrfdseq3-spinal.par", 1),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -3068,6 +3071,61 @@ mod tests {
         for case in ["phase", "unequal", "half-tick"] {
             eprintln!("Original RF3 States 2D explicit receiver window {case}");
             compare_rf3_records(&format!("400mr-rf3-rnrf2drx-{case}.par"));
+        }
+    }
+
+    #[test]
+    fn custom_rf3_solid_dseq_matches_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        for case in ["idle", "tppm", "spinal"] {
+            eprintln!("Original RF3 Solidspack DSEQ {case}");
+            compare_rf3_records(&format!("400mr-rf3-rnrfdseq3-{case}.par"));
+        }
+    }
+
+    #[test]
+    fn custom_rf3_solid_dseq_rejects_overpower_and_unclosed_program() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let input = fixtures.join("400mr-rf3-rnrfdseq3-tppm.par/procpar");
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for name in ["conpar", "nuctables/lockfreqtab"] {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::copy(site.join(name), file).unwrap();
+        }
+        let path = root.join("psglib/rnrfdseq3.c");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrfdseq3.c")).unwrap();
+        let global = fixtures.join("global");
+        let limits = root.join("global");
+        let mut thermal = fs::read(&global).unwrap();
+        thermal.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&limits, thermal).unwrap();
+        for (text, calibration, expected) in [
+            (
+                source.replace("_dseqon(dec2);", "dec2.t.a = 4096; _dseqon(dec2);"),
+                &global,
+                "Invalid parameter in 400-MR Solidspack decoupling",
+            ),
+            (
+                source.replace("_dseqoff(dec2);", ""),
+                &global,
+                "must turn off programmed decoupling",
+            ),
+            (source.clone(), &limits, "RF3 thermal energy"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = Program::from_mr_site(&input, root, calibration, &BTreeMap::new(), None)
+                .err()
+                .expect("invalid RF3 DSEQ must fail before download");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

@@ -1902,6 +1902,8 @@ impl Custom {
                             | custom::Event::InitialPhase { force: false, .. }
                             | custom::Event::ProgramStart { channel: 2, .. }
                             | custom::Event::ProgramStop(2)
+                            | custom::Event::SolidDseqStart { channel: 2, .. }
+                            | custom::Event::SolidDseqStop { channel: 2, .. }
                             | custom::Event::ObserveFinePower(_)
                             | custom::Event::DecouplerFinePower(_)
                             | custom::Event::ThirdFinePower(_)
@@ -2483,10 +2485,11 @@ impl Custom {
                         events.push(Event::TransmitGate { channel, on: true });
                     }
                     let fine = nf(power)?;
-                    events.push(if channel == 0 {
-                        Event::FinePower(fine)
-                    } else {
-                        Event::DecFinePower(fine)
+                    events.push(match channel {
+                        0 => Event::FinePower(fine),
+                        1 => Event::DecFinePower(fine),
+                        2 => Event::ThirdFinePower(fine),
+                        _ => unreachable!("The validated route uses at most three transmitters"),
                     });
                     if let Some(waveform) = waveform {
                         events.push(Event::ProgramStart { channel, waveform });

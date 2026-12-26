@@ -1538,7 +1538,7 @@ fn solid_dseq_on(
     increment: f64,
     preset: i32,
 ) -> Result<(), Error> {
-    let channel = checked_channel(channel)?;
+    let channel = physical_channel(caller.data(), channel)?;
     let suffix = read_string(&caller, suffix)?;
     let mode = read_string(&caller, mode)?;
     if !matches!(preset, 0 | 1)
@@ -1596,8 +1596,9 @@ fn solid_dseq_off(
             "Invalid 400-MR Solidspack decoupling stop preset",
         ));
     }
+    let channel = physical_channel(caller.data(), channel)?;
     caller.data_mut().emit(Event::SolidDseqStop {
-        channel: checked_channel(channel)?,
+        channel,
         gate_before_stop: preset == 1,
     })
 }

@@ -422,7 +422,9 @@ in the new acquisition's parameter copy.
   Its PSG calls go through Rust validation and firmware record generation.
   `solidstandard.h` provides `getdseq`, `_dseqon`, and `_dseqoff`
   for saved Solidspack waveforms. The Rust compiler generates the patterns
-  for TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS on RF1 or RF2. An RF amplitude
+  for TPPM, SPINAL, SPINAL-2, WALTZ, and PARIS on RF1 or RF2. On the
+  validated `123` route, custom C RF3 DSEQ readout supports TPPM CW and
+  shaped SPINAL over one explicit full-FID receiver window. An RF amplitude
   of zero leaves the channel idle. An explicitly timed sequence can open and
   close the receiver without a status block.
   `rotorsync` uses the console rotor-trigger opcode with bounded runtime

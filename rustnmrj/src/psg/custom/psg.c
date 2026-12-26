@@ -482,7 +482,8 @@ static int dseq_channel(const char *name)
 {
     if (text_equal(name, "obs")) return 0;
     if (text_equal(name, "dec")) return 1;
-    abort_message("400-MR Solidspack decoupling requires channel obs or dec");
+    if (text_equal(name, "dec2")) return 2;
+    abort_message("400-MR Solidspack decoupling requires channel obs, dec, or dec2");
     return -1;
 }
 
