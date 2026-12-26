@@ -589,6 +589,54 @@ impl App {
                     index: index(item)?.max(1),
                 },
             ),
+            ("setlimit", [max, min, step, optional @ ..]) if optional.len() <= 1 => {
+                let values = [max, min, step].map(|value| value.display().parse::<f64>());
+                let [max, min, step] = values;
+                (
+                    target(optional.first())?,
+                    RecordEdit::SetLimits {
+                        values: [max?, min?, step?],
+                        indexed: false,
+                    },
+                )
+            }
+            ("setlimit", [number, optional @ ..]) if optional.len() <= 1 => {
+                let index = number.display().parse::<f64>()?.round();
+                let system = self.system_parameter_table()?;
+                let size = system
+                    .as_ref()
+                    .and_then(|table| table.values("parmax"))
+                    .map_or(1, <[_]>::len);
+                ensure!(
+                    (1.0..=size as f64).contains(&index),
+                    "VNMR limit index must be in 1..={size}"
+                );
+                (
+                    target(optional.first())?,
+                    RecordEdit::SetLimits {
+                        values: [index; 3],
+                        indexed: true,
+                    },
+                )
+            }
+            ("setenumeral", [operation, items @ ..]) => {
+                let (count, append) = if matches!(operation, Value::Text(text) if text == "add") {
+                    (1, true)
+                } else {
+                    (index(operation)?, false)
+                };
+                ensure!(
+                    (count..=count + 1).contains(&items.len()),
+                    "Wrong enumeral count for {name}"
+                );
+                (
+                    target(items.get(count))?,
+                    RecordEdit::SetEnumerals {
+                        values: &items[..count],
+                        append,
+                    },
+                )
+            }
             ("setgroup", [group, optional @ ..]) if optional.len() <= 1 => {
                 let group = match group.text()? {
                     "all" => 0,
@@ -680,7 +728,7 @@ impl App {
         let mut output = Vec::new();
         match crate::fid::edit_record(&records, name, edit)? {
             EditedRecord::Changed(records) => {
-                let changed = if command == "setgroup" {
+                let changed = if matches!(command, "setgroup" | "setlimit" | "setenumeral") {
                     Vec::new()
                 } else {
                     vec![name.to_owned()]
@@ -700,6 +748,77 @@ impl App {
             }
         }
         Ok(output)
+    }
+
+    fn system_parameter_table(&self) -> Result<Option<Parameters>> {
+        let source = self.profile.runtime.join("conpar");
+        source
+            .is_file()
+            .then(|| Parameters::open(&source))
+            .transpose()
+    }
+
+    fn get_parameter_limit(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
+        let [name, optional @ ..] = args else {
+            bail!("Use getlimit(name[, tree])");
+        };
+        ensure!(
+            optional.len() <= 1 && wanted <= 4,
+            "Use getlimit(name[, tree]) with up to four outputs"
+        );
+        let name = name.text()?;
+        let lookup = |parameters: &Parameters| {
+            let limits = parameters.limit_report(name, None)?;
+            if limits[3] == 0.0 {
+                return Some(limits);
+            }
+            let table = self.system_parameter_table().ok().flatten();
+            parameters.limit_report(name, table.as_ref())
+        };
+        let limits = if let Some(tree) = optional.first() {
+            let tree = tree.text()?;
+            if tree == "systemglobal" {
+                self.system_parameter_table()?.as_ref().and_then(lookup)
+            } else {
+                self.parameter_tree(ParameterTree::parse(tree)?)?
+                    .as_deref()
+                    .and_then(lookup)
+            }
+        } else {
+            let current = self.current_parameters().and_then(lookup);
+            if current.is_some() {
+                current
+            } else if let Some(global) = self
+                .parameter_tree(ParameterTree::Global)?
+                .as_deref()
+                .and_then(lookup)
+            {
+                Some(global)
+            } else {
+                self.system_parameter_table()?.as_ref().and_then(lookup)
+            }
+        }
+        .with_context(|| format!("getlimit: variable {name:?} does not exist"))?;
+        if wanted == 0 {
+            let [max, min, step, index] = limits;
+            let comment = if index == 0.0 {
+                String::new()
+            } else {
+                format!(" (indexed to {index})")
+            };
+            let message = format_message(
+                "parameter '%s': max=%g min=%g step=%g%s",
+                &[
+                    Value::Text(name.to_owned()),
+                    Value::Real(max),
+                    Value::Real(min),
+                    Value::Real(step),
+                    Value::Text(comment),
+                ],
+            )?;
+            self.append_transcript(&message);
+        }
+        Ok(limits.into_iter().take(wanted).map(Value::Real).collect())
     }
 
     fn setprotect(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
@@ -1476,7 +1595,8 @@ impl App {
                     Vec::new()
                 }));
             }
-            "create" | "destroy" | "setgroup" | "setvalue" => {
+            "getlimit" => return self.get_parameter_limit(args, wanted).map(Some),
+            "create" | "destroy" | "setgroup" | "setvalue" | "setlimit" | "setenumeral" => {
                 return self.edit_parameter_command(name, args, wanted).map(Some);
             }
             "setprotect" => return self.setprotect(args, wanted).map(Some),

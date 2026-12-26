@@ -3518,6 +3518,119 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
     }
 
     #[test]
+    fn parameter_limit_and_enum_commands_match_original_saved_metadata() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("conpar"),
+            b"parmax 1 1 1e30 -1e30 0 2 1 262 1 64\n1 500\n0\n\
+              parmin 1 1 1e30 -1e30 0 2 1 262 1 64\n1 0\n0\n\
+              parstep 1 1 1e30 -1e30 0 2 1 262 1 64\n1 0\n0\n",
+        )
+        .unwrap();
+        let path = root.path().join("metadata.par");
+        let ctx = egui::Context::default();
+        let profile = Profile {
+            runtime: root.path().to_owned(),
+            ..Profile::default()
+        };
+        let mut app = App::with_profile(profile, ctx.clone());
+        app.run_command(&format!(
+            "rt('{}') lp=11 setlimit('lp',36000,-36000,0) \
+             create('rnRange','real') setlimit('rnRange',40,-10,0.125) \
+             getlimit('rnRange','current'):$max,$min,$step,$ind \
+             write('line3','direct %g %g %g %g',$max,$min,$step,$ind) \
+             setlimit('rnRange',1) getlimit('rnRange'):$max,$min,$step,$ind \
+             write('line3','indexed %g %g %g %g',$max,$min,$step,$ind) \
+             setlimit('rnRange',40,-10,0.125) \
+             create('rnIndexed') setlimit('rnIndexed',1) \
+             create('rnRange','real','usertree',1) setlimit('rnRange',18,-2,0.5,'usertree') \
+             getlimit('rnRange','usertree'):$max,$min,$step,$ind \
+             write('line3','scratch %g %g %g %g',$max,$min,$step,$ind) \
+             create('rnEnum','string','current','f1f3') \
+             setenumeral('rnEnum',2,'f1f3','f2f3') setenumeral('rnEnum','add','f1f3') \
+             setenumeral('rnEnum','add','f1f2') \
+             create('rnFlag','flag') setenumeral('rnFlag',2,'y','n') \
+             create('rnEmpty','string') setenumeral('rnEmpty',2,'one','two') setenumeral('rnEmpty',0) \
+             SVP('{}')", archive.display(), path.display()), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for expected in [
+            "direct 40 -10 0.125 0",
+            "indexed 500 0 0 1",
+            "scratch 18 -2 0.5 0",
+        ] {
+            assert!(
+                app.transcript.lines().any(|line| line == expected),
+                "{expected}"
+            );
+        }
+        let saved = std::fs::read(path.join("procpar")).unwrap();
+        let saved_params = fid::Parameters::load_bytes(&saved).unwrap();
+        assert_eq!(app.read_parameter("lp", 1).unwrap(), Value::Real(11.0));
+        assert_eq!(saved_params.number("lp"), Some(11.0));
+        assert_eq!(
+            saved_params.bounds("lp", &saved_params),
+            Some((-36000.0, 36000.0))
+        );
+        let original =
+            include_bytes!("../tests/fixtures/parameter-editing/original-metadata.procpar");
+        let records = |bytes: &[u8]| {
+            let selected = fid::overlay_archive_records(&[], bytes, |name, _| {
+                matches!(name, "rnRange" | "rnEnum" | "rnFlag" | "rnEmpty")
+            })
+            .unwrap();
+            std::str::from_utf8(&selected)
+                .unwrap()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records(&saved), records(original));
+        let system = fid::Parameters::open(&root.path().join("conpar")).unwrap();
+        assert_eq!(
+            saved_params.limit_report("rnIndexed", Some(&system)),
+            Some([500.0, 0.0, 0.0, 1.0])
+        );
+        std::fs::write(root.path().join("conpar"), b"broken").unwrap();
+        app.run_command(
+            "getlimit('rnRange','current'):$max echo('local',$max)",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.transcript.lines().any(|line| line == "local 40"));
+        std::fs::write(
+            root.path().join("conpar"),
+            b"parmax 1 1 1e30 -1e30 0 2 1 262 1 64\n1 500\n0\n",
+        )
+        .unwrap();
+
+        for (script, message) in [
+            ("setlimit('rnRange',2)", "VNMR limit index must be in 1..=1"),
+            (
+                "setenumeral('rnFlag','add','yes')",
+                "flag enumerals must be single characters",
+            ),
+            (
+                "setprotect('rnEnum','on',512) setenumeral('rnEnum',0)",
+                "setting for rnEnum is disallowed",
+            ),
+        ] {
+            app.run_command(script, false);
+            settle(&mut app, &ctx);
+            assert!(
+                app.last_error.as_ref().unwrap().contains(message),
+                "{:?}",
+                app.last_error
+            );
+        }
+    }
+
+    #[test]
     fn destroying_grouped_array_members_recalculates_saved_dimensions() {
         let archive =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/four-trace/raw-stock.fid");

@@ -13,6 +13,14 @@ pub(crate) enum RecordEdit<'a> {
         initial: Option<&'a Value>,
     },
     SetGroup(u8),
+    SetLimits {
+        values: [f64; 3],
+        indexed: bool,
+    },
+    SetEnumerals {
+        values: &'a [Value],
+        append: bool,
+    },
     SetValue {
         index: usize,
         value: &'a Value,
@@ -175,6 +183,63 @@ pub(crate) fn edit_record(bytes: &[u8], name: &str, edit: RecordEdit<'_>) -> Res
             unreachable!("Creation handled before the existing record edits")
         }
         RecordEdit::SetGroup(group) => record.header[5] = group.to_string(),
+        RecordEdit::SetLimits { values, indexed } => {
+            let mut protection = record.header[7]
+                .parse::<i32>()
+                .context("Invalid VNMR protection mask")?;
+            if indexed {
+                protection |= 8192;
+            } else {
+                protection &= !8192;
+            }
+            record.header[7] = protection.to_string();
+            for (field, value) in record.header[2..5].iter_mut().zip(values) {
+                ensure!(value.is_finite(), "VNMR parameter limits must be finite");
+                *field = value.to_string();
+            }
+        }
+        RecordEdit::SetEnumerals { values, append } => {
+            let protection = record.header[7]
+                .parse::<i32>()
+                .context("Invalid VNMR protection mask")?;
+            ensure!(
+                protection & 512 == 0,
+                "Enumeral setting for {name} is disallowed"
+            );
+            ensure!(
+                record.header[1] == "2",
+                "Only string variables support VNMR enumerals"
+            );
+            let enumerals = values
+                .iter()
+                .map(|value| {
+                    let text = value.display();
+                    let bytes = if legacy {
+                        text.chars().count()
+                    } else {
+                        text.len()
+                    };
+                    ensure!(
+                        bytes <= 1022,
+                        "VNMR enumeral text exceeds the archive reader limit"
+                    );
+                    ensure!(
+                        record.header[0] != "4" || text.len() == 1,
+                        "VNMR flag enumerals must be single characters"
+                    );
+                    render_value("2", value)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if append {
+                for enumeral in enumerals {
+                    if !record.enums.contains(&enumeral) {
+                        record.enums.push(enumeral);
+                    }
+                }
+            } else {
+                record.enums = enumerals;
+            }
+        }
         RecordEdit::SetValue { index, value } => {
             let value = render_value(&record.header[1], value)?;
             match index {

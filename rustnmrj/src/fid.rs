@@ -360,6 +360,23 @@ impl Parameters {
         })
     }
 
+    pub(crate) fn limit_report(&self, name: &str, system: Option<&Self>) -> Option<[f64; 4]> {
+        let &(min, max, step, indexed) = self.limits.get(name)?;
+        let step = step.unwrap_or_default();
+        if !indexed {
+            return Some([max, min, step, 0.0]);
+        }
+        let lookup = |key, index: f64| {
+            system.and_then(|table| table.indexed_value(key, (index + 0.1).trunc()))
+        };
+        Some([
+            lookup("parmax", max).unwrap_or(1.0e30),
+            lookup("parmin", min).unwrap_or(-1.0e30),
+            lookup("parstep", step).unwrap_or_default(),
+            max,
+        ])
+    }
+
     pub(crate) fn bounds(&self, name: &str, system: &Self) -> Option<(f64, f64)> {
         let &(min, max, _, indexed) = self.limits.get(name)?;
         let (min, max) = if indexed {
