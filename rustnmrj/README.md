@@ -782,6 +782,21 @@ Mercury-VX / Mercuryplus experiments with compatible `.Code`, `.RTpars`,
 `rustnmrj --inspect-mercury-bundle DIRECTORY` validates a bundle offline.
 Earlier Mercury systems that use Acqproc need a separate transport.
 
+### Workstation setup log
+
+In **Tools → Instrument Configuration**, select **Check workstation** to
+validate the settings currently shown. The report identifies missing site
+files, console and revision evidence, and whether the configured DDS
+address can bind locally. The displayed log path contains the same report.
+
+```sh
+rustnmrj --check-setup /vnmr
+```
+
+Omit the installation path to check your saved profile. The setup check uses
+local files and local socket binding. The separate console status controls
+probe communication when a console is available.
+
 ### Hardware qualification
 
 Native `go`, `aa`, and hardware writes are exercised with simulators on a

@@ -2,8 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{BufReader, Seek, SeekFrom, Write},
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Read as _, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -120,16 +121,11 @@ impl Profile {
 
     pub fn detect(&self) -> Result<Self> {
         let installed = self.detected_install_label()?;
-        let mut console = installed_console(&self.runtime, &installed)?;
-        if console == ConsoleFamily::Ddr
-            && crate::fid::Parameters::open(&self.runtime.join("conpar")).is_ok_and(|params| {
-                params
-                    .text("consoletype")
-                    .is_some_and(|kind| matches!(kind, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
-            })
-        {
-            console = ConsoleFamily::Mr;
-        }
+        let params = read_setup_parameters(&self.runtime.join("conpar")).ok();
+        let console = console_with_site(
+            installed_console(&self.runtime, &installed)?,
+            params.as_ref(),
+        );
         let interface = read_setting(self, "CONSOLE_NIC").unwrap_or_default();
         let host_ip = read_setting(self, "CONSOLE_IP")
             .map(|subnet| format!("{subnet}.1"))
@@ -160,7 +156,7 @@ impl Profile {
         if let Some(name) = installed_revision_name(&self.runtime)? {
             return Ok(name);
         }
-        let parameters = crate::fid::Parameters::open(&self.runtime.join("conpar"))?;
+        let parameters = read_setup_parameters(&self.runtime.join("conpar"))?;
         parameters
             .text("Console")
             .map(str::to_owned)
@@ -393,9 +389,262 @@ pub fn report(profile: &Profile) -> Report {
     }
 }
 
+pub(crate) fn check_setup(profile: &Profile) -> Report {
+    let mut result = Report {
+        summary: "Workstation setup".into(),
+        details: format!(
+            "Selected profile {}\nVNMR installation {}",
+            profile.console.label(),
+            profile.runtime.display()
+        ),
+        ready: false,
+    };
+    inspect_local_setup(profile, &mut result.details);
+    match native_acquisition_directory()
+        .and_then(|directory| save_setup_log(&directory.join("logs"), &result))
+    {
+        Ok(path) => {
+            let _ = write!(result.details, "\nSetup log {}", path.display());
+        }
+        Err(error) => {
+            let _ = write!(result.details, "\nSetup log could not be saved: {error:#}");
+        }
+    }
+    result
+}
+
+fn inspect_local_setup(profile: &Profile, details: &mut String) {
+    let _ = writeln!(
+        details,
+        "\n\nLocal setup on {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(
+        details,
+        "{}",
+        profile.validate().map_or_else(
+            |error| format!("Profile validation failed: {error:#}"),
+            |()| "Profile fields passed validation".into(),
+        )
+    );
+    let conpar = profile.runtime.join("conpar");
+    let parameters = read_setup_parameters(&conpar);
+    inspect_console_evidence(profile, parameters.as_ref().ok(), details);
+    match parameters {
+        Ok(params) => {
+            let _ = write!(details, "Read site parameters at {}", conpar.display());
+            if let Some(console) = params.text("consoletype") {
+                let _ = write!(details, " ({console})");
+            }
+            if let Some(channels) = params.number("numrfch") {
+                let _ = write!(details, ", {channels} RF channels");
+            }
+            if let Some(receivers) = params.number("numrcvrs") {
+                let _ = write!(details, ", {receivers} receivers");
+            }
+            details.push('\n');
+        }
+        Err(error) => {
+            let _ = writeln!(details, "Site parameters {}: {error:#}", conpar.display());
+        }
+    }
+    if profile.console != ConsoleFamily::Offline {
+        match profile.vnmr_globals_file() {
+            Ok(path) => match read_setup_parameters(&path) {
+                Ok(_) => {
+                    let _ = writeln!(details, "Read VNMR global parameters at {}", path.display());
+                }
+                Err(error) => {
+                    let _ = writeln!(details, "VNMR globals {}: {error:#}", path.display());
+                }
+            },
+            Err(error) => {
+                let _ = writeln!(details, "VNMR globals: {error:#}");
+            }
+        }
+    }
+    if profile.console.is_dds() {
+        match profile.dds_interface() {
+            Ok(address) => match std::net::UdpSocket::bind((address, 0)) {
+                Ok(_) => {
+                    let _ = writeln!(
+                        details,
+                        "DDS interface address {address} is available for a local socket"
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        details,
+                        "DDS interface address {address} cannot bind locally: {error}"
+                    );
+                }
+            },
+            Err(error) => {
+                let _ = writeln!(details, "DDS interface: {error:#}");
+            }
+        }
+    }
+    if cfg!(target_os = "linux") {
+        for name in [
+            "bin/setacq-host",
+            "bin/setacq",
+            "adm/log/CONSOLE_NIC",
+            "adm/log/CONSOLE_IP",
+        ] {
+            let path = profile.runtime.join(name);
+            let _ = writeln!(
+                details,
+                "{}: {}",
+                path.display(),
+                fs::metadata(&path).map_or_else(
+                    |error| error.to_string(),
+                    |metadata| {
+                        if metadata.is_file() {
+                            "present".into()
+                        } else {
+                            "expected a regular file".into()
+                        }
+                    }
+                )
+            );
+        }
+    }
+}
+
+fn console_with_site(
+    console: ConsoleFamily,
+    parameters: Option<&crate::fid::Parameters>,
+) -> ConsoleFamily {
+    if console == ConsoleFamily::Ddr
+        && parameters
+            .and_then(|params| params.text("consoletype"))
+            .is_some_and(|kind| matches!(kind, "400-MR" | "400-MR DD2" | "400-MR_DD2"))
+    {
+        ConsoleFamily::Mr
+    } else {
+        console
+    }
+}
+
+fn inspect_console_evidence(
+    profile: &Profile,
+    parameters: Option<&crate::fid::Parameters>,
+    details: &mut String,
+) {
+    let mut families = Vec::new();
+    for (origin, label) in [
+        (
+            "adm/log/CONSOLE",
+            read_setting(profile, "CONSOLE").map(Some),
+        ),
+        ("vnmrrev line 3", installed_revision_name(&profile.runtime)),
+        (
+            "conpar Console",
+            Ok(parameters
+                .and_then(|params| params.text("Console"))
+                .map(str::to_owned)),
+        ),
+    ] {
+        match label {
+            Ok(Some(label)) => match installed_console(&profile.runtime, &label) {
+                Ok(console) => {
+                    let family = console_with_site(console, parameters);
+                    let _ = writeln!(details, "{origin} = {label} ({})", family.label());
+                    families.push((origin, family));
+                }
+                Err(error) => {
+                    let _ = writeln!(details, "{origin} = {label}: {error:#}");
+                }
+            },
+            Ok(None) => {
+                let _ = writeln!(details, "{origin}: no console type recorded");
+            }
+            Err(error) => {
+                let _ = writeln!(details, "{origin}: {error:#}");
+            }
+        }
+    }
+    if let Some(&(origin, detected)) = families.first() {
+        for &(other, family) in &families[1..] {
+            if family != detected {
+                let _ = writeln!(
+                    details,
+                    "Conflicting console evidence: {origin} reports {}, {other} reports {}",
+                    detected.label(),
+                    family.label()
+                );
+            }
+        }
+        if profile.console != ConsoleFamily::Offline && profile.console != detected {
+            let _ = writeln!(
+                details,
+                "The selected {} profile differs from the installed {} evidence",
+                profile.console.label(),
+                detected.label()
+            );
+        }
+    } else {
+        details.push_str("Installed console discovery found no usable evidence\n");
+    }
+}
+
+fn read_setup_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(
+        fs::metadata(path)
+            .with_context(|| format!("Inspecting {}", path.display()))?
+            .is_file(),
+        "Expected a regular file at {}",
+        path.display()
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Opening {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected a regular file at {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Reading {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "{} exceeds the setup file limit of {limit} bytes",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+fn read_setup_parameters(path: &Path) -> Result<crate::fid::Parameters> {
+    crate::fid::Parameters::load_bytes(&read_setup_bytes(path, 4 * 1024 * 1024)?)
+        .with_context(|| format!("Reading VNMR parameters from {}", path.display()))
+}
+
+fn save_setup_log(directory: &Path, report: &Report) -> Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    let (mut file, path) = tempfile::Builder::new()
+        .prefix("setup-")
+        .suffix(".log")
+        .tempfile_in(directory)?
+        .keep()
+        .context("Create persistent workstation setup log")?;
+    writeln!(file, "{}\n{}", report.summary, report.details)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
 fn read_setting(profile: &Profile, name: &str) -> Result<String> {
     let path = profile.runtime.join("adm/log").join(name);
-    Ok(fs::read_to_string(&path)
+    Ok(String::from_utf8(read_setup_bytes(&path, 4096)?)
         .with_context(|| format!("Reading {}", path.display()))?
         .trim()
         .to_owned())
@@ -403,8 +652,10 @@ fn read_setting(profile: &Profile, name: &str) -> Result<String> {
 
 fn installed_revision_name(runtime: &Path) -> Result<Option<String>> {
     let source = runtime.join("vnmrrev");
-    match fs::read_to_string(&source) {
-        Ok(text) => {
+    match read_setup_bytes(&source, 4096) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("Read VNMR revision {}", source.display()))?;
             let name = text
                 .lines()
                 .nth(2)
@@ -417,7 +668,13 @@ fn installed_revision_name(runtime: &Path) -> Result<Option<String>> {
                 .to_owned(),
             ))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
         Err(error) => {
             Err(error).with_context(|| format!("Read VNMR revision {}", source.display()))
         }
@@ -936,6 +1193,78 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn setup_diagnostics_report_each_local_failure_and_write_a_copy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            console: ConsoleFamily::Mr,
+            runtime: workspace.path().to_path_buf(),
+            inova_globals: workspace.path().join("missing-globals"),
+            host_ip: "invalid-address".into(),
+            ..Profile::default()
+        };
+        let mut result = report(&profile);
+        inspect_local_setup(&profile, &mut result.details);
+        for evidence in [
+            "Profile validation failed",
+            "Installed console discovery",
+            "Site parameters",
+            "missing-globals",
+            "DDS interface",
+        ] {
+            assert!(result.details.contains(evidence), "{}", result.details);
+        }
+        let path = save_setup_log(&workspace.path().join("logs"), &result).unwrap();
+        let saved = fs::read_to_string(path).unwrap();
+        assert_eq!(saved, format!("{}\n{}\n", result.summary, result.details));
+        assert!(!result.ready);
+    }
+
+    #[test]
+    fn setup_reports_site_and_revision_conflicts_and_refuses_special_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let install = workspace.path();
+        let logs = install.join("adm/log");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("CONSOLE"), "dd2\n").unwrap();
+        fs::write(install.join("vnmrrev"), "VERSION\nrevision\ninova\n").unwrap();
+        let site = install.join("conpar");
+        fs::write(&site, b"Console 2 2 32 0 0 2 1 0 1 64\n1 \"dd2\"\n0\nconsoletype 2 2 32 0 0 2 1 0 1 64\n1 \"400-MR DD2\"\n0\n").unwrap();
+        let profile = Profile {
+            console: ConsoleFamily::Ddr,
+            runtime: install.to_path_buf(),
+            inova_globals: install.join("missing-globals"),
+            ..Profile::default()
+        };
+        let mut details = String::new();
+        inspect_local_setup(&profile, &mut details);
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mr);
+        for result in [
+            "adm/log/CONSOLE = dd2 (400-MR / 400-MR DD2)",
+            "vnmrrev line 3 = inova",
+            "Conflicting console evidence",
+            "differs from the installed",
+        ] {
+            assert!(details.contains(result), "{details}");
+        }
+        fs::write(logs.join("CONSOLE_NIC"), vec![b'a'; 4097]).unwrap();
+        assert!(
+            format!("{:#}", read_setting(&profile, "CONSOLE_NIC").unwrap_err())
+                .contains("exceeds the setup file limit")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = install.join("config-fifo");
+            let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            let symlink = install.join("fifo-link");
+            std::os::unix::fs::symlink(&fifo, &symlink).unwrap();
+            let error = read_setup_bytes(&symlink, 4096).unwrap_err();
+            assert!(format!("{error:#}").contains("Expected a regular file"));
+        }
+    }
 
     #[test]
     fn native_control_rejects_a_physical_network_address() {

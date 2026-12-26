@@ -56,6 +56,36 @@ fn main() -> eframe::Result {
         eprintln!("This command is available only with --features reference-runtime.");
         std::process::exit(2);
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-setup")) {
+        let result = (|| -> anyhow::Result<()> {
+            let runtime = args.next();
+            let mut profile = if runtime.is_some() {
+                Profile::load().unwrap_or_default()
+            } else {
+                Profile::load()?
+            };
+            if let Some(runtime) = runtime {
+                profile.runtime = PathBuf::from(runtime);
+                if profile.console == ConsoleFamily::Offline
+                    && let Ok(detected) = profile.detect()
+                {
+                    profile = detected;
+                }
+            }
+            anyhow::ensure!(
+                args.next().is_none(),
+                "Usage: rustnmrj --check-setup [VNMR_INSTALLATION]"
+            );
+            let report = instrument::check_setup(&profile);
+            println!("{}\n{}", report.summary, report.details);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--provision")) {
         if let Err(error) = Profile::load().and_then(|profile| instrument::provision(&profile)) {
             eprintln!("{error:#}");
@@ -471,6 +501,7 @@ struct App {
     user_directory: Option<PathBuf>,
     draft: Profile,
     report: Report,
+    setup_report: Option<Report>,
     last_error: Option<String>,
     notice: Option<String>,
     loaded: Option<LoadedTrace>,
@@ -497,6 +528,7 @@ struct App {
     hardware_diagnostics: String,
     hardware_lock_calibration: BTreeMap<String, f64>,
     report_task: Option<Receiver<Report>>,
+    setup_report_task: Option<Receiver<Report>>,
     domain: Domain,
     component: Component,
     phase: f32,
@@ -572,6 +604,8 @@ impl App {
             hardware_diagnostics: String::new(),
             hardware_lock_calibration: BTreeMap::new(),
             report_task: None,
+            setup_report_task: None,
+            setup_report: None,
             domain: Domain::Spectrum,
             component: Component::Real,
             phase: 0.0,
@@ -794,6 +828,15 @@ impl App {
         self.report_task = Some(receiver);
         thread::spawn(move || {
             let _ = sender.send(instrument::report(&profile));
+        });
+    }
+
+    fn check_draft_setup(&mut self) {
+        let draft = self.draft.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.setup_report_task = Some(receiver);
+        thread::spawn(move || {
+            let _ = sender.send(instrument::check_setup(&draft));
         });
     }
 
@@ -1260,6 +1303,16 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(task) = &self.setup_report_task {
+            match task.try_recv() {
+                Ok(result) => {
+                    self.setup_report = Some(result);
+                    self.setup_report_task = None;
+                }
+                Err(TryRecvError::Disconnected) => self.setup_report_task = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(task) = &self.acquisition_task {
             match task.try_recv() {
                 Ok(result) => {
@@ -1279,6 +1332,7 @@ impl App {
         }
         if self.processing()
             || self.report_task.is_some()
+            || self.setup_report_task.is_some()
             || self.acquisition_task.is_some()
             || self.macro_task.is_some()
             || self.inova_job.is_some()
@@ -2372,7 +2426,7 @@ impl App {
                         }
                         ui.end_row();
                     }
-                    if matches!(self.draft.console, ConsoleFamily::Inova | ConsoleFamily::Mr) {
+                    if self.draft.console != ConsoleFamily::Offline {
                         ui.label("VNMR globals");
                         let mut globals = self.draft.inova_globals.to_string_lossy().into_owned();
                         if ui
@@ -2421,9 +2475,13 @@ impl App {
                         Err(error) => self.last_error = Some(format!("{error:#}")),
                     }
                 }
-                if ui.button("Check workstation").clicked() {
-                    self.refresh_report();
+                if ui.add_enabled(self.setup_report_task.is_none(), egui::Button::new("Check workstation"))
+                    .on_hover_text("Check the fields shown and save a local setup log")
+                    .clicked()
+                {
+                    self.check_draft_setup();
                 }
+                if self.setup_report_task.is_some() { ui.spinner(); }
             });
         });
         ui.add_space(12.0);
@@ -2433,6 +2491,9 @@ impl App {
                 if self.report_task.is_some() { ui.spinner(); }
                 if ui.button("Copy Diagnostics").clicked() {
                     let mut diagnostics = format!("{}\n{}", self.report.summary, self.report.details);
+                    if let Some(setup) = &self.setup_report {
+                        diagnostics.push_str(&format!("\n\n{}\n{}", setup.summary, setup.details));
+                    }
                     if !self.acquisition_output.is_empty() {
                         diagnostics.push('\n');
                         diagnostics.push_str(&self.acquisition_output);
@@ -2445,6 +2506,11 @@ impl App {
                 }
             });
             ui.label(&self.report.details);
+            if let Some(setup) = &self.setup_report {
+                ui.separator();
+                ui.strong(&setup.summary);
+                ui.label(&setup.details);
+            }
             if self.profile.console.uses_tcp_broker()
                 && ui.add_enabled(self.acquisition_task.is_none() && self.inova_job.is_none() && self.hardware_task.is_none(), egui::Button::new("Test console heartbeat"))
                     .on_hover_text("Connect to the console experiment channel and report the response")
@@ -2771,6 +2837,43 @@ mod retrieval_tests {
             app.poll(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn workstation_setup_result_isolated_from_saved_console_status() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.report = Report {
+            summary: "Saved console status".into(),
+            details: String::new(),
+            ready: true,
+        };
+        let (send, receive) = mpsc::channel();
+        send.send(Report {
+            summary: "Draft setup".into(),
+            details: "Setup log local-file".into(),
+            ready: false,
+        })
+        .unwrap();
+        app.setup_report_task = Some(receive);
+        app.poll(&ctx);
+        assert!(app.report.ready);
+        assert_eq!(app.report.summary, "Saved console status");
+        assert_eq!(app.setup_report.as_ref().unwrap().summary, "Draft setup");
+        let (send, receive) = mpsc::channel();
+        send.send(Report {
+            summary: "Updated saved console".into(),
+            details: String::new(),
+            ready: true,
+        })
+        .unwrap();
+        app.report_task = Some(receive);
+        app.poll(&ctx);
+        assert_eq!(app.report.summary, "Updated saved console");
+        assert_eq!(
+            app.setup_report.as_ref().unwrap().details,
+            "Setup log local-file"
+        );
     }
 
     #[test]
