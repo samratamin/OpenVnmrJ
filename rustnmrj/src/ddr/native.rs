@@ -1085,6 +1085,30 @@ impl Timeline<'_> {
         });
     }
 
+    fn aligned_hard_pulses<const CHANNELS: usize>(
+        &self,
+        fifo: &mut Fifo,
+        pair: &super::sequence::PulsePair<CHANNELS>,
+    ) {
+        let active = self
+            .channel
+            .filter(|&channel| pair.widths.get(channel).is_some_and(|&width| width > 0));
+        emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
+            emit_rf_pulse(
+                fifo,
+                pair.phases[channel],
+                [
+                    pair.before[channel],
+                    pair.widths[channel],
+                    pair.after[channel],
+                ],
+                None,
+                pair.tables[channel].as_ref(),
+                self.rf_gates[channel],
+            );
+        });
+    }
+
     fn emit_timed(&mut self, fifo: &mut Fifo, event: &Event) -> Result<()> {
         match *event {
             Event::StartAcquisition(ticks) if self.channel == Some(0) => {
@@ -1243,25 +1267,8 @@ impl Timeline<'_> {
             }
             Event::ShapedPair(ref pair) => self.aligned_shapes(fifo, pair),
             Event::ShapedTriplet(ref group) => self.aligned_shapes(fifo, group),
-            Event::PulsePair(ref pair) => {
-                let active = self
-                    .channel
-                    .filter(|&channel| pair.widths.get(channel).is_some_and(|&width| width > 0));
-                emit_aligned_pair(fifo, active, &pair.tables, pair.total, |fifo, channel| {
-                    emit_rf_pulse(
-                        fifo,
-                        pair.phases[channel],
-                        [
-                            pair.before[channel],
-                            pair.widths[channel],
-                            pair.after[channel],
-                        ],
-                        None,
-                        pair.tables[channel].as_ref(),
-                        self.rf_gates[channel],
-                    );
-                });
-            }
+            Event::PulsePair(ref pair) => self.aligned_hard_pulses(fifo, pair),
+            Event::PulseTriplet(ref group) => self.aligned_hard_pulses(fifo, group),
             Event::Gradient(gradient) if self.node == "pfg1" => {
                 set_gradient(fifo, gradient.amplitude);
                 fifo.delay(gradient.ticks);

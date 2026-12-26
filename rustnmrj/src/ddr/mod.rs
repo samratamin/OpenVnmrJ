@@ -1,7 +1,7 @@
 // Native workstation endpoint for the DDR firmware family, including 400-MR.
 mod acquisition;
 pub(crate) use acquisition::{
-    DdsExperiment, PboxRsnob, PhasePulse, coherent_train_details, dumbo_fine_phases,
+    DdsExperiment, PboxRsnob, PhasePulse, coherent_train_details, delay_ticks, dumbo_fine_phases,
     dumbo_fourier_phases, editable_parameter, homonuclear_duration, inspect as inspect_bundle,
     inspect_dds_site, inspect_mr_experiment, quadrupolar_sequence, quadrupolar_whole_echo,
     run as acquire, run_dds_experiment,

@@ -401,6 +401,7 @@ pub(super) enum Event {
         power: f64,
     },
     PulsePair(PulsePair),
+    PulseTriplet(PulsePair<3>),
     ShapedPair(ShapedPair),
     ShapedTriplet(ShapedPair<3>),
     Gradient(Gradient),
@@ -550,17 +551,30 @@ impl<const CHANNELS: usize> ShapedPair<CHANNELS> {
     }
 }
 
-pub(super) struct PulsePair {
-    pub widths: [u64; 2],
-    pub phases: [u32; 2],
-    pub tables: [Option<custom::TablePhase>; 2],
-    pub before: [u64; 2],
-    pub after: [u64; 2],
+pub(super) struct PulsePair<const CHANNELS: usize = 2> {
+    pub widths: [u64; CHANNELS],
+    pub phases: [u32; CHANNELS],
+    pub tables: [Option<custom::TablePhase>; CHANNELS],
+    pub before: [u64; CHANNELS],
+    pub after: [u64; CHANNELS],
     pub total: u64,
 }
 
-impl PulsePair {
-    fn read(widths: [f64; 2], phases: [u32; 2], before: f64, after: f64) -> Result<Option<Self>> {
+impl<const CHANNELS: usize> PulsePair<CHANNELS> {
+    fn read(
+        widths: [f64; CHANNELS],
+        phases: [u32; CHANNELS],
+        before: f64,
+        after: f64,
+    ) -> Result<Option<Self>> {
+        Self::read_with_ticks(widths, phases, [before, after].map(delay_ticks))
+    }
+
+    fn read_with_ticks(
+        widths: [f64; CHANNELS],
+        phases: [u32; CHANNELS],
+        recovery: [u64; 2],
+    ) -> Result<Option<Self>> {
         let widths = widths.map(delay_ticks);
         let longest = *widths.iter().max().unwrap();
         if longest == 0 {
@@ -570,19 +584,20 @@ impl PulsePair {
             widths
                 .iter()
                 .all(|width| *width == 0 || (80..=8000).contains(width)),
-            "400-MR dual-channel hard pulse widths must be 1–100 µs"
+            "400-MR simultaneous hard pulse widths must be 1–100 µs"
         );
-        let (before, after) = (delay_ticks(before), delay_ticks(after));
         ensure!(
-            [before, after]
-                .into_iter()
-                .all(|ticks| ticks == 0 || (80..=8000).contains(&ticks)),
-            "400-MR dual-channel receiver recovery must be zero or 1–100 µs"
+            CHANNELS != 2
+                || recovery
+                    .iter()
+                    .all(|ticks| *ticks == 0 || (80..=8000).contains(ticks)),
+            "400-MR simultaneous receiver recovery must be zero or 1–100 µs"
         );
+        let [before, after] = recovery;
         let difference = widths.map(|width| longest - width);
         let mut lead = difference.map(|gap| before + gap / 2);
         let mut tail = difference.map(|gap| after + gap.div_ceil(2));
-        // Bridge.cpp::gensim_pulse preserves the alignment by padding both
+        // Bridge.cpp::gensim_pulse preserves the alignment by padding all
         // channels if either centered recovery duration is shorter than four ticks.
         if widths
             .iter()
@@ -598,11 +613,11 @@ impl PulsePair {
         {
             tail = tail.map(|ticks| ticks + 4);
         }
-        let index = usize::from(widths[1] > widths[0]);
+        let index = widths.iter().position(|&width| width == longest).unwrap();
         Ok(Some(Self {
             widths,
             phases,
-            tables: [None, None],
+            tables: std::array::from_fn(|_| None),
             before: lead,
             after: tail,
             total: lead[index] + longest + tail[index],
@@ -653,6 +668,7 @@ impl Element {
                         on: true
                     }
             ) || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
+                || matches!(event, Event::PulseTriplet(group) if group.widths[1] > 0)
                 || matches!(event, Event::ShapedPair(pair) if pair.shapes[1].is_some())
                 || matches!(event, Event::ShapedTriplet(group) if group.shapes[1].is_some())
         })
@@ -669,7 +685,8 @@ impl Element {
                         channel: 2,
                         on: true
                     }
-            ) || matches!(event, Event::ShapedTriplet(group) if group.shapes[2].is_some())
+            ) || matches!(event, Event::PulseTriplet(group) if group.widths[2] > 0)
+                || matches!(event, Event::ShapedTriplet(group) if group.shapes[2].is_some())
         })
     }
 
@@ -794,6 +811,7 @@ impl Event {
             | Self::GradientLevel(_) => 0,
             Self::CoarsePower { .. } => 4,
             Self::PulsePair(ref pair) => pair.total,
+            Self::PulseTriplet(ref group) => group.total,
             Self::ShapedPair(ref pair) => pair.total,
             Self::ShapedTriplet(ref group) => group.total,
             Self::Gradient(gradient) => gradient.ticks,
@@ -808,6 +826,7 @@ impl Event {
         match self {
             Self::Pulse { table, .. } => std::slice::from_ref(table),
             Self::PulsePair(pair) => &pair.tables,
+            Self::PulseTriplet(group) => &group.tables,
             Self::ShapedPair(pair) => &pair.tables,
             Self::ShapedTriplet(group) => &group.tables,
             _ => &[],
@@ -846,6 +865,7 @@ impl Event {
                 | Self::ThirdFinePower(_)
                 | Self::CoarsePower { .. }
                 | Self::PulsePair(_)
+                | Self::PulseTriplet(_)
                 | Self::ShapedPair(_)
                 | Self::ShapedTriplet(_)
                 | Self::GradientLevel(_)
@@ -1866,6 +1886,7 @@ impl Custom {
                             | custom::Event::SetPhase { .. }
                             | custom::Event::CarrierOffset { .. }
                             | custom::Event::Pulse { .. }
+                            | custom::Event::PulseTriplet { .. }
                             | custom::Event::ShapedTriplet { .. }
                             | custom::Event::LoopBegin { .. }
                             | custom::Event::LoopEnd
@@ -2759,6 +2780,27 @@ impl Custom {
                     gradient_level = Gradient::encode(amplitude)?;
                     events.push(Event::GradientLevel(gradient_level));
                 }
+                custom::Event::PulseTriplet {
+                    widths,
+                    phases,
+                    tables,
+                    before,
+                    after,
+                } => {
+                    if let Some(mut group) = PulsePair::read_with_ticks(
+                        widths,
+                        phases.map(firmware_phase),
+                        [before, after].map(super::controller_ticks),
+                    )? {
+                        ensure!(!receiver_on, "Use rcvroff before pulsing RF1");
+                        ensure!(
+                            !transmit.contains(&true) && !programmed.contains(&true),
+                            "Custom 400-MR simultaneous hard pulses require all RF gates idle"
+                        );
+                        group.tables = tables;
+                        events.push(Event::PulseTriplet(group));
+                    }
+                }
                 custom::Event::ShapedTriplet {
                     shapes,
                     widths,
@@ -2767,6 +2809,9 @@ impl Custom {
                     before,
                     after,
                 } => {
+                    if widths.iter().all(|&width| delay_ticks(width) == 0) {
+                        continue;
+                    }
                     ensure!(!receiver_on, "Use rcvroff before pulsing RF1");
                     ensure!(
                         !transmit.into_iter().any(|on| on) && !programmed.into_iter().any(|on| on),
@@ -2774,14 +2819,17 @@ impl Custom {
                     );
                     let mut playback = [None, None, None];
                     for (channel, (name, width)) in shapes.into_iter().zip(widths).enumerate() {
-                        playback[channel] =
-                            Some(patterns.playback(channel, runtime, &name, width)?);
+                        if delay_ticks(width) != 0 {
+                            playback[channel] =
+                                Some(patterns.playback(channel, runtime, &name, width)?);
+                        }
                     }
-                    let mut group =
+                    if let Some(mut group) =
                         ShapedPair::read(playback, phases.map(firmware_phase), before, after)?
-                            .context("Expected three nonempty RF waveforms")?;
-                    group.tables = tables;
-                    events.push(Event::ShapedTriplet(group));
+                    {
+                        group.tables = tables;
+                        events.push(Event::ShapedTriplet(group));
+                    }
                 }
                 custom::Event::PulsePair {
                     shapes,
@@ -2953,6 +3001,7 @@ impl Custom {
                         }
                 ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
                     || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())
+                    || matches!(event, Event::PulseTriplet(group) if group.widths[0] > 0)
                     || matches!(event, Event::ShapedTriplet(group) if group.shapes[0].is_some())),
             "400-MR custom sequence needs an observe pulse"
         );

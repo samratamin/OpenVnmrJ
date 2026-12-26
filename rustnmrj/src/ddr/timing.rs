@@ -821,15 +821,19 @@ fn ensure_external_gate_profile(params: &Parameters) -> Result<()> {
     Ok(())
 }
 
-fn delay_ticks(seconds: f64) -> u64 {
+pub(crate) fn delay_ticks(seconds: f64) -> u64 {
+    let ticks = controller_ticks(seconds);
+    if ticks < 4 { 0 } else { ticks }
+}
+
+fn controller_ticks(seconds: f64) -> u64 {
     // The C timer multiplies the double input in long-double precision.
     // Recover the product's rounding error when it rounds onto a half tick.
     let scaled = seconds * CLOCK;
     let whole = scaled.floor();
     let fraction = scaled - whole;
     let round_up = fraction > 0.5 || (fraction == 0.5 && seconds.mul_add(CLOCK, -scaled) >= 0.0);
-    let ticks = whole as u64 + u64::from(round_up);
-    if ticks < 4 { 0 } else { ticks }
+    whole as u64 + u64::from(round_up)
 }
 
 #[derive(Default)]

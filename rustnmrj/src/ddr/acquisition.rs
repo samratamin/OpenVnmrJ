@@ -34,8 +34,9 @@ use wire::{CodeDownload, ConsoleId, DataUpload, MonitorCommand, crc32};
 mod timing;
 
 pub(crate) use timing::{
-    PboxRsnob, PhasePulse, coherent_train_details, dumbo_fine_phases, dumbo_fourier_phases,
-    editable_parameter, homonuclear_duration, quadrupolar_sequence, quadrupolar_whole_echo,
+    PboxRsnob, PhasePulse, coherent_train_details, delay_ticks, dumbo_fine_phases,
+    dumbo_fourier_phases, editable_parameter, homonuclear_duration, quadrupolar_sequence,
+    quadrupolar_whole_echo,
 };
 
 type Reader<T> = rustdds::with_key::DataReader<T, CDRDeserializerAdapter<T>>;
@@ -188,6 +189,18 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrftriplet-equal.par", 1),
     ("400mr-rf3-rnrftriplet-rf2.par", 1),
     ("400mr-rf3-rnrftriplet-array.par", 2),
+    ("400mr-rf3-rnrftripfallback-empty.par", 1),
+    ("400mr-rf3-rnrftripfallback-pair.par", 1),
+    ("400mr-rf3-rnrftripfallback-observe.par", 1),
+    ("400mr-rf3-rnrftripfallback-noobserve.par", 1),
+    ("400mr-rf3-rnrftripfallback-none.par", 1),
+    ("400mr-rf3-rnrftripfallback-array.par", 2),
+    ("400mr-rf3-rnrfhardtrip-equal.par", 1),
+    ("400mr-rf3-rnrfhardtrip-odd.par", 1),
+    ("400mr-rf3-rnrfhardtrip-shortpad.par", 1),
+    ("400mr-rf3-rnrfhardtrip-shortrecovery.par", 1),
+    ("400mr-rf3-rnrfhardtrip-inactive.par", 1),
+    ("400mr-rf3-rnrfhardtrip-array.par", 2),
     ("400mr-rf3-rnrfprog-active.par", 1),
     ("400mr-rf3-rnrfprog-idle.par", 1),
     ("400mr-rf3-rnrfprog-array.par", 2),
@@ -2945,6 +2958,94 @@ mod tests {
     }
 
     #[test]
+    fn custom_rf3_hard_triplet_timing_and_phase_match_original() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in [
+            "equal",
+            "odd",
+            "shortpad",
+            "shortrecovery",
+            "inactive",
+            "array",
+        ] {
+            eprintln!("Original hard RF triplet {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrfhardtrip-{case}.par"),
+                &site,
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_hard_triplet_validates_gates_width_and_channel_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfhardtrip-equal.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["psglib", "nuctables"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        for relative in ["conpar", "nuctables/lockfreqtab"] {
+            fs::copy(site.join(relative), root.path().join(relative)).unwrap();
+        }
+        let source = fs::read_to_string(site.join("psglib/rnrfhardtrip.c")).unwrap();
+        let sequence = root.path().join("psglib/rnrfhardtrip.c");
+        let local = fixtures.join("global");
+        let limited = root.path().join("global");
+        let mut calibration = fs::read(&local).unwrap();
+        calibration.extend_from_slice(b"\nrf3elimit 1 1 10 0 0 2 1 0 1 64\n1 0.0000001\n0\n");
+        fs::write(&limited, calibration).unwrap();
+        for (program, globals, expected) in [
+            (
+                source.replace("sim3pulse(", "dec2on(); sim3pulse("),
+                &local,
+                "all RF gates idle",
+            ),
+            (
+                source.replace(
+                    "sim3pulse(observe, first_dec, second_dec,",
+                    "sim3pulse(observe, first_dec, 0.5e-6,",
+                ),
+                &local,
+                "widths must be zero or",
+            ),
+            (source, &limited, "RF3 thermal energy"),
+        ] {
+            fs::write(&sequence, program).unwrap();
+            let error =
+                Program::from_mr_site(&procpar, root.path(), globals, &BTreeMap::new(), None)
+                    .err()
+                    .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_rf3_triplet_inactive_and_hard_fallback_match_original() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in ["empty", "pair", "observe", "noobserve", "none", "array"] {
+            eprintln!("Original RF3 triplet fallback {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrftripfallback-{case}.par"),
+                &site,
+            );
+        }
+    }
+
+    #[test]
     fn custom_rf3_simultaneous_shapes_check_idle_gates_and_per_channel_heat() {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;
@@ -2978,10 +3079,10 @@ mod tests {
             (
                 source.replace(
                     "double second_dec = getval(\"rnwidth3\") * 1.0e-6;",
-                    "double second_dec = 0;",
+                    "double second_dec = -1.0e-6;",
                 ),
                 &original_globals,
-                "three active named waveforms",
+                "Invalid pulse width",
             ),
             (source, &globals, "RF3 thermal energy"),
         ] {

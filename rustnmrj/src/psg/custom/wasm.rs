@@ -313,6 +313,7 @@ impl Program {
         linker.func_wrap("psg", "offset_delay", offset_delay)?;
         linker.func_wrap("psg", "amplifier_blank", amplifier_blank)?;
         linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
+        linker.func_wrap("psg", "pulse_triplet", pulse_triplet)?;
         linker.func_wrap("psg", "shaped_triplet", shaped_triplet)?;
         linker.func_wrap("psg", "rt", real_time)?;
         linker.func_wrap("psg", "rt_init", initial_phase)?;
@@ -1737,6 +1738,44 @@ fn amplifier_blank(
     })
 }
 
+fn pulse_triplet(
+    mut caller: Caller<'_, State<'_>>,
+    observe: f64,
+    first: f64,
+    second: f64,
+    observe_phase: i32,
+    first_phase: i32,
+    second_phase: i32,
+    before: f64,
+    after: f64,
+) -> Result<(), Error> {
+    if caller.data().transmitters != 3 {
+        return Err(Error::new("sim3pulse requires RF1, RF2 and RF3"));
+    }
+    let widths = [observe, first, second];
+    for width in widths {
+        if width != 0.0 && !(1.0e-6..=100.0e-6).contains(&width) {
+            return Err(Error::new("sim3pulse widths must be zero or 1–100 µs"));
+        }
+    }
+    for recovery in [before, after] {
+        validate_time(recovery, 100.0e-6, "sim3pulse receiver recovery")
+            .map_err(|error| Error::new(error.to_string()))?;
+    }
+    let state = caller.data_mut();
+    let (phases, tables) = state.triplet_phases(
+        [observe_phase, first_phase, second_phase],
+        widths.map(|width| width > 0.0),
+    )?;
+    state.emit(Event::PulseTriplet {
+        widths,
+        phases,
+        tables,
+        before,
+        after,
+    })
+}
+
 fn shaped_triplet(
     mut caller: Caller<'_, State<'_>>,
     observe_shape: i32,
@@ -1755,8 +1794,6 @@ fn shaped_triplet(
         return Err(Error::new("sim3shaped_pulse requires RF1, RF2 and RF3"));
     }
     let widths = [observe, first, second];
-    let mut phases = [0; 3];
-    let mut tables = [None, None, None];
     let mut shapes = std::array::from_fn(|_| String::new());
     for (channel, pointer) in [observe_shape, first_shape, second_shape]
         .into_iter()
@@ -1764,16 +1801,18 @@ fn shaped_triplet(
     {
         validate_time(widths[channel], 1.0, "pulse width")
             .map_err(|error| Error::new(error.to_string()))?;
-        if widths[channel] <= 0.0 || pointer == 0 {
+        if pointer == 0 {
             return Err(Error::new(
-                "sim3shaped_pulse requires three active named waveforms",
+                "sim3shaped_pulse requires a waveform string for each RF channel",
             ));
         }
-        shapes[channel] = read_string(&caller, pointer)?;
-        if shapes[channel].is_empty() {
-            return Err(Error::new(
-                "sim3shaped_pulse requires three active named waveforms",
-            ));
+        if crate::ddr::delay_ticks(widths[channel]) != 0 {
+            let name = read_string(&caller, pointer)?;
+            shapes[channel] = if name.is_empty() {
+                "hard".to_owned()
+            } else {
+                name
+            };
         }
     }
     for recovery in [before, after] {
@@ -1781,17 +1820,9 @@ fn shaped_triplet(
             .map_err(|error| Error::new(error.to_string()))?;
     }
     let state = caller.data_mut();
-    for (channel, phase) in [observe_phase, first_phase, second_phase]
-        .into_iter()
-        .enumerate()
-    {
-        tables[channel] = state.phase_table(phase)?;
-        phases[channel] = if tables[channel].is_some() {
-            74 - 8
-        } else {
-            u32::from(pulse_phase(state, phase)?)
-        };
-    }
+    let active = shapes.each_ref().map(|name| !name.is_empty());
+    let (phases, tables) =
+        state.triplet_phases([observe_phase, first_phase, second_phase], active)?;
     state.emit(Event::ShapedTriplet {
         shapes,
         widths,
@@ -1800,6 +1831,28 @@ fn shaped_triplet(
         before,
         after,
     })
+}
+
+impl State<'_> {
+    fn triplet_phases(
+        &mut self,
+        requested: [i32; 3],
+        active: [bool; 3],
+    ) -> Result<([u32; 3], [Option<super::TablePhase>; 3]), Error> {
+        let mut phases = [0; 3];
+        let mut tables = [None, None, None];
+        for (channel, phase) in requested.into_iter().enumerate() {
+            if active[channel] {
+                tables[channel] = self.phase_table(phase)?;
+                phases[channel] = if tables[channel].is_some() {
+                    74 - 8
+                } else {
+                    u32::from(pulse_phase(self, phase)?)
+                };
+            }
+        }
+        Ok((phases, tables))
+    }
 }
 
 fn pulse_pair(

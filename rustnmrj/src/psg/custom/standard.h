@@ -168,6 +168,9 @@ void simshaped_pulse(const char *observe, const char *decoupler,
                      double observe_width, double decoupler_width,
                      codeint observe_phase, codeint decoupler_phase,
                      double before, double after);
+void sim3pulse(double observe_width, double first_width, double second_width,
+               codeint observe_phase, codeint first_phase, codeint second_phase,
+               double before, double after);
 void sim3shaped_pulse(const char *observe, const char *first_dec, const char *second_dec,
                       double observe_width, double first_width, double second_width,
                       codeint observe_phase, codeint first_phase, codeint second_phase,

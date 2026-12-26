@@ -106,6 +106,26 @@ impl Alarm {
         }
     }
 
+    fn bounded_scan_energy(
+        &self,
+        energy: f64,
+        leading_cooling: f64,
+        on_window: [f64; 2],
+        scans: u32,
+        power: f64,
+    ) -> (f64, f64) {
+        let [minimum_on, maximum_on] = on_window;
+        let decay = -(leading_cooling + minimum_on) / self.time_constant;
+        let heat = power * self.pulse_integral(maximum_on);
+        if decay == 0.0 {
+            return (energy + heat, energy + heat * f64::from(scans));
+        }
+        let repeated = decay * f64::from(scans);
+        let first = energy * decay.exp() + heat;
+        let last = energy * repeated.exp() + heat * repeated.exp_m1() / decay.exp_m1();
+        (first, last)
+    }
+
     fn scan_energy(
         &self,
         mut energy: f64,
@@ -349,6 +369,7 @@ pub(super) fn check_custom_rf3(
             let mut adc_decoupling = false;
             let mut emitted = false;
             let mut on_ticks = 0;
+            let mut uncertain_ticks = 0;
             let mut peak_fraction_squared = 1.0_f64;
             let mut cooling_ticks = 0;
             for event in &element.events {
@@ -399,9 +420,16 @@ pub(super) fn check_custom_rf3(
                     }
                     Event::ProgramStop(target) if target == channel => {
                         // Bound the trailing firmware state as fully on.
-                        on_ticks += program_state_ticks
+                        let extra = program_state_ticks
                             .take()
                             .context("Programmable RF stopped without a heat record")?;
+                        on_ticks += extra;
+                        uncertain_ticks += extra;
+                    }
+                    Event::PulseTriplet(ref group) => {
+                        let width = group.widths[channel];
+                        on_ticks += width;
+                        emitted |= width > 0;
                     }
                     Event::ShapedTriplet(ref group) => {
                         if let Some(playback) = group.shapes[channel] {
@@ -433,7 +461,9 @@ pub(super) fn check_custom_rf3(
                             .sum();
                         // The validated body cannot change power or start a program.
                         // Accumulate every repeated pulse before crediting any later cooling.
-                        on_ticks += pulse_ticks * u64::from(loop_.repetitions[1]);
+                        let [minimum, maximum] = loop_.repetitions;
+                        on_ticks += pulse_ticks * u64::from(maximum);
+                        uncertain_ticks += pulse_ticks * u64::from(maximum - minimum);
                         emitted |= pulse_ticks > 0;
                     }
                     Event::Delay(ticks) if !emitted => cooling_ticks += ticks,
@@ -441,11 +471,11 @@ pub(super) fn check_custom_rf3(
                 }
             }
             if adc_decoupling {
-                on_ticks += startup.receiver.acquire
-                    + startup.receiver.alfa
-                    + program_state_ticks
-                        .take()
-                        .context("Missing RF3 readout heat record")?;
+                let extra = program_state_ticks
+                    .take()
+                    .context("Missing RF3 readout heat record")?;
+                on_ticks += startup.receiver.acquire + startup.receiver.alfa + extra;
+                uncertain_ticks += extra;
             }
             ensure!(
                 !transmitting && program_state_ticks.is_none(),
@@ -456,17 +486,19 @@ pub(super) fn check_custom_rf3(
                 energy = alarm.cool(energy, cooling * f64::from(scan.nt));
                 continue;
             }
-            let on_time = on_ticks as f64 / CLOCK;
-            let decay = -(cooling + on_time) / alarm.time_constant;
-            let repeated = decay * f64::from(scan.nt);
+            // The longest window bounds input heat. Using it for decay
+            // could underestimate inherited heat when the actual RF window
+            // is shorter or the optional trailing waveform state is skipped.
+            let on_window =
+                [on_ticks - uncertain_ticks, on_ticks].map(|ticks| ticks as f64 / CLOCK);
             let amplitude = f64::from((maximum_fine + 1).min(65535)) / 65535.0;
-            let heat = alarm.calibration
+            let power = alarm.calibration
                 * 10.0_f64.powf((maximum_coarse - 47.0) / 10.0)
                 * amplitude.powi(2)
-                * peak_fraction_squared
-                * alarm.pulse_integral(on_time);
-            let first = energy * decay.exp() + heat;
-            energy = energy * repeated.exp() + heat * repeated.exp_m1() / decay.exp_m1();
+                * peak_fraction_squared;
+            let (first, last) =
+                alarm.bounded_scan_energy(energy, cooling, on_window, scan.nt, power);
+            energy = last;
             let peak = first.max(energy);
             ensure!(
                 first.is_finite() && energy.is_finite() && peak <= alarm.limit,
@@ -477,4 +509,28 @@ pub(super) fn check_custom_rf3(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rf3_runtime_heat_tests {
+    use super::Alarm;
+
+    #[test]
+    fn variable_windows_cannot_hide_heat_carried_to_later_fids() {
+        let alarm = Alarm {
+            calibration: 1.0,
+            limit: 1.0,
+            time_constant: 1.0,
+        };
+        let (_, previous) = alarm.bounded_scan_energy(0.0, 0.0, [0.5, 0.5], 1, 2.0);
+        let (_, shortest) = alarm.bounded_scan_energy(previous, 0.0, [0.1, 0.1], 1, 0.1);
+        let (_, longest) = alarm.bounded_scan_energy(previous, 0.0, [1.0, 1.0], 1, 0.1);
+        let (_, inherited_bound) = alarm.bounded_scan_energy(previous, 0.0, [0.1, 1.0], 1, 0.1);
+        assert!(inherited_bound >= shortest && shortest > longest);
+        let (understated, _) = alarm.bounded_scan_energy(longest, 0.0, [0.3, 0.3], 1, 2.0);
+        let (actual, _) = alarm.bounded_scan_energy(shortest, 0.0, [0.3, 0.3], 1, 2.0);
+        let (proven, _) = alarm.bounded_scan_energy(inherited_bound, 0.0, [0.3, 0.3], 1, 2.0);
+        let limit = 0.9;
+        assert!(understated < limit && actual > limit && proven >= actual);
+    }
 }
