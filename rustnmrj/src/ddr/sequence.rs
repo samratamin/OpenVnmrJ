@@ -660,6 +660,7 @@ impl Element {
             matches!(
                 event,
                 Event::Pulse { channel: 2, .. }
+                    | Event::ProgramStart { channel: 2, .. }
                     | Event::TransmitGate {
                         channel: 2,
                         on: true
@@ -1860,6 +1861,8 @@ impl Custom {
                         | custom::Event::CarrierOffset { .. }
                         | custom::Event::Pulse { .. }
                         | custom::Event::ShapedTriplet { .. }
+                        | custom::Event::ProgramStart { channel: 2, .. }
+                        | custom::Event::ProgramStop(2)
                         | custom::Event::ObserveFinePower(_)
                         | custom::Event::DecouplerFinePower(_)
                         | custom::Event::ThirdFinePower(_)
@@ -2015,6 +2018,10 @@ impl Custom {
                     ensure!(
                         solid_dseq.iter().all(Option::is_none),
                         "Stop Solidspack decoupling before changing VNMR status"
+                    );
+                    ensure!(
+                        !programmed[2],
+                        "Stop programmed RF3 before changing VNMR status"
                     );
                     ensure!(
                         !acquire || offsets == saved_offsets,
@@ -2429,6 +2436,14 @@ impl Custom {
                         "400-MR RF{} already has a decoupling program",
                         channel + 1
                     );
+                    if channel == 2 {
+                        ensure!(
+                            !transmit[2]
+                                && offsets[2] == saved_offsets[2]
+                                && params.text("homo").is_none_or(|mode| mode == "n"),
+                            "Programmed RF3 requires an idle gate, saved carrier and homo='n'"
+                        );
+                    }
                     let waveform =
                         patterns.decoupling(channel, runtime, &name, [width, resolution])?;
                     programmed[channel] = true;
@@ -2652,9 +2667,10 @@ impl Custom {
                 custom::Event::DecouplerFinePower(value) if !programmed[1] => {
                     events.push(Event::DecFinePower(nf(value)?))
                 }
-                custom::Event::ThirdFinePower(value) => {
+                custom::Event::ThirdFinePower(value) if !programmed[2] => {
                     events.push(Event::ThirdFinePower(nf(value)?))
                 }
+                custom::Event::ThirdFinePower(_) => {}
                 custom::Event::CoarsePower { channel, power } if !programmed[channel] => {
                     events.push(Event::CoarsePower { channel, power })
                 }
@@ -2830,6 +2846,7 @@ impl Custom {
         ensure!(
             !programmed[0]
                 && programmed[1] == acquisition_program
+                && !programmed[2]
                 && !transmit.contains(&true)
                 && solid_dseq.iter().all(Option::is_none),
             "Custom 400-MR PSG must turn off programmed decoupling and transmit gates before acquisition"

@@ -345,12 +345,13 @@ pub(super) fn check_custom_rf3(
             let mut maximum_coarse = initial_coarse;
             let mut maximum_fine = rf.initial_fine_word();
             let mut transmitting = false;
+            let mut program_state_ticks = None;
             let mut emitted = false;
             let mut on_ticks = 0;
             let mut peak_fraction_squared = 1.0_f64;
             let mut cooling_ticks = 0;
             for event in &element.events {
-                if transmitting {
+                if transmitting || program_state_ticks.is_some() {
                     on_ticks += event.ticks();
                 }
                 match *event {
@@ -380,6 +381,19 @@ pub(super) fn check_custom_rf3(
                         on_ticks += width;
                         emitted = true;
                     }
+                    Event::ProgramStart {
+                        channel: target,
+                        waveform,
+                    } if target == channel => {
+                        program_state_ticks = Some(u64::from(waveform.state_ticks));
+                        emitted = true;
+                    }
+                    Event::ProgramStop(target) if target == channel => {
+                        // Bound the trailing firmware state as fully on.
+                        on_ticks += program_state_ticks
+                            .take()
+                            .context("Programmable RF stopped without a heat record")?;
+                    }
                     Event::ShapedTriplet(ref group) => {
                         if let Some(playback) = group.shapes[channel] {
                             on_ticks += playback.ticks;
@@ -400,7 +414,7 @@ pub(super) fn check_custom_rf3(
                 }
             }
             ensure!(
-                !transmitting,
+                !transmitting && program_state_ticks.is_none(),
                 "Custom RF{number} gate remains open at the end of a scan"
             );
             let cooling = cooling_ticks as f64 / CLOCK;

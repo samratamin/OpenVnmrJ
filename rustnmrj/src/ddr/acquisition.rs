@@ -188,6 +188,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrftriplet-equal.par", 1),
     ("400mr-rf3-rnrftriplet-rf2.par", 1),
     ("400mr-rf3-rnrftriplet-array.par", 2),
+    ("400mr-rf3-rnrfprog-active.par", 1),
+    ("400mr-rf3-rnrfprog-idle.par", 1),
+    ("400mr-rf3-rnrfprog-array.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2685,6 +2688,82 @@ mod tests {
                 &format!("400mr-rf3-rnrfthreepulse-{case}.par"),
                 &site,
             );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_programmable_decoupling_matches_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for case in ["active", "idle", "array"] {
+            eprintln!("Original programmable RF3 {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrfprog-{case}.par"),
+                &fixtures.join("sites/400mr-rf3"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_programmable_decoupling_checks_stop_state_and_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfprog-active.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for relative in ["conpar", "nuctables/lockfreqtab", "shapelib/waltz16.DEC"] {
+            let copy = root.path().join(relative);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), copy).unwrap();
+        }
+        let path = root.path().join("psglib/rnrfprog.c");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrfprog.c")).unwrap();
+        let original_globals = fixtures.join("global");
+        let globals = root.path().join("global");
+        let mut limits = fs::read(&original_globals).unwrap();
+        limits.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&globals, limits).unwrap();
+        let cases = [
+            (
+                source
+                    .replace("status(C);", "")
+                    .replace("dec2prgoff();", "status(C);"),
+                &original_globals,
+                "Stop programmed RF3 before changing VNMR status",
+            ),
+            (
+                source
+                    .replace("dec2prgoff();", "")
+                    .replace("dec2blank();", "(void)0;")
+                    .replace("status(C);", ""),
+                &original_globals,
+                "turn off programmed decoupling",
+            ),
+            (
+                source.replace("dec2unblank();", "dec2unblank(); dec2on();"),
+                &original_globals,
+                "Programmed RF3 requires an idle gate",
+            ),
+            (
+                source.replace("waltz16", "missing"),
+                &original_globals,
+                "missing",
+            ),
+            (source, &globals, "RF3 thermal energy"),
+        ];
+        for (sequence, calibration, expected) in cases {
+            fs::write(&path, sequence).unwrap();
+            let error =
+                Program::from_mr_site(&procpar, root.path(), calibration, &BTreeMap::new(), None)
+                    .err()
+                    .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

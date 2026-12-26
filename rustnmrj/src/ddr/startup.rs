@@ -258,7 +258,8 @@ impl Startup {
             "400-MR startup supports fresh float data with no shim, sample, spin or interleave changes"
         );
         ensure!(
-            site.text("blankmode").is_none_or(|mode| mode != "u")
+            site.text("blankmode")
+                .is_none_or(|mode| !mode.starts_with('u'))
                 && site.text("PDDacquire").is_none_or(|mode| mode == "u")
                 && site.text("hdwshim").is_none_or(|mode| mode == "n")
                 && site

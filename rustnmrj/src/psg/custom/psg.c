@@ -522,6 +522,11 @@ void decprgon(const char *name, double width90, double resolution)
     psg_program_start(1, name, width90, resolution);
 }
 void decprgoff(void) { psg_program_stop(1); }
+void dec2prgon(const char *name, double width90, double resolution)
+{
+    psg_program_start(2, name, width90, resolution);
+}
+void dec2prgoff(void) { psg_program_stop(2); }
 void xmtron(void) { psg_transmit_gate(0, 1); }
 void xmtroff(void) { psg_transmit_gate(0, 0); }
 void decon(void) { psg_transmit_gate(1, 1); }

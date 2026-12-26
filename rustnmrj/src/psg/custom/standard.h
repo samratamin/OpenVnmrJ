@@ -103,6 +103,8 @@ void spinlock(const char *name, double width90, double resolution, codeint phase
 void decspinlock(const char *name, double width90, double resolution, codeint phase, int cycles);
 void decprgon(const char *name, double width90, double resolution);
 void decprgoff(void);
+void dec2prgon(const char *name, double width90, double resolution);
+void dec2prgoff(void);
 void xmtron(void);
 void xmtroff(void);
 void decon(void);

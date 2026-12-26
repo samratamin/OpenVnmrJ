@@ -529,6 +529,7 @@ impl Program {
                 2
             };
             let mut gradient_used = false;
+            let mut rf3_blank = true;
             for (index, element) in elements.iter().enumerate() {
                 let number = index as u32 + 1;
                 let [indirect, indirect3] = if let Some(plan) = volume {
@@ -568,11 +569,20 @@ impl Program {
                         active,
                         gradient_used,
                         receiver_step: phase_steps[index],
+                        rf3_blank,
                     },
                     element,
                 )
                 .with_context(|| format!("Compile 400-MR controller {node}, FID {number}"))?;
                 records.push(Record::from_words(2, number, words));
+                if node == "rf3"
+                    && let Some(blank) = element.events.iter().rev().find_map(|event| match event {
+                        Event::AmplifierBlank { channel: 2, blank } => Some(*blank),
+                        _ => None,
+                    })
+                {
+                    rf3_blank = blank;
+                }
             }
             used += records
                 .iter()
@@ -634,6 +644,7 @@ struct ScanIndex {
     active: u32,
     gradient_used: bool,
     receiver_step: f64,
+    rf3_blank: bool,
 }
 
 fn scan_words(
@@ -648,6 +659,7 @@ fn scan_words(
         active,
         gradient_used,
         receiver_step,
+        rf3_blank,
     }: ScanIndex,
     element: &Element,
 ) -> Result<Vec<u32>> {
@@ -737,6 +749,7 @@ fn scan_words(
             scan.nt,
             number,
             receiver_step,
+            rf3_blank,
         )?;
         if !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition()) {
             final_gate = pulse_gate;
@@ -826,6 +839,7 @@ fn scan_events(
     scans: u32,
     number: u32,
     receiver_step: f64,
+    rf3_blank: bool,
 ) -> Result<(bool, Option<u32>)> {
     let channel = rf_channel(node);
     let observe_post = if startup.is_shared_rf() {
@@ -836,7 +850,10 @@ fn scan_events(
     let rf_gates = [
         [0x0803_9039, observe_post],
         [0x0803_8038, 0x0802_8000],
-        [0x0803_8038, 0x0802_8000],
+        [
+            0x0803_8038,
+            if rf3_blank { 0x0802_8000 } else { 0x0800_8000 },
+        ],
     ];
     let mut compiler = Timeline {
         startup,

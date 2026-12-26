@@ -284,8 +284,8 @@ impl Patterns {
         // NVPSG allocates IDs in sequence order across RF controllers.
         let next_id = self.0.iter().map(Vec::len).sum::<usize>() as u32 + 1;
         let patterns = &mut self.0[channel];
-        // NVPSG keys DEC waveforms by name and encoding mode. The first use
-        // sets the waveform resolution, while each invocation sets its timer.
+        // NVPSG's cPatternEntry::match compares the name, which includes
+        // the encoding mode. First use sets resolution; each call sets its timer.
         let optimized_decoupling = decoupling.map(|(_, optimized)| optimized);
         let index = match patterns.iter().position(|entry| {
             entry.name == name && entry.optimized_decoupling == optimized_decoupling

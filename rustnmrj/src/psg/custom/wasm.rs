@@ -1409,17 +1409,15 @@ fn program_start(
     width: f64,
     resolution: f64,
 ) -> Result<(), Error> {
-    if !matches!(channel, 0 | 1)
-        || !(0.0..=1.0).contains(&width)
-        || !(1.0..=360.0).contains(&resolution)
-    {
+    let channel = physical_channel(caller.data(), channel)?;
+    if !(0.0..=1.0).contains(&width) || !(1.0..=360.0).contains(&resolution) {
         return Err(Error::new(
             "Invalid C PSG programmable decoupling channel or time base",
         ));
     }
     let name = read_string(&caller, name)?;
     caller.data_mut().emit(Event::ProgramStart {
-        channel: channel as usize,
+        channel,
         name,
         width,
         resolution,
@@ -1453,9 +1451,8 @@ fn spinlock(
 }
 
 fn program_stop(mut caller: Caller<'_, State<'_>>, channel: i32) -> Result<(), Error> {
-    caller
-        .data_mut()
-        .emit(Event::ProgramStop(checked_channel(channel)?))
+    let channel = physical_channel(caller.data(), channel)?;
+    caller.data_mut().emit(Event::ProgramStop(channel))
 }
 
 fn contact(
