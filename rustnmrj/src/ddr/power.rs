@@ -346,6 +346,7 @@ pub(super) fn check_custom_rf3(
             let mut maximum_fine = rf.initial_fine_word();
             let mut transmitting = false;
             let mut program_state_ticks = None;
+            let mut adc_decoupling = false;
             let mut emitted = false;
             let mut on_ticks = 0;
             let mut peak_fraction_squared = 1.0_f64;
@@ -388,6 +389,14 @@ pub(super) fn check_custom_rf3(
                         program_state_ticks = Some(u64::from(waveform.state_ticks));
                         emitted = true;
                     }
+                    Event::AcquisitionProgram {
+                        channel: target,
+                        waveform,
+                    } if target == channel => {
+                        program_state_ticks = Some(u64::from(waveform.state_ticks));
+                        adc_decoupling = true;
+                        emitted = true;
+                    }
                     Event::ProgramStop(target) if target == channel => {
                         // Bound the trailing firmware state as fully on.
                         on_ticks += program_state_ticks
@@ -412,6 +421,13 @@ pub(super) fn check_custom_rf3(
                     Event::Delay(ticks) if !emitted => cooling_ticks += ticks,
                     _ => {}
                 }
+            }
+            if adc_decoupling {
+                on_ticks += startup.receiver.acquire
+                    + startup.receiver.alfa
+                    + program_state_ticks
+                        .take()
+                        .context("Missing RF3 readout heat record")?;
             }
             ensure!(
                 !transmitting && program_state_ticks.is_none(),

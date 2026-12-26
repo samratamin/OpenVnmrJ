@@ -364,8 +364,11 @@ impl Heteronuclear {
         }
         events.extend(
             patterns
-                .acquisition_decoupling(runtime, params)?
-                .map(Event::AcquisitionProgram),
+                .acquisition_decoupling(1, runtime, params)?
+                .map(|waveform| Event::AcquisitionProgram {
+                    channel: 1,
+                    waveform,
+                }),
         );
         let tppi = ((d2 * self.plan.sweep + 0.5) as u32 % 2) * 2;
         let selected = self.selection.is_some();

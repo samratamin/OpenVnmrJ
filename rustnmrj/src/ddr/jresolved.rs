@@ -185,8 +185,11 @@ impl JResolved {
         }
         events.extend(
             patterns
-                .acquisition_decoupling(runtime, params)?
-                .map(Event::AcquisitionProgram),
+                .acquisition_decoupling(1, runtime, params)?
+                .map(|waveform| Event::AcquisitionProgram {
+                    channel: 1,
+                    waveform,
+                }),
         );
 
         const ASSIGN: [u32; 2] = [0xacd0_0065, 20];

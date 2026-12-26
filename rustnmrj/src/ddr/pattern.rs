@@ -192,39 +192,49 @@ impl Patterns {
 
     pub fn acquisition_decoupling(
         &mut self,
+        channel: usize,
         runtime: &Path,
         params: &Parameters,
     ) -> Result<Option<Decoupling>> {
-        let dm = params.text("dm").unwrap_or("n").as_bytes();
+        let suffix = if channel == 2 { "2" } else { "" };
+        let dm = params
+            .text(&format!("dm{suffix}"))
+            .unwrap_or("n")
+            .as_bytes();
         let status = dm.get(2).copied().unwrap_or(b'n');
         if status == b'n' {
             return Ok(None);
         }
         let modes = params
-            .text("dmm")
-            .context("Missing 400-MR dmm for acquisition decoupling")?
+            .text(&format!("dmm{suffix}"))
+            .with_context(|| format!("Missing 400-MR dmm{suffix} for acquisition decoupling"))?
             .as_bytes();
-        let name = match modes.get(2).or_else(|| modes.last()) {
+        let mode = modes.get(2).or_else(|| modes.last());
+        ensure!(
+            channel != 2 || matches!(mode, Some(b'c' | b'w')),
+            "RF3 readout supports CW and WALTZ-16 status decoupling"
+        );
+        let name = match mode {
             Some(b'c') => "hard",
             Some(b'g') => "garp1",
             Some(b'm') => "mlev16",
             Some(b'p') => params
-                .text("dseq")
+                .text(&format!("dseq{suffix}"))
                 .context("Missing 400-MR acquisition dseq")?,
             Some(b'w') => "waltz16",
             Some(b'x') => "xy32",
             _ => anyhow::bail!("Unsupported 400-MR acquisition decoupling mode dmm"),
         };
         let frequency = params
-            .number("dmf")
-            .context("Missing 400-MR dmf for acquisition decoupling")?;
+            .number(&format!("dmf{suffix}"))
+            .with_context(|| format!("Missing 400-MR dmf{suffix} for acquisition decoupling"))?;
         ensure!(
             (1.0..=1_000_000.0).contains(&frequency),
             "Invalid 400-MR dmf"
         );
         let resolution = params
-            .number("dres")
-            .context("Missing 400-MR dres for acquisition decoupling")?;
+            .number(&format!("dres{suffix}"))
+            .with_context(|| format!("Missing 400-MR dres{suffix} for acquisition decoupling"))?;
         let scheme = if status == b's' {
             0
         } else {
@@ -237,8 +247,14 @@ impl Patterns {
                 _ => 1,
             }
         };
-        self.decoupling_with_scheme(1, runtime, name, [1.0 / frequency, resolution], scheme)
-            .map(Some)
+        self.decoupling_with_scheme(
+            channel,
+            runtime,
+            name,
+            [1.0 / frequency, resolution],
+            scheme,
+        )
+        .map(Some)
     }
 
     fn decoupling_with_scheme(

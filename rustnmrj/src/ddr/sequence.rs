@@ -416,7 +416,10 @@ pub(super) enum Event {
         phase: u32,
         cycles: u32,
     },
-    AcquisitionProgram(Decoupling),
+    AcquisitionProgram {
+        channel: usize,
+        waveform: Decoupling,
+    },
     ReceiverGate {
         on: bool,
         ticks: u64,
@@ -644,7 +647,7 @@ impl Element {
                 event,
                 Event::Pulse { channel: 1, .. }
                     | Event::ProgramStart { channel: 1, .. }
-                    | Event::AcquisitionProgram(_)
+                    | Event::AcquisitionProgram { channel: 1, .. }
                     | Event::TransmitGate {
                         channel: 1,
                         on: true
@@ -661,6 +664,7 @@ impl Element {
                 event,
                 Event::Pulse { channel: 2, .. }
                     | Event::ProgramStart { channel: 2, .. }
+                    | Event::AcquisitionProgram { channel: 2, .. }
                     | Event::TransmitGate {
                         channel: 2,
                         on: true
@@ -778,7 +782,7 @@ impl Event {
             Self::ExternalGate(_) => 12,
             Self::ProgramStart { .. }
             | Self::ProgramStop(_)
-            | Self::AcquisitionProgram(_)
+            | Self::AcquisitionProgram { .. }
             | Self::TransmitGate { .. }
             | Self::AmplifierBlank { .. } => 0,
             Self::CarrierOffset { .. } => super::startup::OFFSET_TICKS,
@@ -835,7 +839,7 @@ impl Event {
                 | Self::ProgramStart { .. }
                 | Self::ProgramStop(_)
                 | Self::Spinlock { .. }
-                | Self::AcquisitionProgram(_)
+                | Self::AcquisitionProgram { .. }
                 | Self::TransmitGate { .. }
                 | Self::Pulse { channel: 1, .. }
                 | Self::DecFinePower(_)
@@ -1845,31 +1849,33 @@ impl Custom {
         registers.phase_steps = phase_steps;
         if transmitters == 3 {
             ensure!(
-                ["dm", "dm2"].into_iter().all(|name| {
-                    params
-                        .text(name)
-                        .is_none_or(|mode| mode.bytes().all(|flag| flag == b'n'))
-                }) && input.iter().all(|event| matches!(
-                    event,
-                    custom::Event::Status { .. }
-                        | custom::Event::Delay(_)
-                        | custom::Event::PhaseCode(_)
-                        | custom::Event::ReceiverPhase(_)
-                        | custom::Event::ReceiverStep(_)
-                        | custom::Event::ReceiverGate(_)
-                        | custom::Event::SetPhase { .. }
-                        | custom::Event::CarrierOffset { .. }
-                        | custom::Event::Pulse { .. }
-                        | custom::Event::ShapedTriplet { .. }
-                        | custom::Event::ProgramStart { channel: 2, .. }
-                        | custom::Event::ProgramStop(2)
-                        | custom::Event::ObserveFinePower(_)
-                        | custom::Event::DecouplerFinePower(_)
-                        | custom::Event::ThirdFinePower(_)
-                        | custom::Event::CoarsePower { .. }
-                        | custom::Event::AmplifierBlank { .. }
-                        | custom::Event::TransmitGate { .. }
-                )),
+                params
+                    .text("dm")
+                    .is_none_or(|mode| mode.bytes().all(|flag| flag == b'n'))
+                    && params.text("dm2").is_none_or(|mode| {
+                        mode == "nny" || mode.bytes().all(|flag| flag == b'n')
+                    })
+                    && input.iter().all(|event| matches!(
+                        event,
+                        custom::Event::Status { .. }
+                            | custom::Event::Delay(_)
+                            | custom::Event::PhaseCode(_)
+                            | custom::Event::ReceiverPhase(_)
+                            | custom::Event::ReceiverStep(_)
+                            | custom::Event::ReceiverGate(_)
+                            | custom::Event::SetPhase { .. }
+                            | custom::Event::CarrierOffset { .. }
+                            | custom::Event::Pulse { .. }
+                            | custom::Event::ShapedTriplet { .. }
+                            | custom::Event::ProgramStart { channel: 2, .. }
+                            | custom::Event::ProgramStop(2)
+                            | custom::Event::ObserveFinePower(_)
+                            | custom::Event::DecouplerFinePower(_)
+                            | custom::Event::ThirdFinePower(_)
+                            | custom::Event::CoarsePower { .. }
+                            | custom::Event::AmplifierBlank { .. }
+                            | custom::Event::TransmitGate { .. }
+                    )),
                 "Custom RF3 requires verified RF events and idle status decoupling"
             );
         }
@@ -1883,6 +1889,7 @@ impl Custom {
         let mut solid_dseq = [None; 3];
         let mut contact_ticks = 0;
         let mut acquisition_program = false;
+        let mut rf3_acquisition_program = false;
         let mut transmit = [false; 3];
         let mut receiver_on = false;
         let mut spare_lines = [0; 2];
@@ -1900,6 +1907,10 @@ impl Custom {
         };
         let firmware_phase = |phase| if phase == 6 { PHASE_OPH } else { phase + 8 };
         for event in input {
+            ensure!(
+                !rf3_acquisition_program,
+                "With programmed RF3 readout, status C must be the final PSG event"
+            );
             if let custom::Event::VariableFineStep { channel, step } = event {
                 if !programmed[channel] {
                     registers.fine_steps[channel] = step;
@@ -2032,19 +2043,38 @@ impl Custom {
                         "VNMR status must be outside a 400-MR hardware loop"
                     );
                     if acquire
-                        && let Some(waveform) = patterns.acquisition_decoupling(runtime, params)?
+                        && let Some(waveform) =
+                            patterns.acquisition_decoupling(1, runtime, params)?
                     {
                         ensure!(
                             !programmed[1] && !transmit[1],
                             "Close explicit RF2 decoupling before status C"
                         );
-                        events.push(Event::AcquisitionProgram(waveform));
+                        events.push(Event::AcquisitionProgram {
+                            channel: 1,
+                            waveform,
+                        });
                         programmed[1] = true;
                         acquisition_program = true;
                     } else if programmed[1] {
                         events.push(Event::ProgramStop(1));
                         programmed[1] = false;
                         transmit[1] = false;
+                    }
+                    if acquire && transmitters == 3 && params.text("dm2") == Some("nny") {
+                        ensure!(
+                            !transmit[2] && params.text("homo").is_none_or(|mode| mode == "n"),
+                            "RF3 readout requires an idle gate and homo='n'"
+                        );
+                        let waveform = patterns
+                            .acquisition_decoupling(2, runtime, params)?
+                            .context("Missing status C RF3 waveform")?;
+                        events.push(Event::AcquisitionProgram {
+                            channel: 2,
+                            waveform,
+                        });
+                        programmed[2] = true;
+                        rf3_acquisition_program = true;
                     }
                 }
                 custom::Event::PhaseCode(words) => {
@@ -2846,7 +2876,7 @@ impl Custom {
         ensure!(
             !programmed[0]
                 && programmed[1] == acquisition_program
-                && !programmed[2]
+                && programmed[2] == rf3_acquisition_program
                 && !transmit.contains(&true)
                 && solid_dseq.iter().all(Option::is_none),
             "Custom 400-MR PSG must turn off programmed decoupling and transmit gates before acquisition"
@@ -2857,6 +2887,10 @@ impl Custom {
                     .text("dm")
                     .is_none_or(|value| value.bytes().all(|byte| byte == b'n')),
             "Saved 400-MR acquisition decoupling requires status(C)"
+        );
+        ensure!(
+            params.text("dm2") != Some("nny") || rf3_acquisition_program,
+            "Saved RF3 decoupling requires status C on the verified three-transmitter site"
         );
         ensure!(
             Event::total_ticks(&events) <= (86400.0 * CLOCK) as u64,

@@ -137,9 +137,9 @@ impl Startup {
             && ((params.text("seqfil") == Some("s2pul") && mapping == (Some("H1"), Some("C13")))
                 || ((third_channel_solids || custom_adc) && mapping == (Some("C13"), Some("H1"))))
             && params.text("dn2") == Some("N15")
-            && params
-                .text("dm2")
-                .is_some_and(|flags| flags.bytes().all(|flag| flag == b'n'));
+            && params.text("dm2").is_some_and(|flags| {
+                flags.bytes().all(|flag| flag == b'n') || custom_adc && flags == "nny"
+            });
         let display_setting = |number: Option<f64>| {
             number.map_or_else(|| "missing or invalid".into(), |value| value.to_string())
         };

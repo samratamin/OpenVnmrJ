@@ -191,6 +191,10 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfprog-active.par", 1),
     ("400mr-rf3-rnrfprog-idle.par", 1),
     ("400mr-rf3-rnrfprog-array.par", 2),
+    ("400mr-rf3-rnrfstatus-cw.par", 1),
+    ("400mr-rf3-rnrfstatus-wave.par", 1),
+    ("400mr-rf3-rnrfstatus-array.par", 2),
+    ("400mr-rf3-rnrfstatus-carry.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2689,6 +2693,63 @@ mod tests {
                 &site,
             );
         }
+    }
+
+    #[test]
+    fn custom_rf3_status_c_matches_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for case in ["cw", "wave", "array", "carry"] {
+            eprintln!("Original RF3 status C {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrfstatus-{case}.par"),
+                &fixtures.join("sites/400mr-rf3"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_status_c_checks_saved_mode_and_full_receiver_window_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfstatus-wave.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        let params = root.path().join("procpar");
+        let original = fs::read(&procpar).unwrap();
+        let calibration = fixtures.join("global");
+        for (parameter, value, expected) in [
+            ("dmm2", "ccm", "RF3 readout supports CW and WALTZ-16"),
+            ("dm2", "nyn", "validated three-transmitter receiver route"),
+        ] {
+            let adjusted = crate::fid::apply_scalar_overrides(
+                original.clone(),
+                &BTreeMap::new(),
+                Some((parameter, value)),
+            )
+            .unwrap();
+            fs::write(&params, adjusted).unwrap();
+            let error = Program::from_mr_site(&params, &site, &calibration, &BTreeMap::new(), None)
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        let limits = root.path().join("global");
+        let mut global = fs::read(&calibration).unwrap();
+        global.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&limits, global).unwrap();
+        let error = Program::from_mr_site(&procpar, &site, &limits, &BTreeMap::new(), None)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("RF3 thermal energy"),
+            "{error:#}"
+        );
     }
 
     #[test]

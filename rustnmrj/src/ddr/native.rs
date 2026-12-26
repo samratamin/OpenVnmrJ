@@ -751,7 +751,9 @@ fn scan_words(
             receiver_step,
             rf3_blank,
         )?;
-        if !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition()) {
+        if (node == "rf3" && !startup.is_paired())
+            || !acquiring_with_rf && (node == "rf2" || element.has_explicit_acquisition())
+        {
             final_gate = pulse_gate;
         }
         if node != "lock1" {
@@ -879,7 +881,12 @@ fn scan_events(
             } else {
                 startup.receiver.acquire + startup.receiver.alfa
             };
-        running.waveform.stop(fifo, ticks, 0x0803_e03e, 0x0802_e000);
+        let idle = if channel == Some(2) {
+            0x0800_e000 | (compiler.rf_gates[2][1] & 0x0002_0000)
+        } else {
+            0x0802_e000
+        };
+        running.waveform.stop(fifo, ticks, 0x0803_e03e, idle);
         return Ok((true, post_gate));
     }
     Ok((false, post_gate))
@@ -975,7 +982,9 @@ impl Timeline<'_> {
                         through_acquisition: false,
                     });
                 }
-                Event::AcquisitionProgram(waveform) if self.channel == Some(1) => {
+                Event::AcquisitionProgram { channel, waveform }
+                    if self.channel == Some(channel) =>
+                {
                     waveform.start(fifo, self.scans);
                     self.running = Some(RunningProgram {
                         waveform,
