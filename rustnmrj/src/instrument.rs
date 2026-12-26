@@ -55,7 +55,8 @@ impl ConsoleFamily {
             "ddr" | "vnmrs" | "vnmr s" | "vnmrs dd2" | "vnmrsdd2" | "dd2" | "propulse" => {
                 Some(Self::Ddr)
             }
-            name if name.starts_with("merc") => Some(Self::Mercury),
+            "mercvx" | "merc-vx" | "mercuryvx" | "mercury-vx" | "mercury vx" | "mercplus"
+            | "mercuryplus" | "mercury-plus" | "mercury plus" => Some(Self::Mercury),
             _ => None,
         }
     }
@@ -118,9 +119,8 @@ impl Profile {
     }
 
     pub fn detect(&self) -> Result<Self> {
-        let installed = read_setting(self, "CONSOLE")?;
-        let mut console = ConsoleFamily::installed(&installed)
-            .with_context(|| format!("Unrecognized installed console {installed}"))?;
+        let installed = self.detected_install_label()?;
+        let mut console = installed_console(&self.runtime, &installed)?;
         if console == ConsoleFamily::Ddr
             && crate::fid::Parameters::open(&self.runtime.join("conpar")).is_ok_and(|params| {
                 params
@@ -146,6 +146,25 @@ impl Profile {
         };
         detected.validate()?;
         Ok(detected)
+    }
+
+    fn detected_install_label(&self) -> Result<String> {
+        match read_setting(self, "CONSOLE") {
+            Ok(name) => return Ok(name),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(name) = installed_revision_name(&self.runtime)? {
+            return Ok(name);
+        }
+        let parameters = crate::fid::Parameters::open(&self.runtime.join("conpar"))?;
+        parameters
+            .text("Console")
+            .map(str::to_owned)
+            .context("Missing installed VNMR console type")
     }
 
     pub fn tcp_console_target(&self) -> Result<std::net::Ipv4Addr> {
@@ -382,6 +401,62 @@ fn read_setting(profile: &Profile, name: &str) -> Result<String> {
         .to_owned())
 }
 
+fn installed_revision_name(runtime: &Path) -> Result<Option<String>> {
+    let source = runtime.join("vnmrrev");
+    match fs::read_to_string(&source) {
+        Ok(text) => {
+            let name = text
+                .lines()
+                .nth(2)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            Ok(Some(
+                name.with_context(|| {
+                    format!("Missing console type on line 3 of {}", source.display())
+                })?
+                .to_owned(),
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Read VNMR revision {}", source.display()))
+        }
+    }
+}
+
+// The legacy Mercury shares its conpar Console value with Mercury-VX.
+// OpenVnmrJ's patch installer uses vnmrrev and then the Expproc binary to
+// determine which installed transport the generic Mercury name describes.
+fn installed_console(runtime: &Path, label: &str) -> Result<ConsoleFamily> {
+    let console = ConsoleFamily::installed(label);
+    let generic_mercury = matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "mercury" | "merc"
+    );
+    if !generic_mercury && console != Some(ConsoleFamily::Mercury) {
+        return console.with_context(|| format!("Unrecognized installed console {label}"));
+    }
+
+    if let Some(revision) = installed_revision_name(runtime)? {
+        if ConsoleFamily::installed(&revision) == Some(ConsoleFamily::Mercury) {
+            return Ok(ConsoleFamily::Mercury);
+        }
+        if !generic_mercury {
+            bail!(
+                "Conflicting Mercury generation evidence in vnmrrev ({revision}) and console label ({label})"
+            );
+        }
+    } else if !generic_mercury
+        || fs::metadata(runtime.join("acqbin/Expproc"))
+            .is_ok_and(|file| file.is_file() && file.len() > 0)
+    {
+        return Ok(ConsoleFamily::Mercury);
+    }
+    bail!(
+        "This Mercury installation does not identify a VX or Mercuryplus broker. Older Mercury requires the Acqproc protocol."
+    );
+}
+
 fn check_host(profile: &Profile) -> Result<()> {
     ensure!(
         cfg!(target_os = "linux"),
@@ -394,7 +469,7 @@ fn check_host(profile: &Profile) -> Result<()> {
     profile.validate()?;
     let installed = read_setting(profile, "CONSOLE")?;
     ensure!(
-        ConsoleFamily::installed(&installed) == Some(profile.console),
+        installed_console(&profile.runtime, &installed)? == profile.console,
         "The selected console family does not match the installation ({installed})"
     );
     ensure!(
@@ -501,7 +576,7 @@ pub fn provision(profile: &Profile) -> Result<()> {
     );
     let installed = read_setting(profile, "CONSOLE")?;
     ensure!(
-        ConsoleFamily::installed(&installed) == Some(profile.console),
+        installed_console(&profile.runtime, &installed)? == profile.console,
         "Installed console family is {installed}"
     );
     let setup = profile.runtime.join("bin/setacq-host");
@@ -813,7 +888,53 @@ fn read_log_tail(path: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
+mod acqproc;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn mercury_detection_uses_revision_or_broker_evidence_without_connecting() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            runtime: temp.path().to_owned(),
+            ..Profile::default()
+        };
+        let logs = temp.path().join("adm/log");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("CONSOLE"), "mercury\n").unwrap();
+
+        let error = profile.detect().unwrap_err();
+        assert!(format!("{error:#}").contains("requires the Acqproc protocol"));
+        let bin = temp.path().join("acqbin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("Expproc"), []).unwrap();
+        assert!(profile.detect().is_err());
+        fs::write(bin.join("Expproc"), b"fixture").unwrap();
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mercury);
+        fs::write(temp.path().join("vnmrrev"), "VERSION\nrevision\nmercury\n").unwrap();
+        assert!(profile.detect().is_err());
+        fs::write(temp.path().join("vnmrrev"), "VERSION\nrevision\nmercvx\n").unwrap();
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mercury);
+        fs::write(logs.join("CONSOLE"), "mercplus\n").unwrap();
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mercury);
+        fs::write(temp.path().join("vnmrrev"), "VERSION\nrevision\nmercury\n").unwrap();
+        assert!(format!("{:#}", profile.detect().unwrap_err()).contains("Conflicting Mercury"));
+        fs::write(logs.join("CONSOLE"), "mercury\n").unwrap();
+        fs::write(temp.path().join("vnmrrev"), "VERSION\nrevision\n\n").unwrap();
+        assert!(format!("{:#}", profile.detect().unwrap_err()).contains("Missing console type"));
+        fs::write(temp.path().join("vnmrrev"), "VERSION\nrevision\nmercvx\n").unwrap();
+
+        fs::remove_file(logs.join("CONSOLE")).unwrap();
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mercury);
+        fs::remove_file(temp.path().join("vnmrrev")).unwrap();
+        fs::write(
+            temp.path().join("conpar"),
+            b"Console 2 2 32 0 0 2 1 0 1 64\n1 \"mercury\"\n0\n",
+        )
+        .unwrap();
+        assert_eq!(profile.detect().unwrap().console, ConsoleFamily::Mercury);
+    }
+
     use super::*;
 
     #[test]
