@@ -10,9 +10,9 @@ use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -51,6 +51,18 @@ impl Callback<'_> {
         Ok(format!(
             "1,{},5,{seconds:.6},exp,{codes},{rf},{gradients},{xpan},0,0,1,0,",
             self.serialize()?
+        ))
+    }
+
+    fn status_subscription(&self, user: &str, register: bool) -> Result<String> {
+        check_word(user)?;
+        // GetAcqStatus supplies both the sender PID and the PID in its
+        // registration arguments.
+        let command = if register { 2 } else { 3 };
+        Ok(format!(
+            "{command} {} {user} {},\0",
+            self.serialize()?,
+            self.pid,
         ))
     }
 
@@ -578,4 +590,135 @@ fn legacy_mercury_status_decodes_the_native_abi_and_rejects_truncation() -> Resu
     );
     assert!(Status::read_native(&datagram[..287]).is_err());
     Ok(())
+}
+
+#[test]
+fn legacy_mercury_abort_polls_fresh_udp_status_until_idle() -> Result<()> {
+    const ACQUIRE: i16 = 20;
+    const IDLE: i16 = 10;
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const STATUS_TIMEOUT: Duration = Duration::from_millis(150);
+    let daemon = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    daemon.set_nonblocking(true)?;
+    let endpoint = daemon.local_addr()?;
+    let publisher = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let publisher_address = publisher.local_addr()?;
+
+    thread::scope(|scope| -> Result<()> {
+        let reference = scope.spawn(|| -> Result<()> {
+            let read_request = || -> Result<Vec<u8>> {
+                let deadline = Instant::now() + TIMEOUT;
+                let connection = loop {
+                    match daemon.accept() {
+                        Ok((connection, _)) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            ensure!(
+                                Instant::now() < deadline,
+                                "Missing simulated Acqproc request"
+                            );
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                connection.set_nonblocking(false)?;
+                connection.set_read_timeout(Some(TIMEOUT))?;
+                let mut bytes = Vec::new();
+                connection.take(256).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+            assert_eq!(
+                read_request()?,
+                format!("4 workstation {} 72 operator exp1,\0", 24000_u16.to_be()).into_bytes()
+            );
+            for (state, ct, element, size) in [
+                (ACQUIRE, 3_i32, 1_u32, Some(288)),
+                (IDLE, 0, 0, None),
+                (IDLE, 0, 0, Some(287)),
+                (IDLE, 0, 0, Some(288)),
+            ] {
+                let frame = read_request()?;
+                let frame = std::str::from_utf8(&frame)?;
+                let fields = frame.split(' ').collect::<Vec<_>>();
+                assert_eq!(&fields[0..2], ["2", "workstation"]);
+                assert_eq!(&fields[3..], ["72", "operator", "72,\0"]);
+                let port = u16::from_be(fields[2].parse()?);
+                let mut status = [0_u8; 288];
+                status[..4].copy_from_slice(&ct.to_ne_bytes());
+                status[32..34].copy_from_slice(&state.to_ne_bytes());
+                status[36..40].copy_from_slice(&element.to_ne_bytes());
+                if let Some(size) = size {
+                    publisher.send_to(&status[..size], (Ipv4Addr::LOCALHOST, port))?;
+                }
+                assert_eq!(
+                    read_request()?,
+                    format!("3 workstation {} 72 operator 72,\0", port.to_be()).into_bytes()
+                );
+            }
+            Ok(())
+        });
+
+        let send = |frame: &str| -> Result<()> {
+            let mut request = TcpStream::connect_timeout(&endpoint, TIMEOUT)?;
+            request.set_write_timeout(Some(TIMEOUT))?;
+            request.write_all(frame.as_bytes())?;
+            request.shutdown(Shutdown::Write)?;
+            Ok(())
+        };
+        let abort = Callback {
+            host: "workstation",
+            port: 24000,
+            pid: 72,
+        };
+        send(&abort.abort("operator", 1)?)?;
+        let mut recent_receivers = Vec::new();
+        let mut confirmed_idle = false;
+        let mut missed_status = 0;
+        for _ in 0..4 {
+            // A fresh receiver prevents stale datagrams from the previous
+            // registration. Hold each previous port open for this test.
+            let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            receiver.connect(publisher_address)?;
+            receiver.set_read_timeout(Some(STATUS_TIMEOUT))?;
+            let callback = Callback {
+                host: "workstation",
+                port: receiver.local_addr()?.port(),
+                pid: 72,
+            };
+            send(&callback.status_subscription("operator", true)?)?;
+            let mut frame = [0_u8; 289];
+            let received = receiver.recv(&mut frame);
+            send(&callback.status_subscription("operator", false)?)?;
+            recent_receivers.push(receiver);
+            match received {
+                Ok(size) => {
+                    if let Ok(Status { state: IDLE, .. }) = Status::read_native(&frame[..size]) {
+                        confirmed_idle = true;
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    missed_status += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        assert!(confirmed_idle, "A malformed status must never confirm IDLE");
+        assert_eq!(
+            missed_status, 1,
+            "Retry after unregistering the timed-out socket"
+        );
+        assert_eq!(
+            recent_receivers.len(),
+            4,
+            "Wait for the complete IDLE status"
+        );
+        reference.join().unwrap()?;
+        Ok(())
+    })
 }
