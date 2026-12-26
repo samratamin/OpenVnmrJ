@@ -227,6 +227,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrf2drx-phase.par", 4),
     ("400mr-rf3-rnrf2drx-unequal.par", 6),
     ("400mr-rf3-rnrf2drx-half-tick.par", 8),
+    ("400mr-rf3-rnrfstat2d-phase.par", 4),
+    ("400mr-rf3-rnrfstat2d-unequal.par", 6),
+    ("400mr-rf3-rnrfvars-signed.par", 2),
     ("400mr-rf3-rnrfdseq3-idle.par", 1),
     ("400mr-rf3-rnrfdseq3-tppm.par", 1),
     ("400mr-rf3-rnrfdseq3-spinal.par", 1),
@@ -3087,6 +3090,18 @@ mod tests {
             eprintln!("Original RF3 States 2D explicit receiver window {case}");
             compare_rf3_records(&format!("400mr-rf3-rnrf2drx-{case}.par"));
         }
+    }
+
+    #[test]
+    fn custom_psg_keeps_c_static_state_for_one_experiment() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        for fixture in ["phase", "unequal", "phase"] {
+            eprintln!("Original stateful States PSG {fixture}");
+            compare_rf3_records(&format!("400mr-rf3-rnrfstat2d-{fixture}.par"));
+        }
+        compare_rf3_records("400mr-rf3-rnrfvars-signed.par");
     }
 
     #[test]

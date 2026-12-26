@@ -706,8 +706,10 @@ void rustnmrj_sequence(void)
     READ(satdly); READ(satfrq); READ(satpwr); READ(ni);
 #undef READ
     double phase = psg_number("phase", 0);
-    if (phase >= 0.0 && phase <= 2147483646.0)
-        phase1 = (int)(phase + 0.5);
+    double signed_phase = phase >= 0.0 ? phase + 0.005 : phase - 0.005;
+    if (!(signed_phase > -2147483649.0 && signed_phase < 2147483648.0))
+        psg_abort("400-MR phase is outside the signed PSG range");
+    phase1 = (int)signed_phase;
     ix = (unsigned int)psg_element(0);
     d2_index = psg_element(1);
     NUMch = psg_transmitters();

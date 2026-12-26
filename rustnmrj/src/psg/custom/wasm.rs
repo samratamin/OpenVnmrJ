@@ -208,6 +208,7 @@ impl Program {
         saved: &Parameters,
         input: super::ScanInput,
         runtime: &Path,
+        scan_memory: &mut super::ScanMemory,
     ) -> Result<super::ScanEvents> {
         let engine = self.0.engine();
         let mut store = Store::new(
@@ -329,10 +330,28 @@ impl Program {
         let instance = linker
             .instantiate(&mut store, &self.0)?
             .ensure_no_start(&mut store)?;
+        // NVPSG calls the same loaded C program for every generated
+        // element. Restore its C storage while keeping the Rust event
+        // state and Wasm fuel fresh for each call.
+        let memory = instance
+            .get_memory(&store, "memory")
+            .context("C PSG memory is missing")?;
+        if !scan_memory.0.is_empty() {
+            let stored_pages = scan_memory.0.len() as u64 / 65_536;
+            let initial_pages = memory.size(&store);
+            if let Some(additional) = stored_pages.checked_sub(initial_pages)
+                && additional > 0
+            {
+                memory.grow(&mut store, additional)?;
+            }
+            memory.write(&mut store, 0, &scan_memory.0)?;
+        }
         instance
             .get_typed_func::<(), ()>(&store, "rustnmrj_sequence")?
             .call(&mut store, ())
             .context("Run C pulsesequence()")?;
+        scan_memory.0.clear();
+        scan_memory.0.extend_from_slice(memory.data(&store));
         let state = store.into_data();
         ensure!(
             state.hardware_loops.is_empty(),
@@ -843,23 +862,23 @@ fn number(caller: Caller<'_, State<'_>>, ptr: i32, required: i32) -> Result<f64,
 
 fn string(mut caller: Caller<'_, State<'_>>, name: i32, destination: i32) -> Result<(), Error> {
     let name = read_string(&caller, name)?;
-    let value = caller
-        .data()
-        .params
-        .text(&name)
-        .unwrap_or_default()
-        .as_bytes();
-    if value.len() >= TEXT_BYTES {
-        return Err(Error::new(format!("PSG parameter {name} exceeds MAXSTR")));
-    }
-    let mut result = value.to_vec();
-    result.push(0);
+    let mut buffer = [0; TEXT_BYTES];
+    let result = match caller.data().params.text(&name) {
+        Some(value) => {
+            if value.len() >= TEXT_BYTES {
+                return Err(Error::new(format!("PSG parameter {name} exceeds MAXSTR")));
+            }
+            buffer[..value.len()].copy_from_slice(value.as_bytes());
+            &buffer[..]
+        }
+        None => &buffer[..1],
+    };
     let memory = caller
         .get_export("memory")
         .and_then(wasmi::Extern::into_memory)
         .ok_or_else(|| Error::new("C PSG memory is missing"))?;
     memory
-        .write(&mut caller, destination as u32 as usize, &result)
+        .write(&mut caller, destination as u32 as usize, result)
         .map_err(|error| Error::new(error.to_string()))
 }
 
@@ -2305,6 +2324,7 @@ void pulsesequence(void)
                     phase_steps: [0; 3],
                 },
                 work.path(),
+                &mut super::super::ScanMemory::default(),
             )
             .err()
             .expect("unbounded execution must fail");

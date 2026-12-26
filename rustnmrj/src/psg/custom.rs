@@ -285,6 +285,9 @@ pub(crate) struct ScanEvents {
     pub current_channels: ArchiveChannels,
 }
 
+#[derive(Default)]
+pub(crate) struct ScanMemory(Vec<u8>);
+
 #[derive(Clone, Copy)]
 pub(crate) struct ScanInput {
     pub delays: [f64; 2],
@@ -379,6 +382,7 @@ impl Program {
                 transmitters: 2,
                 phase_steps: [0; 3],
             },
+            &mut ScanMemory::default(),
         )
         .map(|scan| scan.events)
     }
@@ -388,12 +392,13 @@ impl Program {
         params: &Parameters,
         saved: &Parameters,
         input: ScanInput,
+        memory: &mut ScanMemory,
     ) -> Result<ScanEvents> {
         let [d1, d2] = input.delays;
         let statements = match &self.0 {
             Source::Native(statements) => statements,
             Source::C(program, runtime) => {
-                return program.events(params, saved, input, runtime);
+                return program.events(params, saved, input, runtime, memory);
             }
         };
         let mut context = Evaluate {

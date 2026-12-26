@@ -1606,6 +1606,7 @@ impl Sequence {
                     phase_steps: [0; 3],
                     archive_channels: custom::ArchiveChannels::new(),
                     current_channels: custom::ArchiveChannels::new(),
+                    scan_memory: custom::ScanMemory::default(),
                 };
                 if let CustomPlan::Indirect(plan) = &source.plan {
                     let mut current = params.clone();
@@ -1865,6 +1866,7 @@ struct CustomElementState {
     phase_steps: [u32; 3],
     archive_channels: custom::ArchiveChannels,
     current_channels: custom::ArchiveChannels,
+    scan_memory: custom::ScanMemory,
 }
 
 impl Custom {
@@ -1897,6 +1899,7 @@ impl Custom {
                 transmitters,
                 phase_steps: registers.phase_steps,
             },
+            &mut registers.scan_memory,
         )?;
         registers.phase_steps = phase_steps;
         registers.archive_channels.extend(archive_channels);
