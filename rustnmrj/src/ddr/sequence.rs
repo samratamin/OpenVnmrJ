@@ -2195,7 +2195,6 @@ impl Custom {
                     if transmitters == 3 {
                         ensure!(
                             repetitions[0] > 0
-                                && repetitions[0] == repetitions[1]
                                 && loops.is_empty()
                                 && !programmed.contains(&true)
                                 && !transmit.contains(&true)
@@ -2204,7 +2203,7 @@ impl Custom {
                                 && params
                                     .text("dm2")
                                     .is_none_or(|mode| mode.bytes().all(|flag| flag == b'n')),
-                            "RF3 hardware loops require a fixed positive count, an idle receiver and unoccupied RF gates"
+                            "RF3 hardware loops require a positive count on every transient, an idle receiver and unoccupied RF gates"
                         );
                     }
                     ensure!(

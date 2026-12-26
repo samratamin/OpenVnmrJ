@@ -229,6 +229,7 @@ impl Program {
                 initial_values: BTreeMap::new(),
                 rf3_loop_counts: BTreeSet::new(),
                 rf3_dynamic_registers: BTreeSet::new(),
+                rf3_scan_counts: BTreeSet::new(),
                 receiver_modified: false,
                 hardware_loops: Vec::new(),
                 conditionals: Vec::new(),
@@ -383,6 +384,7 @@ struct State<'a> {
     initial_values: BTreeMap<i32, i32>,
     rf3_loop_counts: BTreeSet<i32>,
     rf3_dynamic_registers: BTreeSet<i32>,
+    rf3_scan_counts: BTreeSet<i32>,
     receiver_modified: bool,
     hardware_loops: Vec<ActiveLoop>,
     conditionals: Vec<branch::ActiveBranch>,
@@ -693,8 +695,13 @@ impl State<'_> {
                 ));
             }
             self.rf3_dynamic_registers.insert(register);
+            self.rf3_scan_counts.remove(&register);
         }
         Ok(())
+    }
+
+    fn scan_local_rf3_operand(&self, register: i32) -> bool {
+        matches!(register, 2 | 26..=29) || self.rf3_scan_counts.contains(&register)
     }
 
     fn check_loop_write(&self, register: i32) -> Result<(), Error> {
@@ -998,12 +1005,11 @@ fn loop_begin(mut caller: Caller<'_, State<'_>>, count: i32, counter: i32) -> Re
     if state.transmitters == 3 {
         // RTINIT only writes on the first scan. A register modified later in
         // the body or elsewhere in the FID cannot bound this firmware loop.
-        if counter != 94
-            || !(matches!(count, 27..=29) || state.initial_values.contains_key(&count))
-            || state.rf3_dynamic_registers.contains(&count)
-        {
+        let invariant = (matches!(count, 27..=29) || state.initial_values.contains_key(&count))
+            && !state.rf3_dynamic_registers.contains(&count);
+        if counter != 94 || !(invariant || state.rf3_scan_counts.contains(&count)) {
             return Err(Error::new(
-                "RF3 hardware loops require a fixed count and the dedicated hard-loop counter",
+                "RF3 hardware loops require a fixed count or a count recomputed from the current transient, and the dedicated hard-loop counter",
             ));
         }
         state.rf3_loop_counts.insert(count);
@@ -1949,6 +1955,12 @@ fn real_time(
             "RF3 hardware loops do not support real-time arithmetic in the repeated body",
         ));
     }
+    // The operand proof is evaluated before recording the write, so a
+    // second operation can update a register already assigned this scan.
+    let scan_local = state.transmitters == 3
+        && state.conditionals.is_empty()
+        && state.scan_local_rf3_operand(left)
+        && (operation < 30 || state.scan_local_rf3_operand(right));
     state.record_rf3_dynamic_write(destination)?;
     let left = state.bounds(left);
     let right = state.bounds(right);
@@ -1965,6 +1977,9 @@ fn real_time(
         .filter(|_| state.hardware_loops.is_empty())
     {
         state.registers.insert(destination, bounds);
+        if scan_local {
+            state.rf3_scan_counts.insert(destination);
+        }
     } else {
         state.registers.remove(&destination);
     }
@@ -2011,7 +2026,10 @@ fn initialize_register(
             "C PSG initval() must be outside hardware loops and real-time conditionals",
         ));
     }
-    if force || state.initial_values.contains_key(&variable) {
+    if force
+        || state.initial_values.contains_key(&variable)
+        || state.rf3_scan_counts.contains(&variable)
+    {
         state.record_rf3_dynamic_write(variable)?;
     }
     state.initial_values.insert(variable, value);

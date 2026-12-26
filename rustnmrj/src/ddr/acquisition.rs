@@ -211,6 +211,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfloop-three.par", 1),
     ("400mr-rf3-rnrfloop-single.par", 1),
     ("400mr-rf3-rnrfloop-array.par", 2),
+    ("400mr-rf3-rnrflooprt-eight.par", 1),
+    ("400mr-rf3-rnrflooprt-single.par", 1),
+    ("400mr-rf3-rnrflooprt-array.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2725,6 +2728,125 @@ mod tests {
     }
 
     #[test]
+    fn custom_rf3_runtime_loop_counts_match_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        for case in ["eight", "single", "array"] {
+            eprintln!("Original transient-based RF3 loop {case}");
+            let name = format!("400mr-rf3-rnrflooprt-{case}.par");
+            compare_native_dds_records(&fixtures, &name, &site);
+            let original = Program::open(&fixtures.join(name)).unwrap();
+            for (channel, pulse_ticks) in [("rf1", 240), ("rf3", 320)] {
+                let records = original.controllers[channel]
+                    .iter()
+                    .filter(|record| record.kind == 2 && record.number > 0)
+                    .collect::<Vec<_>>();
+                assert_eq!(records.len(), if case == "array" { 2 } else { 1 });
+                for record in records {
+                    let words: Vec<_> = record.bytes[COMBO_BYTES..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_be_bytes)
+                        .collect();
+                    let start = words.iter().position(|&word| word == 0xacd0_0082).unwrap();
+                    // Firmware sets v1 to (ct % divisor) + 1 on each scan.
+                    let divisor = if case == "array" && record.number == 1 {
+                        2
+                    } else {
+                        3
+                    };
+                    assert_eq!(
+                        words[start - 8..start],
+                        [0xacd0_0066, 34, 2, 26 + divisor, 30, 0xacd0_0064, 2, 30]
+                    );
+                    assert_eq!(words[start + 1..start + 3], [30, 94]);
+                    let end = start + 1 + words[start + 3] as usize;
+                    assert_eq!(words[end..end + 3], [0xacd0_0083, 0, 94]);
+                    let body = &words[start + 4..end];
+                    let mut elapsed = 0;
+                    let mut emitted = 0;
+                    let mut gate_open = false;
+                    for (index, word) in body.iter().enumerate() {
+                        if *word != 0xacd0_0006 {
+                            continue;
+                        }
+                        for &fifo in &body[index + 2..index + 2 + body[index + 1] as usize] {
+                            match fifo {
+                                0x0800_6006 => {
+                                    assert!(!gate_open);
+                                    gate_open = true;
+                                }
+                                0x0800_6000 => {
+                                    assert!(gate_open);
+                                    gate_open = false;
+                                }
+                                duration if duration & 0xfc00_0000 == 0x8400_0000 => {
+                                    let ticks = duration & 0x03ff_ffff;
+                                    elapsed += ticks;
+                                    if gate_open {
+                                        emitted += ticks;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    assert!(!gate_open);
+                    assert_eq!(elapsed, 2960, "{case} {channel} ticks per repetition");
+                    assert_eq!(
+                        emitted, pulse_ticks,
+                        "{case} {channel} gated ticks per repetition"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_rf3_runtime_loops_reject_zero_and_later_mutations() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let original = fixtures.join("400mr-rf3-rnrflooprt-eight.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["psglib", "nuctables"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        for file in ["conpar", "nuctables/lockfreqtab"] {
+            fs::copy(site.join(file), root.path().join(file)).unwrap();
+        }
+        let command = root.path().join("psglib/rnrflooprt.c");
+        let source = fs::read_to_string(site.join("psglib/rnrflooprt.c")).unwrap();
+        for (old, new, reason) in [
+            ("incr(v1);", "", "positive count on every transient"),
+            (
+                "endhardloop();",
+                "endhardloop(); incr(v1);",
+                "fixed across all transients",
+            ),
+        ] {
+            fs::write(&command, source.replace(old, new)).unwrap();
+            let error = Program::from_mr_site(
+                &original,
+                root.path(),
+                &fixtures.join("global"),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+    }
+
+    #[test]
     fn custom_rf3_loops_require_positive_fixed_counts_and_check_array_heat() {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;
@@ -2748,7 +2870,7 @@ mod tests {
         };
         let error = compile(&edited, &global).err().unwrap();
         assert!(
-            format!("{error:#}").contains("fixed positive count"),
+            format!("{error:#}").contains("positive count on every transient"),
             "{error:#}"
         );
         let limits = root.path().join("global");
