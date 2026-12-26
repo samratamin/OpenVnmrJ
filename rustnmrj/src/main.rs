@@ -3994,6 +3994,92 @@ dfrq2 5 1 1000000000 -1000000000 0 2 1 0 1 64
     }
 
     #[test]
+    fn native_parameter_types_match_vnmr_and_stock_macros() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/common/maclib");
+        let runtime = root.path().join("runtime");
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d/dense.fid");
+        let original = include_str!("../tests/fixtures/parameter-type.procpar");
+        std::fs::create_dir_all(runtime.join("maclib")).unwrap();
+        for name in ["isreal", "isstring"] {
+            std::fs::copy(source.join(name), runtime.join("maclib").join(name)).unwrap();
+        }
+        let global = root.path().join("global");
+        std::fs::write(&global, "rnTypeGlobal 3 1 1000 0 1 2 1 0 1 64\n1 17\n0\n").unwrap();
+        std::fs::write(
+            runtime.join("conpar"),
+            "rnTypeSystem 7 1 1000 0 1 2 1 0 1 64\n1 24\n0\n\
+             rnFlagSystem 4 2 1 0 0 2 1 0 1 64\n1 \"y\"\n0\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let profile = Profile {
+            runtime,
+            inova_globals: global,
+            ..Profile::default()
+        };
+        let mut app = App::with_profile(profile, ctx.clone());
+        let saved = root.path().join("rust-saved.par");
+        app.run_command(&format!(
+            "rt('{}') create('rnTypePulse','pulse','current',7.25) create('rnTypeFreq','frequency','current',42.5) \
+             create('rnTypeText','string','current','y') gettype('rnTypePulse'):$t,$n echo('before',$t,$n) \
+             settype('rnTypePulse, rnTypeFreq','real') settype('rnTypeText','flag') \
+             gettype('rnTypeText'):$t,$n echo('flag',$t,$n) gettype('rnTypeGlobal'):$t,$n echo('global',$t,$n) \
+             gettype('rnTypeSystem'):$t,$n echo('system',$t,$n) \
+             gettype('rnTypeMissing'):$t,$n echo('missing',$t,$n) \
+             isreal('rnTypePulse'):$a isstring('rnTypeText'):$b echo('macros',$a,$b) \
+             isreal('rnTypeSystem','systemglobal'):$a isstring('rnFlagSystem','systemglobal'):$b \
+             echo('system macros',$a,$b) SVP('{}')",
+            archive.display(), saved.display()
+        ), false);
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        for expected in [
+            "before 6 pulse",
+            "flag 4 flag",
+            "global 3 delay",
+            "system 7 integer",
+            "missing 0 undefined",
+            "macros 1 1",
+            "system macros 1 1",
+        ] {
+            assert!(
+                app.transcript.lines().any(|line| line == expected),
+                "{}",
+                app.transcript
+            );
+        }
+        let rust_saved = std::fs::read_to_string(saved.join("procpar")).unwrap();
+        for name in ["rnTypePulse", "rnTypeFreq", "rnTypeText"] {
+            let record = |source: &str| {
+                source
+                    .lines()
+                    .skip_while(|line| !line.starts_with(&format!("{name} ")))
+                    .take(3)
+                    .map(|line| line.trim_end().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(record(&rust_saved), record(original), "{name}");
+        }
+        app.run_command(
+            "settype('rnTypePulse rnTypeText rnTypeFreq','frequency')",
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .contains("cannot change the basic type")
+        );
+        let params = app.current_parameters().unwrap();
+        assert_eq!(params.subtype("rnTypePulse"), Some(5));
+        assert_eq!(params.subtype("rnTypeText"), Some(4));
+        assert_eq!(params.subtype("rnTypeFreq"), Some(1));
+    }
+
+    #[test]
     fn setprotect_uses_current_and_user_metadata_without_changing_values() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("procpar");

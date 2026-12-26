@@ -4,7 +4,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 mod record_edit;
-pub(crate) use record_edit::{EditedRecord, RecordEdit, edit_record, remove_array_member};
+pub(crate) use record_edit::{
+    EditedRecord, RecordEdit, edit_record, parameter_subtype_name, parse_parameter_subtype,
+    remove_array_member,
+};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -102,7 +105,7 @@ pub struct Parameters {
     values: BTreeMap<String, Vec<String>>,
     active: BTreeSet<String>,
     strings: BTreeSet<String>,
-    pulses: BTreeSet<String>,
+    subtypes: BTreeMap<String, i16>,
     limits: BTreeMap<String, (f64, f64, Option<f64>, bool)>,
     groups: BTreeMap<String, u8>,
 }
@@ -301,7 +304,7 @@ impl Parameters {
         let mut values_by_name = BTreeMap::new();
         let mut active = BTreeSet::new();
         let mut strings = BTreeSet::new();
-        let mut pulses = BTreeSet::new();
+        let mut subtypes = BTreeMap::new();
         let mut limits = BTreeMap::new();
         let mut groups = BTreeMap::new();
         while let Some(name) = tokens.next()? {
@@ -310,8 +313,10 @@ impl Parameters {
                 let value = tokens
                     .next()?
                     .with_context(|| format!("Incomplete procpar header for {name}"))?;
-                if index == 0 && value == "6" {
-                    pulses.insert(name.clone());
+                if index == 0
+                    && let Ok(subtype) = value.parse()
+                {
+                    subtypes.insert(name.clone(), subtype);
                 }
                 if index == 1 && value == "2" {
                     strings.insert(name.clone());
@@ -354,7 +359,7 @@ impl Parameters {
             values: values_by_name,
             active,
             strings,
-            pulses,
+            subtypes,
             limits,
             groups,
         })
@@ -425,8 +430,12 @@ impl Parameters {
         }
     }
 
+    pub(crate) fn subtype(&self, name: &str) -> Option<i16> {
+        self.subtypes.get(name).copied()
+    }
+
     pub(crate) fn is_pulse(&self, name: &str) -> bool {
-        self.pulses.contains(name)
+        self.subtype(name) == Some(6)
     }
 
     pub fn is_string(&self, key: &str) -> bool {
@@ -484,9 +493,9 @@ impl Parameters {
             if current.is_string(name) {
                 self.strings.insert(name.clone());
             }
-            self.pulses.remove(name);
-            if current.is_pulse(name) {
-                self.pulses.insert(name.clone());
+            self.subtypes.remove(name);
+            if let Some(subtype) = current.subtype(name) {
+                self.subtypes.insert(name.clone(), subtype);
             }
             self.limits.remove(name);
             if let Some(limits) = current.limits.get(name) {

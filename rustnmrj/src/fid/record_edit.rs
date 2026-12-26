@@ -13,6 +13,7 @@ pub(crate) enum RecordEdit<'a> {
         initial: Option<&'a Value>,
     },
     SetGroup(u8),
+    SetType(i16),
     SetLimits {
         values: [f64; 3],
         indexed: bool,
@@ -35,6 +36,33 @@ pub(crate) enum EditedRecord {
     Exists,
     Missing,
     InvalidIndex,
+}
+
+const PARAMETER_SUBTYPES: [&str; 8] = [
+    "undefined",
+    "real",
+    "string",
+    "delay",
+    "flag",
+    "frequency",
+    "pulse",
+    "integer",
+];
+
+pub(crate) fn parameter_subtype_name(subtype: i16) -> &'static str {
+    PARAMETER_SUBTYPES
+        .get(subtype as usize)
+        .copied()
+        .unwrap_or("unknown")
+}
+
+pub(crate) fn parse_parameter_subtype(name: &str) -> Result<i16> {
+    PARAMETER_SUBTYPES
+        .iter()
+        .skip(1)
+        .position(|kind| *kind == name)
+        .map(|index| index as i16 + 1)
+        .with_context(|| format!("Unknown VNMR parameter type {name:?}"))
 }
 
 struct Record {
@@ -79,15 +107,16 @@ impl Record {
     }
 
     fn new(kind: &str) -> Result<Self> {
-        let (subtype, basic, limits, mask) = match kind {
-            "real" => ("1", "1", "9.99999984307e+17 -9.99999984307e+17 0", "0"),
-            "string" => ("2", "2", "8 0 0", "0"),
-            "delay" => ("3", "1", "14 14 14", "8192"),
-            "flag" => ("4", "2", "4 0 0", "0"),
-            "frequency" => ("5", "1", "1000000000 -1000000000 0", "0"),
-            "pulse" => ("6", "1", "13 13 13", "8192"),
-            "integer" => ("7", "1", "32767 0 0", "0"),
-            _ => bail!("Unknown VNMR parameter type {kind:?}"),
+        let subtype = parse_parameter_subtype(kind)?;
+        let (basic, limits, mask) = match subtype {
+            1 => ("1", "9.99999984307e+17 -9.99999984307e+17 0", "0"),
+            2 => ("2", "8 0 0", "0"),
+            3 => ("1", "14 14 14", "8192"),
+            4 => ("2", "4 0 0", "0"),
+            5 => ("1", "1000000000 -1000000000 0", "0"),
+            6 => ("1", "13 13 13", "8192"),
+            7 => ("1", "32767 0 0", "0"),
+            _ => unreachable!("Validated VNMR parameter subtype"),
         };
         let header = format!("{subtype} {basic} {limits} 2 1 {mask} 1 64")
             .split_whitespace()
@@ -183,6 +212,14 @@ pub(crate) fn edit_record(bytes: &[u8], name: &str, edit: RecordEdit<'_>) -> Res
             unreachable!("Creation handled before the existing record edits")
         }
         RecordEdit::SetGroup(group) => record.header[5] = group.to_string(),
+        RecordEdit::SetType(subtype) => {
+            let is_text = record.header[1] == "2";
+            ensure!(
+                is_text == matches!(subtype, 2 | 4),
+                "VNMR settype cannot change the basic type of {name}"
+            );
+            record.header[0] = subtype.to_string();
+        }
         RecordEdit::SetLimits { values, indexed } => {
             let mut protection = record.header[7]
                 .parse::<i32>()

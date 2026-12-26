@@ -750,6 +750,106 @@ impl App {
         Ok(output)
     }
 
+    fn get_parameter_type(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
+        let [name, rest @ ..] = args else {
+            bail!("gettype requires a parameter name");
+        };
+        ensure!(rest.len() <= 1, "gettype accepts one parameter tree");
+        let name = name.text()?;
+        let subtype_in = |tree| -> Result<Option<i16>> {
+            let tree_parameters = self.parameter_tree(tree)?;
+            Ok(tree_parameters
+                .as_ref()
+                .and_then(|params| params.subtype(name))
+                .or_else(|| {
+                    if tree == ParameterTree::Current {
+                        self.recipe.get(name).map(|value| {
+                            if matches!(value, Value::Text(_)) {
+                                2
+                            } else {
+                                1
+                            }
+                        })
+                    } else if tree == ParameterTree::Global && self.global_directory(name).is_some()
+                    {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }))
+        };
+        let subtype = match rest.first().map(Value::text).transpose()? {
+            Some("systemglobal") => self
+                .system_parameter_table()?
+                .and_then(|params| params.subtype(name)),
+            Some(tree) => subtype_in(ParameterTree::parse(tree)?)?,
+            None => match subtype_in(ParameterTree::Current)? {
+                some @ Some(_) => some,
+                None => match subtype_in(ParameterTree::Global)? {
+                    some @ Some(_) => some,
+                    None => self
+                        .system_parameter_table()?
+                        .and_then(|params| params.subtype(name)),
+                },
+            },
+        }
+        .unwrap_or_default();
+        let kind = crate::fid::parameter_subtype_name(subtype);
+        if wanted == 0 {
+            self.append_transcript(&format!("parameter '{name}': {kind} ({subtype})"));
+            return Ok(Vec::new());
+        }
+        let mut returned = vec![Value::Real(f64::from(subtype))];
+        if wanted > 1 {
+            returned.push(Value::Text(kind.into()));
+        }
+        Ok(returned)
+    }
+
+    fn set_parameter_type(&mut self, args: &[Value], wanted: usize) -> Result<Vec<Value>> {
+        let [names, kind, rest @ ..] = args else {
+            bail!("settype requires a parameter name and subtype");
+        };
+        ensure!(rest.len() <= 1, "settype accepts one parameter tree");
+        let names = names.text()?;
+        let subtype = crate::fid::parse_parameter_subtype(kind.text()?)?;
+        let tree = ParameterTree::parse(
+            rest.first()
+                .map(Value::text)
+                .transpose()?
+                .unwrap_or("current"),
+        )?;
+        let (path, mut records, notes) = self.editable_parameter_records(tree)?;
+        let mut changed = false;
+        let mut failure = None;
+        for name in names
+            .split([' ', ',', '\t'])
+            .filter(|name| !name.is_empty())
+        {
+            match crate::fid::edit_record(&records, name, RecordEdit::SetType(subtype)) {
+                Ok(EditedRecord::Changed(next)) => {
+                    records = next;
+                    changed = true;
+                }
+                Ok(EditedRecord::Missing) if wanted == 0 => {
+                    self.append_transcript(&format!("settype: variable '{name}' does not exist"));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.install_edited_records(tree, path, records, notes, Vec::new())?;
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(Vec::new())
+    }
+
     fn system_parameter_table(&self) -> Result<Option<Parameters>> {
         let source = self.profile.runtime.join("conpar");
         source
@@ -1473,12 +1573,17 @@ impl App {
         ensure!(options.len() <= 1, "exists accepts one optional argument");
         let option = options.first().map(Value::text).transpose()?;
         let mut found = if kind == "parameter" {
-            let tree = ParameterTree::parse(option.unwrap_or("current"))?;
-            let exists = (tree == ParameterTree::Current && self.recipe.contains_key(entry))
-                || (tree == ParameterTree::Global && self.global_directory(entry).is_some())
-                || self
-                    .parameter_tree(tree)?
-                    .is_some_and(|params| params.values(entry).is_some());
+            let exists = if option == Some("systemglobal") {
+                self.system_parameter_table()?
+                    .is_some_and(|params| params.values(entry).is_some())
+            } else {
+                let tree = ParameterTree::parse(option.unwrap_or("current"))?;
+                (tree == ParameterTree::Current && self.recipe.contains_key(entry))
+                    || (tree == ParameterTree::Global && self.global_directory(entry).is_some())
+                    || self
+                        .parameter_tree(tree)?
+                        .is_some_and(|params| params.values(entry).is_some())
+            };
             vec![Value::Real(f64::from(exists))]
         } else {
             ensure!(
@@ -1607,6 +1712,8 @@ impl App {
                     Vec::new()
                 }));
             }
+            "gettype" => return self.get_parameter_type(args, wanted).map(Some),
+            "settype" => return self.set_parameter_type(args, wanted).map(Some),
             "getlimit" => return self.get_parameter_limit(args, wanted).map(Some),
             "create" | "destroy" | "setgroup" | "setvalue" | "setlimit" | "setenumeral" => {
                 return self.edit_parameter_command(name, args, wanted).map(Some);

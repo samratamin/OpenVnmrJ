@@ -145,6 +145,13 @@ Use the usual spelling for the native commands currently available:
 - A query such as `sw?` or `seqfil?` shows the current VNMR parameter value.
 - The up and down arrows recall commands. **Text Output** shows the transcript.
 
+Use `gettype('pw'):$type,$name` to inspect a parameter's legacy numeric
+subtype and subtype name. Without an explicit tree, VNMR searches CURRENT,
+GLOBAL and SYSTEMGLOBAL in that order. `settype('parameter','pulse')`
+changes the subtype in CURRENT or USERTREE while preserving the parameter's
+value, limits, and basic real or string type. If a list reaches an
+incompatible type, prior changes in the list are retained.
+
 ### MAGICAL macros
 
 The Rust command line runs single commands or a sequence of MAGICAL statements.

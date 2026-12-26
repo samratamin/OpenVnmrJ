@@ -124,6 +124,18 @@ fn tokenize(source: &str) -> Result<Vec<Lexeme>> {
                 }
                 continue;
             }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let start = line;
+                loop {
+                    match chars.next() {
+                        Some('*') if chars.next_if_eq(&'/').is_some() => break,
+                        Some('\n') => line += 1,
+                        Some(_) => {}
+                        None => bail!("Line {start}: unclosed block comment"),
+                    }
+                }
+                continue;
+            }
             '"' => {
                 let start = line;
                 loop {

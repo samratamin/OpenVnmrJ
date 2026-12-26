@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_ASSETS = (
     "fidlib/fid1d.fid/fid", "fidlib/fid1d.fid/log",
     "fidlib/fid1d.fid/procpar", "fidlib/fid1d.fid/text",
-    "maclib/getdim", "maclib/getppm", "maclib/rtppar",
+    "maclib/getdim", "maclib/getppm", "maclib/isreal", "maclib/isstring", "maclib/rtppar",
     "parlib/PROTON.par/procpar", "parlib/PROTON.par/text",
     "parlib/COSY.par/procpar", "parlib/COSY.par/text",
     "parlib/Settancpx.par/procpar", "parlib/Settancpx.par/text",
