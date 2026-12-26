@@ -246,6 +246,14 @@ pub(crate) enum Event {
         before: f64,
         after: f64,
     },
+    ShapedTriplet {
+        shapes: [String; 3],
+        widths: [f64; 3],
+        phases: [u32; 3],
+        tables: [Option<TablePhase>; 3],
+        before: f64,
+        after: f64,
+    },
     Gradient {
         amplitude: f64,
         duration: f64,
@@ -1047,6 +1055,7 @@ pub(super) fn check_probe(power: u16, events: &[Event]) -> Result<()> {
             | Event::ReceiverStep(_)
             | Event::SpareLine { .. }
             | Event::PulsePair { .. }
+            | Event::ShapedTriplet { .. }
             | Event::Pulse { channel: 1.., .. }
             | Event::Pulse { table: Some(_), .. }
             | Event::InitialPhase { .. } => {

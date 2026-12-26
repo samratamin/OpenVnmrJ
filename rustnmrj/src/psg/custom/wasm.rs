@@ -311,6 +311,7 @@ impl Program {
         linker.func_wrap("psg", "offset_delay", offset_delay)?;
         linker.func_wrap("psg", "amplifier_blank", amplifier_blank)?;
         linker.func_wrap("psg", "pulse_pair", pulse_pair)?;
+        linker.func_wrap("psg", "shaped_triplet", shaped_triplet)?;
         linker.func_wrap("psg", "rt", real_time)?;
         linker.func_wrap("psg", "rt_init", initial_phase)?;
         linker.func_wrap("psg", "rt_force_init", force_initial_phase)?;
@@ -1701,6 +1702,71 @@ fn amplifier_blank(
     caller.data_mut().emit(Event::AmplifierBlank {
         channel,
         blank: blank != 0,
+    })
+}
+
+fn shaped_triplet(
+    mut caller: Caller<'_, State<'_>>,
+    observe_shape: i32,
+    first_shape: i32,
+    second_shape: i32,
+    observe: f64,
+    first: f64,
+    second: f64,
+    observe_phase: i32,
+    first_phase: i32,
+    second_phase: i32,
+    before: f64,
+    after: f64,
+) -> Result<(), Error> {
+    if caller.data().transmitters != 3 {
+        return Err(Error::new("sim3shaped_pulse requires RF1, RF2 and RF3"));
+    }
+    let widths = [observe, first, second];
+    let mut phases = [0; 3];
+    let mut tables = [None, None, None];
+    let mut shapes = std::array::from_fn(|_| String::new());
+    for (channel, pointer) in [observe_shape, first_shape, second_shape]
+        .into_iter()
+        .enumerate()
+    {
+        validate_time(widths[channel], 1.0, "pulse width")
+            .map_err(|error| Error::new(error.to_string()))?;
+        if widths[channel] <= 0.0 || pointer == 0 {
+            return Err(Error::new(
+                "sim3shaped_pulse requires three active named waveforms",
+            ));
+        }
+        shapes[channel] = read_string(&caller, pointer)?;
+        if shapes[channel].is_empty() {
+            return Err(Error::new(
+                "sim3shaped_pulse requires three active named waveforms",
+            ));
+        }
+    }
+    for recovery in [before, after] {
+        validate_time(recovery, 1.0, "receiver recovery")
+            .map_err(|error| Error::new(error.to_string()))?;
+    }
+    let state = caller.data_mut();
+    for (channel, phase) in [observe_phase, first_phase, second_phase]
+        .into_iter()
+        .enumerate()
+    {
+        tables[channel] = state.phase_table(phase)?;
+        phases[channel] = if tables[channel].is_some() {
+            74 - 8
+        } else {
+            u32::from(pulse_phase(state, phase)?)
+        };
+    }
+    state.emit(Event::ShapedTriplet {
+        shapes,
+        widths,
+        phases,
+        tables,
+        before,
+        after,
     })
 }
 

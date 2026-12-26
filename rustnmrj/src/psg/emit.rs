@@ -212,6 +212,7 @@ impl PsgParameters {
                             | custom::Event::VariableFinePower { .. }
                             | custom::Event::CoarsePower { .. }
                             | custom::Event::PulsePair { .. }
+                            | custom::Event::ShapedTriplet { .. }
                             | custom::Event::Pulse { channel: 1.., .. }
                             | custom::Event::Pulse { table: Some(_), .. }
                             | custom::Event::InitialPhase { .. } => {

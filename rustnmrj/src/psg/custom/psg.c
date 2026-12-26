@@ -85,6 +85,10 @@ HOST("amplifier_blank") void psg_amplifier_blank(int channel, int blank);
 HOST("pulse_pair") void psg_pulse_pair(const char *obs_shape, const char *dec_shape,
                                       double observe, double decouple,
                                       codeint first, codeint second, double before, double after);
+HOST("shaped_triplet") void psg_shaped_triplet(
+    const char *observe, const char *first_dec, const char *second_dec,
+    double observe_width, double first_width, double second_width,
+    codeint observe_phase, codeint first_phase, codeint second_phase, double before, double after);
 HOST("rt") void psg_rt(int op, codeint left, codeint right, codeint destination);
 HOST("rt_init") void psg_rt_init(double value, codeint variable);
 HOST("rt_force_init") void psg_rt_force_init(double value, codeint variable);
@@ -596,6 +600,15 @@ void simshaped_pulse(const char *observe, const char *decoupler,
 {
     psg_pulse_pair(observe, decoupler, observe_width, decoupler_width,
                    observe_phase, decoupler_phase, before, after);
+}
+
+void sim3shaped_pulse(const char *observe, const char *first_dec, const char *second_dec,
+                      double observe_width, double first_width, double second_width,
+                      codeint observe_phase, codeint first_phase, codeint second_phase,
+                      double before, double after)
+{
+    psg_shaped_triplet(observe, first_dec, second_dec, observe_width, first_width, second_width,
+                       observe_phase, first_phase, second_phase, before, after);
 }
 
 void shaped_pulse(const char *name, double width, codeint phase,

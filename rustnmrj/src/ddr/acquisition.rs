@@ -185,6 +185,9 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfthreepulse-active.par", 1),
     ("400mr-rf3-rnrfthreepulse-negative.par", 1),
     ("400mr-rf3-rnrfthreepulse-array.par", 2),
+    ("400mr-rf3-rnrftriplet-equal.par", 1),
+    ("400mr-rf3-rnrftriplet-rf2.par", 1),
+    ("400mr-rf3-rnrftriplet-array.par", 2),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2682,6 +2685,72 @@ mod tests {
                 &format!("400mr-rf3-rnrfthreepulse-{case}.par"),
                 &site,
             );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_simultaneous_shapes_match_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for case in ["equal", "rf2", "array"] {
+            eprintln!("Original simultaneous RF3 {case}");
+            compare_native_dds_records(
+                &fixtures,
+                &format!("400mr-rf3-rnrftriplet-{case}.par"),
+                &fixtures.join("sites/400mr-rf3"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_rf3_simultaneous_shapes_check_idle_gates_and_per_channel_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrftriplet-equal.par/procpar");
+        let root = tempfile::tempdir().unwrap();
+        for relative in ["conpar", "nuctables/lockfreqtab", "shapelib/gauss.RF"] {
+            let copy = root.path().join(relative);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), copy).unwrap();
+        }
+        let path = root.path().join("psglib/rnrftriplet.c");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrftriplet.c")).unwrap();
+        let original_globals = fixtures.join("global");
+        let globals = root.path().join("global");
+        let mut limits = fs::read(&original_globals).unwrap();
+        limits.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&globals, limits).unwrap();
+        for (sequence, calibration, expected) in [
+            (
+                source.replace(
+                    "    sim3shaped_pulse",
+                    "    dec2on();\n    sim3shaped_pulse",
+                ),
+                &original_globals,
+                "all RF gates idle",
+            ),
+            (
+                source.replace(
+                    "double second_dec = getval(\"rnwidth3\") * 1.0e-6;",
+                    "double second_dec = 0;",
+                ),
+                &original_globals,
+                "three active named waveforms",
+            ),
+            (source, &globals, "RF3 thermal energy"),
+        ] {
+            fs::write(&path, sequence).unwrap();
+            let error =
+                Program::from_mr_site(&procpar, root.path(), calibration, &BTreeMap::new(), None)
+                    .err()
+                    .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
     }
 

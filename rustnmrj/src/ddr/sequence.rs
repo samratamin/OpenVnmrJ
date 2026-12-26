@@ -651,6 +651,7 @@ impl Element {
                     }
             ) || matches!(event, Event::PulsePair(pair) if pair.widths[1] > 0)
                 || matches!(event, Event::ShapedPair(pair) if pair.shapes[1].is_some())
+                || matches!(event, Event::ShapedTriplet(group) if group.shapes[1].is_some())
         })
     }
 
@@ -1858,6 +1859,7 @@ impl Custom {
                         | custom::Event::SetPhase { .. }
                         | custom::Event::CarrierOffset { .. }
                         | custom::Event::Pulse { .. }
+                        | custom::Event::ShapedTriplet { .. }
                         | custom::Event::ObserveFinePower(_)
                         | custom::Event::DecouplerFinePower(_)
                         | custom::Event::ThirdFinePower(_)
@@ -1865,7 +1867,7 @@ impl Custom {
                         | custom::Event::AmplifierBlank { .. }
                         | custom::Event::TransmitGate { .. }
                 )),
-                "Custom RF3 requires sequential pulses and idle status decoupling"
+                "Custom RF3 requires verified RF events and idle status decoupling"
             );
         }
         let mut events = Vec::new();
@@ -2673,6 +2675,30 @@ impl Custom {
                     gradient_level = Gradient::encode(amplitude)?;
                     events.push(Event::GradientLevel(gradient_level));
                 }
+                custom::Event::ShapedTriplet {
+                    shapes,
+                    widths,
+                    phases,
+                    tables,
+                    before,
+                    after,
+                } => {
+                    ensure!(!receiver_on, "Use rcvroff before pulsing RF1");
+                    ensure!(
+                        !transmit.into_iter().any(|on| on) && !programmed.into_iter().any(|on| on),
+                        "Custom 400-MR simultaneous shapes require all RF gates idle"
+                    );
+                    let mut playback = [None, None, None];
+                    for (channel, (name, width)) in shapes.into_iter().zip(widths).enumerate() {
+                        playback[channel] =
+                            Some(patterns.playback(channel, runtime, &name, width)?);
+                    }
+                    let mut group =
+                        ShapedPair::read(playback, phases.map(firmware_phase), before, after)?
+                            .context("Expected three nonempty RF waveforms")?;
+                    group.tables = tables;
+                    events.push(Event::ShapedTriplet(group));
+                }
                 custom::Event::PulsePair {
                     shapes,
                     widths,
@@ -2837,7 +2863,8 @@ impl Custom {
                             on: true
                         }
                 ) || matches!(event, Event::PulsePair(pair) if pair.widths[0] > 0)
-                    || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())),
+                    || matches!(event, Event::ShapedPair(pair) if pair.shapes[0].is_some())
+                    || matches!(event, Event::ShapedTriplet(group) if group.shapes[0].is_some())),
             "400-MR custom sequence needs an observe pulse"
         );
         ensure!(

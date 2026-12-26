@@ -317,7 +317,7 @@ pub(super) fn check_pbox_rf3(
     Ok(())
 }
 
-// For the sequential custom RF3 path, conservatively combine all emitted RF
+// For the custom RF3 path, conservatively combine all emitted RF
 // time at the largest power in each element. Only explicit leading delay
 // events cool the channel before a scan. Saved d1 does not imply a delay.
 pub(super) fn check_custom_rf3(
@@ -379,6 +379,14 @@ pub(super) fn check_custom_rf3(
                         }
                         on_ticks += width;
                         emitted = true;
+                    }
+                    Event::ShapedTriplet(ref group) => {
+                        if let Some(playback) = group.shapes[channel] {
+                            on_ticks += playback.ticks;
+                            peak_fraction_squared = peak_fraction_squared
+                                .max(patterns.rf_peak_power_fraction_squared(channel, playback)?);
+                            emitted = true;
+                        }
                     }
                     Event::TransmitGate {
                         channel: target,
