@@ -226,6 +226,8 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrfdseq3-idle.par", 1),
     ("400mr-rf3-rnrfdseq3-tppm.par", 1),
     ("400mr-rf3-rnrfdseq3-spinal.par", 1),
+    ("400mr-rf3-rnrfdseq3-tppm-shaped.par", 1),
+    ("400mr-rf3-rnrfdseq3-spinal-preset.par", 1),
     ("400mr-rf3-rnrforgone-idle.par", 1),
     ("400mr-rf3-rnrforgone-rf3.par", 1),
     ("400mr-rf3-rnrforgone-dual.par", 1),
@@ -3085,7 +3087,7 @@ mod tests {
         if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
             return;
         }
-        for case in ["idle", "tppm", "spinal"] {
+        for case in ["idle", "tppm", "spinal", "tppm-shaped", "spinal-preset"] {
             eprintln!("Original RF3 Solidspack DSEQ {case}");
             compare_rf3_records(&format!("400mr-rf3-rnrfdseq3-{case}.par"));
         }
@@ -6533,6 +6535,20 @@ rf3elimit 1 1 100 0 0 2 1 0 1 64
                     assert_eq!(dataset.params.group(name), Some(2), "{name}");
                 }
                 for name in ["shHX", "aXhx", "aHhx", "dHX", "bHX", "tHX"] {
+                    assert_eq!(dataset.params.values(name), saved.values(name), "{name}");
+                }
+            }
+            if fixture_name.starts_with("400mr-rf3-rnrfdseq3-") {
+                for name in [
+                    "Yseq",
+                    "aYtppm",
+                    "pwYtppm",
+                    "phYtppm",
+                    "aYspinal",
+                    "pwYspinal",
+                    "phYspinal",
+                    "rnstop",
+                ] {
                     assert_eq!(dataset.params.values(name), saved.values(name), "{name}");
                 }
             }

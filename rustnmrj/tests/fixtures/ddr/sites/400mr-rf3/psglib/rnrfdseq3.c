@@ -9,6 +9,7 @@ void pulsesequence(void)
     DSEQ dec2 = getdseq("Y");
     strcpy(dec2.t.ch, "dec2");
     strcpy(dec2.s.ch, "dec2");
+    dec2.s.preset2 = (int)getvalnwarn("rnstop");
     settable(t1, 4, phases);
     setreceiver(t1);
     status(A);

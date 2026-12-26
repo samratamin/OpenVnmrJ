@@ -425,6 +425,9 @@ pub(super) fn check_custom_rf3(
                             .context("Programmable RF stopped without a heat record")?;
                         on_ticks += extra;
                         uncertain_ticks += extra;
+                        // STOPEND includes the firmware idle gate even when
+                        // the source's earlier TX-off was suppressed.
+                        transmitting = false;
                     }
                     Event::PulseTriplet(ref group) => {
                         let width = group.widths[channel];
