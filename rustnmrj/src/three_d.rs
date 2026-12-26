@@ -286,7 +286,7 @@ impl TransformPlan {
                     "3D processing option {key} is pending"
                 );
             }
-            for parameter in ["lb", "sb", "gf", "sa", "ssfilter"] {
+            for parameter in ["sa", "ssfilter"] {
                 let key = format!("{parameter}{suffix}");
                 ensure!(
                     !current.is_active(&key),
@@ -337,6 +337,62 @@ impl TransformPlan {
             ntype,
         })
     }
+}
+
+pub(crate) fn apodization_parameter(name: &str) -> bool {
+    let base = name.strip_suffix(['1', '2']).unwrap_or(name);
+    matches!(
+        base,
+        "lb" | "sb" | "sbs" | "gf" | "gfs" | "awc" | "fpmult" | "wtfile" | "sa" | "sas"
+    )
+}
+
+fn apodization(
+    dataset: &Dataset,
+    current: &Parameters,
+    sizes: [usize; 3],
+) -> Result<[Vec<f32>; 3]> {
+    const S_DDR: u16 = 0x0080;
+    let default_direct = if dataset.header.status & S_DDR != 0 {
+        0.5
+    } else {
+        1.0
+    };
+    let mut windows = std::array::from_fn(|_| Vec::new());
+    for (axis, (suffix, first)) in [("1", 0.5), ("2", 0.5), ("", default_direct)]
+        .into_iter()
+        .enumerate()
+    {
+        let weight = ["lb", "sb", "gf"]
+            .into_iter()
+            .any(|name| current.is_active(&format!("{name}{suffix}")));
+        if !weight {
+            windows[axis] = vec![1.0; sizes[axis]];
+            continue;
+        }
+        let sweep_name = format!("sw{suffix}");
+        let sweep = dataset
+            .params
+            .number(&sweep_name)
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .with_context(|| format!("3D apodization requires positive {sweep_name}"))?;
+        for name in ["lb", "sb", "sbs", "gf", "gfs", "awc", "fpmult"] {
+            let name = format!("{name}{suffix}");
+            ensure!(
+                !current.is_active(&name) || current.number(&name).is_some_and(f64::is_finite),
+                "Invalid saved 3D apodization parameter {name}"
+            );
+        }
+        // set3dproc creates its window at the Fourier length and ft3d applies
+        // the portion belonging to the acquired data before zero-filled FFT.
+        let values = crate::two_d::weights(current, suffix, sizes[axis], sweep, true, first)?;
+        ensure!(
+            values.iter().all(|value| value.is_finite()),
+            "Invalid 3D weight in {sweep_name}"
+        );
+        windows[axis] = values;
+    }
+    Ok(windows)
 }
 
 fn count(params: &Parameters, dimension: &str, fallback: &str) -> Result<usize> {
@@ -390,8 +446,8 @@ impl Volume {
         use std::collections::BTreeMap;
         let volume =
             fid::overlay_archive_records(&[], acquired, |_, group| matches!(group, 1 | 2 | 5))?;
-        let volume = fid::overlay_archive_records(&volume, current, |_, group| {
-            fid::processing_group(group)
+        let volume = fid::overlay_archive_records(&volume, current, |name, group| {
+            fid::processing_group(group) || apodization_parameter(name)
         })?;
         let sizes = ["fn1", "fn2", "fn"].into_iter().zip(self.sizes);
         let edits = sizes
@@ -506,6 +562,7 @@ impl Volume {
         );
         let plan = TransformPlan::from_dataset(dataset, processing, phases)?;
         let [n1, n2, n3] = plan.sizes;
+        let windows = apodization(dataset, processing, plan.sizes)?;
         let mut planner = FftPlanner::new();
         let f3 = planner.plan_fft_forward(n3);
         let mut scratch = vec![Complex32::default(); f3.get_inplace_scratch_len()];
@@ -528,8 +585,9 @@ impl Volume {
                     );
                     let normalization =
                         2_f32.powi(i32::from(trace.scale.max(0))) / trace.transients as f32;
-                    for sample in &mut trace.points {
+                    for (sample, &weight) in trace.points.iter_mut().zip(&windows[2]) {
                         *sample *= normalization;
+                        *sample *= weight;
                     }
                     trace.points.resize(n3, Complex32::default());
                     fft_centered(&mut trace.points, &f3, &mut scratch);
@@ -567,7 +625,9 @@ impl Volume {
                         }
                         let negate = plan.ntype[1 - axis];
                         let column = points[start..].iter_mut().step_by(stride).take(length);
-                        for (point, sample) in column.zip(&mut trace) {
+                        for ((point, sample), &weight) in
+                            column.zip(&mut trace).zip(&windows[1 - axis])
+                        {
                             if negate && lane == 1 {
                                 point[1] = -point[1];
                             }
@@ -576,7 +636,7 @@ impl Volume {
                             } else {
                                 point[lane + 2]
                             };
-                            *sample = Complex32::new(point[lane], imag);
+                            *sample = Complex32::new(point[lane], imag) * weight;
                         }
                         fft_centered(&mut trace, &fft, &mut scratch);
                         for (point, sample) in
@@ -718,6 +778,35 @@ mod tests {
                 samples.len()
             );
             assert!(error < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn dense_apodization_matches_original_grids_in_all_three_dimensions() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let dataset = Dataset::open(&base.join("dense.fid")).unwrap();
+        for (case, order) in [
+            ("apodized-states", "t1t2"),
+            ("apodized-coefficients", "t2t1"),
+            ("apodized-limits", "t1t2"),
+        ] {
+            let current = Parameters::open(&base.join(format!("{case}.procpar"))).unwrap();
+            let mut stage = ["f3", "f2", "f1"].into_iter();
+            Volume::transform_stages(&dataset, &current, Some(order), &mut |points| {
+                let dim = stage.next().unwrap();
+                let file = fs::read(base.join(format!("{case}-{dim}.data"))).unwrap();
+                let mut original = original_data(&file);
+                assert!(original.len() <= points.len() * 4);
+                original.resize(points.len() * 4, 0.0);
+                let error = relative_rms(points.as_flattened(), &original);
+                eprintln!(
+                    "{case} {dim} relative RMS {error:.4e} across {} values",
+                    original.len()
+                );
+                assert!(error < 1e-5, "{case} {dim}: relative RMS {error:e}");
+            })
+            .unwrap();
+            assert!(stage.next().is_none());
         }
     }
 

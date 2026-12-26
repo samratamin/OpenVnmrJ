@@ -1652,7 +1652,19 @@ impl App {
             .parameter_bytes
             .clone()
             .context("3D processing requires the acquired parameter set")?;
-        let (current, _) = self.current_parameter_records()?;
+        let (mut current, _) = self.current_parameter_records()?;
+        if let Some(lb) = self.line_broadening {
+            current = fid::edit_archive_parameters(
+                current,
+                &BTreeMap::from([("lb".to_owned(), Value::Real(lb))]),
+                &self.recipe_active,
+                false,
+            )?;
+        }
+        let current_parameters = fid::Parameters::load_bytes(&current)?;
+        processing.overlay_records(&current_parameters, |name, _| {
+            three_d::apodization_parameter(name)
+        });
         for name in ["f1coef", "f2coef"] {
             if let Ok(magic::Value::Text(value)) = self.read_parameter(name, 1) {
                 processing.set(name, value);
@@ -2232,6 +2244,9 @@ impl App {
                 );
                 if parameter == "lp" {
                     ensure!((value as f32).is_finite(), "lp is too large");
+                }
+                if parameter == "lb" {
+                    self.recipe_active.insert(parameter.clone(), true);
                 }
                 let value = if parameter == "rp" {
                     f64::from(zero_order_phase(value))
@@ -3016,6 +3031,108 @@ mod retrieval_tests {
                 .contains("Supply the processed 3D data directory")
         );
         assert!(!first.join("extr/dataf1f3.1").exists());
+    }
+
+    #[test]
+    fn desktop_ft3d_applies_apodization_from_a_saved_experiment() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-d");
+        let workspace = tempfile::tempdir().unwrap();
+        let archive = workspace.path().join("apodized.fid");
+        let destination = workspace.path().join("processed");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::copy(fixtures.join("dense.fid/fid"), archive.join("fid")).unwrap();
+        std::fs::copy(
+            fixtures.join("apodized-states.procpar"),
+            archive.join("procpar"),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::with_profile(Profile::default(), ctx.clone());
+        app.run_command(
+            &format!(
+                "rt('{}') ft3d('fg','{}') getplane('xall') dplane('f1f3',1)",
+                archive.display(),
+                destination.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        assert!(app.contour_visible);
+        let parameters = fid::Parameters::open(&destination.join("extr/procpar3d")).unwrap();
+        for (name, value) in [("lb", 120.0), ("sb1", -0.0014), ("gf2", 0.0012)] {
+            assert_eq!(parameters.number(name), Some(value), "{name}");
+            assert!(parameters.is_active(name), "{name}");
+        }
+
+        let replacement = workspace.path().join("weights.par");
+        std::fs::create_dir(&replacement).unwrap();
+        let saved = std::fs::read(archive.join("procpar")).unwrap();
+        let current = fid::edit_archive_parameters(
+            saved,
+            &BTreeMap::from([("gf2".to_owned(), Value::Real(0.003))]),
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        std::fs::write(replacement.join("procpar"), current).unwrap();
+        let updated = workspace.path().join("updated");
+        app.run_command(
+            &format!(
+                "rtp('{}') lb=240 ft3d('fg','{}')",
+                replacement.display(),
+                updated.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let new_sidecar = fid::Parameters::open(&updated.join("data/info/procpar3d")).unwrap();
+        assert_eq!(new_sidecar.number("lb"), Some(240.0));
+        assert_eq!(new_sidecar.number("gf2"), Some(0.003));
+        assert_ne!(
+            std::fs::read(destination.join("data/data1")).unwrap(),
+            std::fs::read(updated.join("data/data1")).unwrap()
+        );
+
+        let disabled = |app: &mut App, lb: u32| {
+            let output = workspace.path().join(format!("disabled-{lb}"));
+            app.run_command(
+                &format!(
+                    "rt('{}') lb={lb} off('lb') ft3d('fg','{}')",
+                    archive.display(),
+                    output.display()
+                ),
+                false,
+            );
+            settle(app, &ctx);
+            assert!(app.last_error.is_none(), "{:?}", app.last_error);
+            let sidecar = fid::Parameters::open(&output.join("data/info/procpar3d")).unwrap();
+            assert_eq!(sidecar.number("lb"), Some(f64::from(lb)));
+            assert!(!sidecar.is_active("lb"));
+            std::fs::read(output.join("data/data1")).unwrap()
+        };
+        let inactive_data = disabled(&mut app, 240);
+        assert_eq!(inactive_data, disabled(&mut app, 480));
+
+        let reenabled = workspace.path().join("reenabled");
+        app.run_command(
+            &format!(
+                "rt('{}') off('lb') lb=240 ft3d('fg','{}')",
+                archive.display(),
+                reenabled.display()
+            ),
+            false,
+        );
+        settle(&mut app, &ctx);
+        assert!(app.last_error.is_none(), "{:?}", app.last_error);
+        let sidecar = fid::Parameters::open(&reenabled.join("data/info/procpar3d")).unwrap();
+        assert_eq!(sidecar.number("lb"), Some(240.0));
+        assert!(sidecar.is_active("lb"));
+        assert_ne!(
+            std::fs::read(reenabled.join("data/data1")).unwrap(),
+            inactive_data
+        );
     }
 
     #[test]

@@ -17,6 +17,18 @@ const MAX_POINTS: usize = 8 * 1024 * 1024;
 // Historical decimal constant from src/vnmr/weight.c.
 #[allow(clippy::approx_constant)]
 const VNMR_WEIGHT_FACTOR: f64 = 0.31831;
+const MIN_WEIGHT_FUNCTION: f64 = 3.9754497e-31;
+const MAX_WEIGHT_FUNCTION: f64 = 2.5154387e30;
+
+fn legacy_weight_exp(exponent: f64) -> f64 {
+    if exponent < -70.0 {
+        MIN_WEIGHT_FUNCTION
+    } else if exponent > 70.0 {
+        MAX_WEIGHT_FUNCTION
+    } else {
+        exponent.exp()
+    }
+}
 const VNMR_DDR: u16 = 0x80;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -639,11 +651,18 @@ pub(crate) fn weights(
             }
         });
         let center = active("gfs").map_or(0.0, |shift| {
-            (sweep * shift).clamp(0.0, (points - 1) as f64).trunc()
+            (sweep * shift.clamp(-1000.0, 1000.0))
+                .clamp(0.0, (points - 1) as f64)
+                .trunc()
         });
         let additive = active("awc").unwrap_or_default();
         let mut sine = active("sb").map(|duration| {
-            let width = duration.abs().clamp(1.0 / sweep, 1000.0);
+            let magnitude = duration.abs();
+            let width = if magnitude > 1000.0 {
+                1000.0
+            } else {
+                magnitude.max(1.0 / sweep)
+            };
             let step = std::f64::consts::FRAC_PI_2 / (sweep * width);
             let phase = -std::f64::consts::FRAC_PI_2
                 * active("sbs").unwrap_or_default().clamp(-1000.0, 1000.0)
@@ -657,8 +676,9 @@ pub(crate) fn weights(
         });
         for (i, weight) in weights.iter_mut().enumerate() {
             let i = i as f64;
-            let gaussian =
-                gaussian.map_or(1.0, |gf| (-((i - center) / (sweep * gf)).powi(2)).exp());
+            let gaussian = gaussian.map_or(1.0, |gf| {
+                legacy_weight_exp(-((i - center) / (sweep * gf)).powi(2))
+            });
             let bell = sine
                 .as_mut()
                 .map_or(1.0, |(step, phase, angle, magnitude, square)| {
@@ -672,8 +692,7 @@ pub(crate) fn weights(
                     *phase += *step;
                     current
                 });
-            *weight =
-                ((bell * (-i * lb).clamp(-80.0, 80.0).exp() + additive) * gaussian).max(0.0) as f32;
+            *weight = ((bell * legacy_weight_exp(-i * lb) + additive) * gaussian).max(0.0) as f32;
         }
         let maximum = weights.iter().copied().fold(0.0_f32, f32::max);
         if maximum > 0.0 {
