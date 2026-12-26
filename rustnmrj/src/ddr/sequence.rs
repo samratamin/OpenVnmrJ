@@ -1899,9 +1899,35 @@ impl Custom {
                             | custom::Event::CoarsePower { .. }
                             | custom::Event::AmplifierBlank { .. }
                             | custom::Event::TransmitGate { .. }
+                            | custom::Event::StartAcquisition(_)
+                            | custom::Event::Acquire { .. }
+                            | custom::Event::EndAcquisition
                     )),
                 "Custom RF3 requires verified RF events and idle status decoupling"
             );
+            let is_acquisition = |event: &custom::Event| {
+                matches!(
+                    event,
+                    custom::Event::StartAcquisition(_)
+                        | custom::Event::Acquire { .. }
+                        | custom::Event::EndAcquisition
+                )
+            };
+            if let Some(start) = input.iter().position(is_acquisition) {
+                ensure!(
+                    params.text("dm2") != Some("nny")
+                        && matches!(
+                            input.get(start..start + 3),
+                            Some([
+                                custom::Event::StartAcquisition(_),
+                                custom::Event::Acquire { .. },
+                                custom::Event::EndAcquisition,
+                            ])
+                        )
+                        && !input[start + 3..].iter().any(is_acquisition),
+                    "Custom RF3 requires one startacq/acquire/endacq window with explicit decoupling"
+                );
+            }
         }
         let mut events = Vec::new();
         let mut phase_code = Vec::new();
@@ -2359,7 +2385,24 @@ impl Custom {
                         loops.is_empty() && !programmed[0] && !transmit[0],
                         "400-MR startacq needs an idle observe transmitter outside hardware loops"
                     );
-                    events.push(acquisition.start(delay)?);
+                    let event = acquisition.start(delay)?;
+                    events.push(if transmitters == 3 {
+                        // The original DDR starts with the calibrated 2 µs recovery
+                        // and synchronizes all controllers to its emitted timer. A
+                        // remainder through 50 ns is omitted; longer tails round
+                        // independently of the fixed recovery.
+                        let remainder = delay - 2e-6;
+                        Event::StartAcquisition(
+                            delay_ticks(2e-6)
+                                + if remainder > 50e-9 {
+                                    delay_ticks(remainder)
+                                } else {
+                                    0
+                                },
+                        )
+                    } else {
+                        event
+                    });
                 }
                 custom::Event::Acquire { points, dwell } => {
                     ensure!(

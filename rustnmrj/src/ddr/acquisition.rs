@@ -214,6 +214,12 @@ const SOLIDS_FIXTURES: &[(&str, u32)] = &[
     ("400mr-rf3-rnrflooprt-eight.par", 1),
     ("400mr-rf3-rnrflooprt-single.par", 1),
     ("400mr-rf3-rnrflooprt-array.par", 2),
+    ("400mr-rf3-rnrfacq3-idle.par", 1),
+    ("400mr-rf3-rnrfacq3-cw.par", 1),
+    ("400mr-rf3-rnrfacq3-waltz.par", 1),
+    ("400mr-rf3-rnrfacq3-array.par", 2),
+    ("400mr-rf3-rnrfacq3-short.par", 1),
+    ("400mr-rf3-rnrfacq3-tail.par", 1),
     ("400mr-rf3-rnrfthree-active.par", 1),
     ("400mr-rf3-rnrfthree-idle.par", 1),
     ("400mr-rf3-rnrfthree-array.par", 2),
@@ -2926,6 +2932,127 @@ mod tests {
                 Program::from_mr_site(&edited, replay.path(), &global, &BTreeMap::new(), None)
                     .err()
                     .unwrap();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_rf3_explicit_receiver_window_matches_original_controller_records() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        for case in ["idle", "cw", "waltz", "array", "short", "tail"] {
+            eprintln!("Original RF3 explicit receiver window {case}");
+            let name = format!("400mr-rf3-rnrfacq3-{case}.par");
+            compare_rf3_records(&name);
+            let original = Program::open(&fixtures.join(name)).unwrap();
+            let scan_words = |channel: &str| -> Vec<Vec<u32>> {
+                original.controllers[channel]
+                    .iter()
+                    .filter(|record| record.kind == 2 && record.number > 0)
+                    .map(|record| {
+                        record.bytes[COMBO_BYTES..]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u32::from_be_bytes)
+                            .collect()
+                    })
+                    .collect()
+            };
+            for scan in scan_words("ddr1") {
+                assert_eq!(scan.iter().filter(|&&word| word == 0xacd0_00d4).count(), 1);
+                assert!(scan.windows(7).any(|words| words
+                    == [
+                        0xacd0_00d3,
+                        1,
+                        0xacd0_0006,
+                        3,
+                        0x840c_8000,
+                        0x0800_1000,
+                        0x0800_d000,
+                    ]));
+            }
+            let expected_rf3_gate: &[u32] = match case {
+                "waltz" => &[819_920],
+                "array" => &[819_920, 824_400],
+                "short" => &[819_680],
+                "tail" => &[819_685],
+                _ => &[],
+            };
+            for (scan, &ticks) in scan_words("rf3").iter().zip(expected_rf3_gate) {
+                assert!(scan.windows(12).any(|words| words
+                    == [
+                        0xacd0_0133,
+                        1,
+                        2,
+                        0,
+                        ticks,
+                        1,
+                        0,
+                        0xacd0_0006,
+                        3,
+                        0x0800_e000,
+                        0x1800_ffff,
+                        0x0802_e000,
+                    ]));
+            }
+        }
+    }
+
+    #[test]
+    fn custom_rf3_explicit_acquisition_rejects_unsafe_windows_and_heat() {
+        if std::env::var_os("RUSTNMRJ_PSG_CC").is_none() {
+            return;
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ddr");
+        let site = fixtures.join("sites/400mr-rf3");
+        let procpar = fixtures.join("400mr-rf3-rnrfacq3-waltz.par/procpar");
+        let local_site = tempfile::tempdir().unwrap();
+        let local_site = local_site.path();
+        for relative in ["conpar", "nuctables/lockfreqtab", "shapelib/waltz16.DEC"] {
+            let calibration = local_site.join(relative);
+            fs::create_dir_all(calibration.parent().unwrap()).unwrap();
+            fs::copy(site.join(relative), calibration).unwrap();
+        }
+        let source_path = local_site.join("psglib/rnrfacq3.c");
+        fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+        let source = fs::read_to_string(site.join("psglib/rnrfacq3.c")).unwrap();
+        let original_globals = fixtures.join("global");
+        let limits = local_site.join("global");
+        let mut globals = fs::read(&original_globals).unwrap();
+        globals.extend_from_slice(b"\nrf3elimit 1 1 100 0 0 2 1 0 1 64\n1 0.00000001\n0\n");
+        fs::write(&limits, globals).unwrap();
+        for (source, globals, reason) in [
+            (
+                source.replace("acquire(np,", "acquire(np - 2,"),
+                &original_globals,
+                "must collect all saved points",
+            ),
+            (
+                source.replace("1.0 / sw", "2.0 / sw"),
+                &original_globals,
+                "dwell must match 1/sw",
+            ),
+            (
+                source.replace("endacq();", "delay(3e-6); endacq();"),
+                &original_globals,
+                "one startacq/acquire/endacq window",
+            ),
+            (
+                source.replace("startacq(", "xmtron(); startacq("),
+                &original_globals,
+                "idle observe transmitter",
+            ),
+            (source.clone(), &limits, "RF3 thermal energy"),
+        ] {
+            fs::write(&source_path, source).unwrap();
+            let error =
+                Program::from_mr_site(&procpar, local_site, globals, &BTreeMap::new(), None)
+                    .err()
+                    .expect("unsafe receiver program must fail before download");
             assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
     }

@@ -456,6 +456,11 @@ in the new acquisition's parameter copy.
   and enforce the sequence's RF duty limit before controller download.
   A custom sequence can use `rcvroff` and `rcvron` around an RF1 pulse
   between finite `acquire` windows in one explicit acquisition.
+  On the unpaired RF1/RF2/RF3 `123` route with one DDR, plain `go`
+  also supports one contiguous `startacq` → `acquire` → `endacq` window
+  for the full saved FID. Use explicit RF3 CW or WALTZ-16 control
+  with status-driven decoupling disabled. RF3 thermal checks include the
+  calibrated receiver settling and the whole acquisition window.
   Custom C PSG can nest fixed-count receiver loops after the first
   sample window. Each loop restores its receiver and RF gate state
   and stays within the saved sample count.
